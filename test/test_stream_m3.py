@@ -1,0 +1,95 @@
+import os
+import sys
+import unittest
+from collections import deque
+
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+LIB_ROOT = os.path.join(REPO_ROOT, "OmniscientImporter", "lib")
+if LIB_ROOT not in sys.path:
+    sys.path.insert(0, LIB_ROOT)
+
+from stream.diagnostics import StreamDiagnostics
+from stream.runtime import DebouncedBooleanState, StreamRuntime
+
+
+class DebounceStateTests(unittest.TestCase):
+    def test_initial_update_commits_immediately(self):
+        state = DebouncedBooleanState()
+        stable, changed = state.update(True, now_monotonic=0.0, debounce_s=0.5)
+        self.assertTrue(stable)
+        self.assertTrue(changed)
+
+    def test_transition_is_debounced(self):
+        state = DebouncedBooleanState(stable=True)
+
+        stable, changed = state.update(False, now_monotonic=1.0, debounce_s=0.5)
+        self.assertTrue(stable)
+        self.assertFalse(changed)
+
+        stable, changed = state.update(False, now_monotonic=1.2, debounce_s=0.5)
+        self.assertTrue(stable)
+        self.assertFalse(changed)
+
+        stable, changed = state.update(False, now_monotonic=1.6, debounce_s=0.5)
+        self.assertFalse(stable)
+        self.assertTrue(changed)
+
+    def test_pending_transition_resets_when_state_flaps_back(self):
+        state = DebouncedBooleanState(stable=True)
+
+        stable, changed = state.update(False, now_monotonic=0.0, debounce_s=0.5)
+        self.assertTrue(stable)
+        self.assertFalse(changed)
+
+        stable, changed = state.update(True, now_monotonic=0.1, debounce_s=0.5)
+        self.assertTrue(stable)
+        self.assertFalse(changed)
+        self.assertIsNone(state.pending)
+
+
+class RecoveryPolicyTests(unittest.TestCase):
+    def test_backoff_is_exponential_and_capped(self):
+        self.assertEqual(StreamRuntime._compute_recovery_backoff(1, 1.0, 10.0), 1.0)
+        self.assertEqual(StreamRuntime._compute_recovery_backoff(2, 1.0, 10.0), 2.0)
+        self.assertEqual(StreamRuntime._compute_recovery_backoff(3, 1.0, 10.0), 4.0)
+        self.assertEqual(StreamRuntime._compute_recovery_backoff(8, 1.0, 10.0), 10.0)
+
+    def test_env_float_parsing_and_clamping(self):
+        key = "OMNISCIENT_C4D_TEST_FLOAT"
+        original = os.environ.get(key)
+        try:
+            os.environ[key] = "0.05"
+            self.assertEqual(StreamRuntime._env_float(key, 2.0, min_value=0.5), 0.5)
+
+            os.environ[key] = "abc"
+            self.assertEqual(StreamRuntime._env_float(key, 2.0, min_value=0.5), 2.0)
+
+            os.environ[key] = "3.5"
+            self.assertEqual(StreamRuntime._env_float(key, 2.0, min_value=0.5), 3.5)
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_series_stats(self):
+        values = deque([1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertAlmostEqual(StreamRuntime._series_avg(values), 3.0)
+        self.assertAlmostEqual(StreamRuntime._series_p95(values), 4.0)
+
+
+class DiagnosticsGaugeTests(unittest.TestCase):
+    def test_gauges_are_exposed_in_snapshot(self):
+        diag = StreamDiagnostics()
+        diag.set_gauge("helper_rtt_ms", 24.5)
+        diag.set_counter("frames", 12)
+
+        snapshot = diag.snapshot()
+        self.assertIn("gauges", snapshot)
+        self.assertEqual(snapshot["counters"]["frames"], 12)
+        self.assertAlmostEqual(snapshot["gauges"]["helper_rtt_ms"], 24.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

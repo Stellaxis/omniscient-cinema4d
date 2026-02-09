@@ -38,8 +38,11 @@ class StatePublisher:
 
         sent = 0
         for sink in sinks:
-            sink(message)
-            sent += 1
+            try:
+                sink(message)
+                sent += 1
+            except Exception:
+                continue
         return sent
 
     def publish_timeline_state(self, frame: int, playing: bool) -> int:
@@ -60,3 +63,5 @@ class StatePublisher:
     def publish_reconnect_request(self, reason: str) -> int:
         return self.publish("reconnect_request", {"reason": reason})
 
+    def publish_latency_report(self, payload: Dict[str, Any]) -> int:
+        return self.publish("latency_report", payload)

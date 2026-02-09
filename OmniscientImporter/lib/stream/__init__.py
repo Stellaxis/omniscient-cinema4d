@@ -15,12 +15,13 @@ from .viewport_capture import ViewportCapture, ViewportFrame
 from .shared_memory import SharedMemoryStats, SharedMemoryWriter
 from .c4d_actions import C4DActions, ActionResult
 from .session_manager import StreamSessionManager
-from .runtime import OMNISCIENT_STREAM_EVENT_ID, StreamRuntime, get_stream_runtime
+from .runtime import DebouncedBooleanState, OMNISCIENT_STREAM_EVENT_ID, StreamRuntime, get_stream_runtime
 from .pairing import PairingInfo, create_pairing_info, make_pairing_url, make_session_id
 
 __all__ = [
     "ActionResult",
     "C4DActions",
+    "DebouncedBooleanState",
     "ControlMessageRouter",
     "ControlResponse",
     "HelperControlClient",

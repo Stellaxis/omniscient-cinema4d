@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import math
@@ -11,7 +12,8 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from typing import Any, Dict, Optional
+from dataclasses import dataclass
+from typing import Any, Deque, Dict, Optional
 
 from .c4d_actions import C4DActions
 from .control_router import ControlMessageRouter
@@ -34,6 +36,38 @@ DEFAULT_TO_IOS_UDP_PORT = 34952
 DEFAULT_SIGNALING_URL = "https://omniscient-app.com"
 
 
+@dataclass
+class DebouncedBooleanState:
+    stable: Optional[bool] = None
+    pending: Optional[bool] = None
+    pending_since: float = 0.0
+
+    def update(self, value: bool, now_monotonic: float, debounce_s: float) -> tuple[bool, bool]:
+        incoming = bool(value)
+        if self.stable is None:
+            self.stable = incoming
+            self.pending = None
+            self.pending_since = 0.0
+            return incoming, True
+
+        if incoming == self.stable:
+            self.pending = None
+            self.pending_since = 0.0
+            return self.stable, False
+
+        if self.pending is None or self.pending != incoming:
+            self.pending = incoming
+            self.pending_since = float(now_monotonic)
+            return self.stable, False
+
+        if (now_monotonic - self.pending_since) >= max(0.0, float(debounce_s)):
+            self.stable = incoming
+            self.pending = None
+            self.pending_since = 0.0
+            return self.stable, True
+        return self.stable, False
+
+
 class StreamRuntime:
     """Coordinates stream session, control routing, polling, diagnostics, and pairing."""
 
@@ -50,11 +84,55 @@ class StreamRuntime:
         self._last_status_text: str = ""
         self._last_ready_poll_ts = 0.0
         self._ready_state: Optional[SignalingReadyState] = None
+        self._desired_running = False
+        self._recovery_thread: Optional[threading.Thread] = None
+        self._recovery_in_progress = False
+        self._recovery_attempt = 0
+        self._next_recovery_allowed_ts = 0.0
+        self._last_recovery_reason: str = ""
+        self._last_recovery_success_ts = 0.0
+
+        self._status_unknown_since = 0.0
+        self._control_disconnected_since = 0.0
         self._webrtc_connected_once = False
         self._webrtc_disconnected_since = 0.0
         self._last_reconnect_request_ts = 0.0
         self._last_qr_opened_path: Optional[str] = None
         self._last_timeline_snapshot_ts = 0.0
+        self._last_latency_report_ts = 0.0
+        self._last_latency_log_ts = 0.0
+        self._clock_sync_samples_ms: Deque[float] = deque(maxlen=120)
+
+        self._helper_reachable_state = DebouncedBooleanState()
+        self._webrtc_state = DebouncedBooleanState()
+        self._control_state = DebouncedBooleanState()
+
+        self._poll_interval_s = self._env_float("OMNISCIENT_C4D_STATUS_POLL_INTERVAL", 0.5, min_value=0.1)
+        self._state_debounce_s = self._env_float("OMNISCIENT_C4D_STATE_DEBOUNCE", 0.75, min_value=0.0)
+        self._webrtc_disconnect_grace_s = self._env_float(
+            "OMNISCIENT_C4D_WEBRTC_DISCONNECT_GRACE", 2.0, min_value=0.0
+        )
+        self._control_disconnect_grace_s = self._env_float(
+            "OMNISCIENT_C4D_CONTROL_DISCONNECT_GRACE", 3.0, min_value=0.0
+        )
+        self._status_unknown_grace_s = self._env_float(
+            "OMNISCIENT_C4D_STATUS_UNKNOWN_GRACE", 5.0, min_value=0.0
+        )
+        self._reconnect_request_cooldown_s = self._env_float(
+            "OMNISCIENT_C4D_RECONNECT_COOLDOWN", 5.0, min_value=0.5
+        )
+        self._network_recovery_after_s = self._env_float(
+            "OMNISCIENT_C4D_NETWORK_RECOVERY_AFTER", 20.0, min_value=2.0
+        )
+        self._recovery_backoff_base_s = self._env_float(
+            "OMNISCIENT_C4D_RECOVERY_BACKOFF_BASE", 1.0, min_value=0.1
+        )
+        self._recovery_backoff_max_s = self._env_float(
+            "OMNISCIENT_C4D_RECOVERY_BACKOFF_MAX", 20.0, min_value=1.0
+        )
+        self._latency_report_interval_s = self._env_float(
+            "OMNISCIENT_C4D_LATENCY_REPORT_INTERVAL", 2.0, min_value=0.2
+        )
         try:
             interval = float(os.environ.get("OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL", "0.25"))
         except (TypeError, ValueError):
@@ -137,6 +215,11 @@ class StreamRuntime:
                 "yes",
                 "on",
             )
+        if "OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED" in os.environ:
+            self.session.config.latency_telemetry_enabled = (
+                os.environ.get("OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED", "0").lower()
+                in ("1", "true", "yes", "on")
+            )
 
         self.state_publisher.register_sink(self._send_state_to_helper_udp)
         self._register_control_handlers()
@@ -172,6 +255,10 @@ class StreamRuntime:
 
     def _dispatch_action(self, payload: Dict[str, Any]) -> None:
         msg_type = str(payload.get("type", "")).strip()
+        recv_epoch_ns = time.time_ns()
+        if msg_type == "clock_sync_ping":
+            self._record_clock_sync_ping(payload, recv_epoch_ns)
+
         result = self.actions.dispatch(msg_type, payload)
         if not result.success:
             self.diagnostics.record("warning", "control", result.message, {"type": msg_type})
@@ -194,6 +281,12 @@ class StreamRuntime:
         fps_value = payload.get("fps", payload.get("target_fps", payload.get("targetFps")))
         if fps_value is not None:
             cfg.target_fps = max(1, min(self._safe_int(fps_value, cfg.target_fps), 120))
+
+        telemetry_toggle = self._parse_bool(
+            payload.get("latency_telemetry_enabled", payload.get("latencyTelemetryEnabled"))
+        )
+        if telemetry_toggle is not None:
+            cfg.latency_telemetry_enabled = telemetry_toggle
 
         requested_w = self._safe_int(payload.get("width"), 0)
         requested_h = self._safe_int(payload.get("height"), 0)
@@ -234,6 +327,39 @@ class StreamRuntime:
             return int(round(float(value)))
         except (TypeError, ValueError):
             return default
+
+    @staticmethod
+    def _parse_bool(value: Any) -> Optional[bool]:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if raw in ("1", "true", "yes", "on"):
+                return True
+            if raw in ("0", "false", "no", "off"):
+                return False
+        return None
+
+    @staticmethod
+    def _env_float(name: str, default: float, min_value: float = 0.0) -> float:
+        raw = os.environ.get(name)
+        if raw is None:
+            return float(default)
+        try:
+            value = float(raw)
+            if not math.isfinite(value):
+                return float(default)
+            return max(float(min_value), value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    @staticmethod
+    def _compute_recovery_backoff(attempt: int, base_s: float, max_s: float) -> float:
+        idx = max(1, int(attempt))
+        backoff = float(base_s) * (2.0 ** float(idx - 1))
+        return min(float(max_s), max(float(base_s), backoff))
 
     @staticmethod
     def _parse_aspect_ratio(value: Any) -> Optional[float]:
@@ -361,6 +487,7 @@ class StreamRuntime:
             if self.is_running():
                 return True
             self.pairing_info = None
+            self._desired_running = True
 
             resolved_session = (session_id or os.environ.get("OMNISCIENT_SESSION_ID") or "").strip()
             if not resolved_session:
@@ -384,6 +511,7 @@ class StreamRuntime:
                 config=self.session.config,
             )
             if not ok:
+                self._desired_running = False
                 self.diagnostics.record("error", "runtime", "Failed to start stream session")
                 return False
 
@@ -419,6 +547,10 @@ class StreamRuntime:
             self._last_ready_poll_ts = 0.0
             self._last_timeline_snapshot_ts = 0.0
             self._ready_state = None
+            self._recovery_attempt = 0
+            self._next_recovery_allowed_ts = 0.0
+            self._last_recovery_reason = ""
+            self._reset_health_tracking()
             self._post_main_thread_event()
 
             self.diagnostics.record("info", "runtime", "Stream runtime started")
@@ -446,12 +578,16 @@ class StreamRuntime:
 
     def stop_stream(self) -> bool:
         with self._lock:
+            self._desired_running = False
             self._stop_threads_locked()
             ok = self.session.stop_session()
             self._ready_state = None
             self._webrtc_connected_once = False
             self._webrtc_disconnected_since = 0.0
+            self._status_unknown_since = 0.0
+            self._control_disconnected_since = 0.0
             self.pairing_info = None
+            self._reset_health_tracking()
 
             if self._to_ios_socket is not None:
                 try:
@@ -498,6 +634,29 @@ class StreamRuntime:
             "pairing_url": self.pairing_info.pairing_url,
             "qr_svg_path": self.pairing_info.qr_svg_path or "",
         }
+
+    def get_diagnostics_snapshot(self) -> Dict[str, Any]:
+        snapshot = self.session.get_snapshot().to_dict()
+        snapshot["diagnostics"] = self.diagnostics.snapshot()
+        snapshot["health"] = {
+            "desired_running": bool(self._desired_running),
+            "recovery_in_progress": bool(self._recovery_in_progress),
+            "recovery_attempt": int(self._recovery_attempt),
+            "next_recovery_allowed_in_s": max(0.0, self._next_recovery_allowed_ts - time.monotonic()),
+            "last_recovery_reason": self._last_recovery_reason,
+            "status_unknown_since_s": (
+                0.0 if self._status_unknown_since <= 0.0 else (time.monotonic() - self._status_unknown_since)
+            ),
+            "webrtc_disconnected_since_s": (
+                0.0 if self._webrtc_disconnected_since <= 0.0 else (time.monotonic() - self._webrtc_disconnected_since)
+            ),
+            "control_disconnected_since_s": (
+                0.0
+                if self._control_disconnected_since <= 0.0
+                else (time.monotonic() - self._control_disconnected_since)
+            ),
+        }
+        return snapshot
 
     def _maybe_open_pairing_qr(self) -> None:
         if not self.auto_open_qr or not self.pairing_info or not self.pairing_info.qr_svg_path:
@@ -552,23 +711,29 @@ class StreamRuntime:
             self._poll_thread.join(timeout=1.0)
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.0)
+        if self._recovery_thread and self._recovery_thread.is_alive():
+            if self._recovery_thread.ident != threading.get_ident():
+                self._recovery_thread.join(timeout=1.0)
 
         self._udp_thread = None
         self._poll_thread = None
         self._capture_thread = None
+        self._recovery_thread = None
 
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
             try:
-                helper_status = self.session.poll_helper_status(timeout_s=0.2) or {}
+                helper_status = self.session.poll_helper_status(timeout_s=0.2)
+                self._track_helper_health(helper_status)
                 self._track_connection_state(helper_status)
+                self._publish_latency_report(helper_status)
                 self._poll_ready_state()
                 self._queue_periodic_timeline_snapshot()
                 self._emit_status_logs(helper_status)
                 self._post_main_thread_event()
             except Exception:
                 logger.exception("Stream poll loop error")
-            self._poll_stop.wait(0.5)
+            self._poll_stop.wait(self._poll_interval_s)
 
     def _capture_pump_loop(self) -> None:
         while not self._poll_stop.is_set():
@@ -620,31 +785,342 @@ class StreamRuntime:
         if changed:
             self.diagnostics.record("info", "pairing", "Ready state changed", {"ready": ready.ready})
 
-    def _track_connection_state(self, helper_status: Dict[str, Any]) -> None:
+    def _reset_health_tracking(self) -> None:
+        self._status_unknown_since = 0.0
+        self._control_disconnected_since = 0.0
+        self._webrtc_disconnected_since = 0.0
+        self._webrtc_connected_once = False
+        self._last_reconnect_request_ts = 0.0
+        self._clock_sync_samples_ms.clear()
+        self._helper_reachable_state = DebouncedBooleanState()
+        self._webrtc_state = DebouncedBooleanState()
+        self._control_state = DebouncedBooleanState()
+
+    def _track_helper_health(self, helper_status: Optional[Dict[str, Any]]) -> None:
+        if not self._desired_running:
+            return
+
+        phase = self.session.status.phase
+        active = phase in (SessionPhase.RUNNING, SessionPhase.PAUSED, SessionPhase.ERROR, SessionPhase.STARTING)
+        if not active:
+            return
+
+        now = time.monotonic()
+        helper_exit_code = self.helper_process.poll()
+        if helper_exit_code is not None:
+            self.diagnostics.increment("helper_process_exits")
+            self.diagnostics.record(
+                "error",
+                "runtime",
+                "Helper process exited",
+                {"exit_code": helper_exit_code},
+            )
+            self._request_session_recovery("helper_process_exit", immediate=True)
+            return
+
+        reachable = helper_status is not None
+        _, changed = self._helper_reachable_state.update(reachable, now, self._state_debounce_s)
+        if changed and self._helper_reachable_state.stable is not None:
+            self.diagnostics.record(
+                "info",
+                "runtime",
+                "Helper control status reachable={0}".format(self._helper_reachable_state.stable),
+            )
+
+        if helper_status is not None:
+            if self._status_unknown_since > 0.0:
+                self.diagnostics.record("info", "runtime", "Helper status recovered")
+            self._status_unknown_since = 0.0
+            return
+
+        self.diagnostics.increment("helper_status_unknown")
+        if self._status_unknown_since <= 0.0:
+            self._status_unknown_since = now
+            self.diagnostics.record(
+                "warning",
+                "runtime",
+                "Helper status unavailable; waiting grace window",
+                {"grace_s": self._status_unknown_grace_s},
+            )
+            return
+
+        unknown_for = now - self._status_unknown_since
+        if unknown_for >= self._status_unknown_grace_s:
+            self._publish_reconnect_request("helper_status_unknown", now)
+        if unknown_for >= max(self._network_recovery_after_s, self._status_unknown_grace_s):
+            self._request_session_recovery("helper_status_unknown_timeout")
+
+    def _track_connection_state(self, helper_status: Optional[Dict[str, Any]]) -> None:
+        if helper_status is None:
+            return
+
+        now = time.monotonic()
         webrtc_connected = bool(helper_status.get("webrtc_connected", False))
+        control_connected = bool(helper_status.get("control_connected", False))
+
+        _, webrtc_changed = self._webrtc_state.update(webrtc_connected, now, self._state_debounce_s)
+        if webrtc_changed:
+            self.diagnostics.record("info", "runtime", "WebRTC connected={0}".format(webrtc_connected))
+
+        _, control_changed = self._control_state.update(control_connected, now, self._state_debounce_s)
+        if control_changed:
+            self.diagnostics.record("info", "runtime", "Control channel connected={0}".format(control_connected))
 
         if webrtc_connected:
             self._webrtc_connected_once = True
             self._webrtc_disconnected_since = 0.0
+            if control_connected:
+                self._control_disconnected_since = 0.0
+        elif self._webrtc_connected_once:
+            if self._webrtc_disconnected_since <= 0.0:
+                self._webrtc_disconnected_since = now
+                self.diagnostics.record(
+                    "warning",
+                    "runtime",
+                    "WebRTC disconnected; waiting grace window",
+                    {"grace_s": self._webrtc_disconnect_grace_s},
+                )
+            disconnected_for = now - self._webrtc_disconnected_since
+            if disconnected_for >= self._webrtc_disconnect_grace_s:
+                self._publish_reconnect_request("webrtc_disconnected", now)
+            if disconnected_for >= self._network_recovery_after_s:
+                self._request_session_recovery("webrtc_disconnected_timeout")
+
+        if webrtc_connected and not control_connected:
+            if self._control_disconnected_since <= 0.0:
+                self._control_disconnected_since = now
+                self.diagnostics.record(
+                    "warning",
+                    "runtime",
+                    "Control channel disconnected; waiting grace window",
+                    {"grace_s": self._control_disconnect_grace_s},
+                )
+            control_for = now - self._control_disconnected_since
+            if control_for >= self._control_disconnect_grace_s:
+                self._publish_reconnect_request("control_channel_disconnected", now)
+            if control_for >= max(self._network_recovery_after_s * 0.5, self._control_disconnect_grace_s * 2.0):
+                self._request_session_recovery("control_channel_timeout")
+        elif control_connected:
+            self._control_disconnected_since = 0.0
+
+    def _publish_reconnect_request(self, reason: str, now_monotonic: Optional[float] = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if (now - self._last_reconnect_request_ts) < self._reconnect_request_cooldown_s:
+            return False
+        self._last_reconnect_request_ts = now
+        self.state_publisher.publish_reconnect_request(reason)
+        self.diagnostics.increment("reconnect_requests_published")
+        self.diagnostics.record("warning", "runtime", "Published reconnect_request", {"reason": reason})
+        return True
+
+    def _request_session_recovery(self, reason: str, immediate: bool = False) -> bool:
+        with self._lock:
+            if not self._desired_running:
+                return False
+            if self._poll_stop.is_set():
+                return False
+            if self._recovery_in_progress:
+                return False
+            if self._recovery_thread and self._recovery_thread.is_alive():
+                return False
+            now = time.monotonic()
+            if (not immediate) and now < self._next_recovery_allowed_ts:
+                return False
+
+            self._last_recovery_reason = str(reason)
+            self._recovery_thread = threading.Thread(
+                target=self._recovery_worker,
+                name="omniscient-stream-recovery",
+                args=(self._last_recovery_reason,),
+                daemon=True,
+            )
+            self._recovery_thread.start()
+            return True
+
+    def _recovery_worker(self, reason: str) -> None:
+        with self._lock:
+            if not self._desired_running:
+                self._recovery_thread = None
+                return
+            self._recovery_in_progress = True
+            self._recovery_attempt += 1
+            attempt = self._recovery_attempt
+            was_paused = self.session.status.phase == SessionPhase.PAUSED
+            session_id = self.session.status.session_id or self.session.config.session_id
+            signaling_url = self.session.status.signaling_url or self.session.config.signaling_url
+            config = StreamConfig.from_dict(self.session.config.to_dict())
+
+        self.diagnostics.increment("session_recovery_attempts")
+        self.diagnostics.record(
+            "warning",
+            "runtime",
+            "Attempting session recovery",
+            {"reason": reason, "attempt": attempt},
+        )
+
+        success = False
+        try:
+            with self._lock:
+                if self._desired_running:
+                    self.session.stop_session()
+                    success = self.session.start_session(
+                        session_id=session_id,
+                        signaling_url=signaling_url,
+                        config=config,
+                    )
+                    if success and was_paused:
+                        self.session.pause_session()
+        except Exception:
+            logger.exception("Recovery worker failed")
+            success = False
+
+        with self._lock:
+            now = time.monotonic()
+            if success:
+                self._recovery_attempt = 0
+                self._next_recovery_allowed_ts = 0.0
+                self._last_recovery_success_ts = now
+                self._reset_health_tracking()
+                self.diagnostics.increment("session_recovery_success")
+                self.diagnostics.record(
+                    "info",
+                    "runtime",
+                    "Session recovery succeeded",
+                    {"reason": reason},
+                )
+                self._post_main_thread_event()
+            else:
+                backoff = self._compute_recovery_backoff(
+                    self._recovery_attempt,
+                    self._recovery_backoff_base_s,
+                    self._recovery_backoff_max_s,
+                )
+                self._next_recovery_allowed_ts = now + backoff
+                self.diagnostics.increment("session_recovery_failures")
+                self.diagnostics.record(
+                    "error",
+                    "runtime",
+                    "Session recovery failed",
+                    {
+                        "reason": reason,
+                        "attempt": self._recovery_attempt,
+                        "next_retry_s": backoff,
+                    },
+                )
+            self._recovery_in_progress = False
+            self._recovery_thread = None
+
+    @staticmethod
+    def _safe_float(value: Any, default: float = 0.0) -> float:
+        try:
+            parsed = float(value)
+            if not math.isfinite(parsed):
+                return float(default)
+            return parsed
+        except (TypeError, ValueError):
+            return float(default)
+
+    @staticmethod
+    def _series_avg(values: Deque[float]) -> float:
+        if not values:
+            return 0.0
+        return float(sum(values)) / float(len(values))
+
+    @staticmethod
+    def _series_p95(values: Deque[float]) -> float:
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        idx = int((len(ordered) - 1) * 0.95)
+        return float(ordered[idx])
+
+    def _record_clock_sync_ping(self, payload: Dict[str, Any], recv_epoch_ns: int) -> None:
+        client_send_epoch_ns = self._safe_int(payload.get("clientSendEpochNs"), 0)
+        if client_send_epoch_ns <= 0:
             return
 
-        if not self._webrtc_connected_once:
+        age_ms = (float(recv_epoch_ns) - float(client_send_epoch_ns)) / 1_000_000.0
+        if not math.isfinite(age_ms) or age_ms < 0.0 or age_ms > 120000.0:
             return
 
-        if self._webrtc_disconnected_since <= 0.0:
-            self._webrtc_disconnected_since = time.monotonic()
+        self._clock_sync_samples_ms.append(float(age_ms))
+        self.diagnostics.increment("clock_sync_pings_received")
+        self.diagnostics.set_gauge("clock_sync_age_ms_latest", age_ms)
+        self.diagnostics.set_gauge("clock_sync_age_ms_avg", self._series_avg(self._clock_sync_samples_ms))
+        self.diagnostics.set_gauge("clock_sync_age_ms_p95", self._series_p95(self._clock_sync_samples_ms))
+
+    def _publish_latency_report(self, helper_status: Optional[Dict[str, Any]]) -> None:
+        if helper_status is None:
             return
 
         now = time.monotonic()
-        disconnected_for = now - self._webrtc_disconnected_since
-        if disconnected_for < 2.0:
-            return
-        if (now - self._last_reconnect_request_ts) < 5.0:
-            return
+        latency_payload = helper_status.get("latency")
+        latency = latency_payload if isinstance(latency_payload, dict) else None
 
-        self._last_reconnect_request_ts = now
-        self.state_publisher.publish_reconnect_request("webrtc_disconnected")
-        self.diagnostics.record("warning", "runtime", "Published reconnect_request")
+        encoding_fps = self._safe_float(helper_status.get("encoding_fps"), 0.0)
+        dropped_frames = self._safe_int(helper_status.get("dropped_frames"), 0)
+        dropped_depth_frames = self._safe_int(helper_status.get("dropped_depth_frames"), 0)
+        bitrate_kbps = self._safe_int(helper_status.get("current_bitrate_kbps"), 0)
+        rtt_ms = self._safe_float(helper_status.get("rtt_ms"), 0.0)
+
+        self.diagnostics.set_gauge("helper_encoding_fps", encoding_fps)
+        self.diagnostics.set_gauge("helper_rtt_ms", rtt_ms)
+        self.diagnostics.set_gauge("helper_bitrate_kbps", float(bitrate_kbps))
+        self.diagnostics.set_counter("helper_dropped_frames", dropped_frames)
+        self.diagnostics.set_counter("helper_dropped_depth_frames", dropped_depth_frames)
+
+        if latency is not None:
+            for key, gauge_key in (
+                ("capture_to_helper_ms_avg", "latency_capture_to_helper_ms_avg"),
+                ("capture_to_helper_ms_p95", "latency_capture_to_helper_ms_p95"),
+                ("helper_total_ms_avg", "latency_helper_total_ms_avg"),
+                ("helper_total_ms_p95", "latency_helper_total_ms_p95"),
+                ("encode_ms_avg", "latency_encode_ms_avg"),
+                ("send_video_ms_avg", "latency_send_video_ms_avg"),
+                ("send_camera_ms_avg", "latency_send_camera_ms_avg"),
+                ("depth_ms_avg", "latency_depth_ms_avg"),
+                ("hotspot_ms_avg", "latency_hotspot_ms_avg"),
+            ):
+                self.diagnostics.set_gauge(gauge_key, self._safe_float(latency.get(key), 0.0))
+            self.diagnostics.set_counter(
+                "latency_sample_count",
+                self._safe_int(latency.get("sample_count"), 0),
+            )
+
+        if (now - self._last_latency_report_ts) < self._latency_report_interval_s:
+            return
+        self._last_latency_report_ts = now
+
+        clock_avg = self._series_avg(self._clock_sync_samples_ms)
+        clock_p95 = self._series_p95(self._clock_sync_samples_ms)
+
+        report: Dict[str, Any] = {
+            "type": "latency_report",
+            "ts": time.time(),
+            "encoding_fps": encoding_fps,
+            "dropped_frames": dropped_frames,
+            "dropped_depth_frames": dropped_depth_frames,
+            "current_bitrate_kbps": bitrate_kbps,
+            "rtt_ms": rtt_ms,
+            "clock_age_ms_avg": clock_avg,
+            "clock_age_ms_p95": clock_p95,
+            "clock_samples": len(self._clock_sync_samples_ms),
+        }
+        if latency is not None:
+            report["latency"] = latency
+
+        self.state_publisher.publish_latency_report(report)
+        self.diagnostics.increment("latency_reports_published")
+
+        if (now - self._last_latency_log_ts) >= max(1.0, self._latency_report_interval_s * 3.0):
+            self._last_latency_log_ts = now
+            logger.info(
+                "Omniscient latency: rtt=%.1fms fps=%.1f dropped=%d clock_p95=%.1fms",
+                rtt_ms,
+                encoding_fps,
+                dropped_frames,
+                clock_p95,
+            )
 
     def _udp_loop(self) -> None:
         while not self._poll_stop.is_set():
@@ -681,13 +1157,17 @@ class StreamRuntime:
         self.session.capture_tick()
         self._refresh_status_ui()
 
-    def _emit_status_logs(self, helper_status: Dict[str, Any]) -> None:
+    def _emit_status_logs(self, helper_status: Optional[Dict[str, Any]]) -> None:
+        reachable = helper_status is not None
+        status_payload = helper_status or {}
         payload = {
             "phase": self.session.status.phase.value,
             "helper_running": self.session.status.helper_running,
-            "webrtc_connected": bool(helper_status.get("webrtc_connected", False)),
-            "control_connected": bool(helper_status.get("control_connected", False)),
+            "helper_reachable": reachable,
+            "webrtc_connected": bool(status_payload.get("webrtc_connected", False)),
+            "control_connected": bool(status_payload.get("control_connected", False)),
             "ready": None if self._ready_state is None else self._ready_state.ready,
+            "recovering": bool(self._recovery_in_progress),
         }
         signature = json.dumps(payload, sort_keys=True)
         if signature != self._last_status_signature:
@@ -705,11 +1185,16 @@ class StreamRuntime:
 
         if status.phase == SessionPhase.ERROR and status.last_error:
             text = "Omniscient Stream error: {0}".format(status.last_error)
+        elif self._recovery_in_progress:
+            text = "Omniscient Stream recovering | reason={0}".format(self._last_recovery_reason or "unknown")
         elif status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED):
             hs = status.last_helper_status or {}
             webrtc = bool(hs.get("webrtc_connected", False))
             control = bool(hs.get("control_connected", False))
-            if ready is False and not webrtc:
+            helper_reachable = self._helper_reachable_state.stable
+            if helper_reachable is False:
+                text = "Omniscient Stream {0} | helper unreachable".format(status.phase.value)
+            elif ready is False and not webrtc:
                 text = "Omniscient Stream running | waiting for iOS scan"
             elif ready is True and not webrtc:
                 text = "Omniscient Stream running | iOS ready, connecting"

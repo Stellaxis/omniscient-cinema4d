@@ -33,6 +33,7 @@ class StreamDiagnostics:
     def __init__(self, max_events: int = 300):
         self._events: Deque[DiagnosticEvent] = deque(maxlen=max_events)
         self._counters: Dict[str, int] = {}
+        self._gauges: Dict[str, float] = {}
         self._last_error: Optional[str] = None
         self._lock = Lock()
 
@@ -72,6 +73,14 @@ class StreamDiagnostics:
         with self._lock:
             return self._counters.get(key, 0)
 
+    def set_gauge(self, key: str, value: float) -> None:
+        with self._lock:
+            self._gauges[key] = float(value)
+
+    def get_gauge(self, key: str) -> float:
+        with self._lock:
+            return float(self._gauges.get(key, 0.0))
+
     def last_error(self) -> Optional[str]:
         with self._lock:
             return self._last_error
@@ -82,6 +91,6 @@ class StreamDiagnostics:
             return {
                 "events": events,
                 "counters": dict(self._counters),
+                "gauges": dict(self._gauges),
                 "last_error": self._last_error,
             }
-
