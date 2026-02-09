@@ -1,10 +1,4 @@
-"""Stream runtime scaffold for Omniscient Cinema 4D.
-
-M0 goal:
-- Define module boundaries and lifecycle interfaces.
-- Keep implementations lightweight and safe defaults.
-- Avoid hard dependency on Cinema 4D APIs in this layer.
-"""
+"""Stream runtime modules for Omniscient Cinema 4D."""
 
 from .models import (
     SessionPhase,
@@ -21,6 +15,7 @@ from .viewport_capture import ViewportCapture, ViewportFrame
 from .c4d_actions import C4DActions, ActionResult
 from .session_manager import StreamSessionManager
 from .runtime import OMNISCIENT_STREAM_EVENT_ID, StreamRuntime, get_stream_runtime
+from .pairing import PairingInfo, create_pairing_info, make_pairing_url, make_session_id
 
 __all__ = [
     "ActionResult",
@@ -42,4 +37,8 @@ __all__ = [
     "ViewportFrame",
     "get_stream_runtime",
     "OMNISCIENT_STREAM_EVENT_ID",
+    "PairingInfo",
+    "create_pairing_info",
+    "make_pairing_url",
+    "make_session_id",
 ]

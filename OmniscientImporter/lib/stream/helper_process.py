@@ -30,9 +30,12 @@ class HelperProcessConfig:
     env_overrides: Dict[str, str] = field(default_factory=dict)
     cwd: Optional[str] = None
 
-    def build_command(self) -> List[str]:
-        cmd = [
-            self.executable_path,
+    def _is_launch_script(self) -> bool:
+        base = os.path.basename(self.executable_path).lower()
+        return base in ("launch.sh", "launch")
+
+    def _build_helper_args(self) -> List[str]:
+        args = [
             "--shm",
             self.shared_memory_path,
             "--socket",
@@ -43,12 +46,41 @@ class HelperProcessConfig:
             str(self.tcp_port),
         ]
         if self.use_webrtc:
-            cmd.append("--webrtc")
+            args.append("--webrtc")
         if self.signaling_url:
-            cmd.extend(["--signaling-url", self.signaling_url])
+            args.extend(["--signaling-url", self.signaling_url])
         if self.session_id:
-            cmd.extend(["--session-id", self.session_id])
-        cmd.extend(self.extra_args)
+            args.extend(["--session-id", self.session_id])
+        args.extend(self.extra_args)
+        return args
+
+    def _build_helper_args_for_launch_script(self) -> List[str]:
+        args: List[str] = []
+        if self.tcp_port != 8765:
+            args.extend(["--tcp-port", str(self.tcp_port)])
+        if self.use_webrtc:
+            args.append("--webrtc")
+        if self.signaling_url:
+            args.extend(["--signaling-url", self.signaling_url])
+        if self.session_id:
+            args.extend(["--session-id", self.session_id])
+        args.extend(self.extra_args)
+        return args
+
+    def build_command(self) -> List[str]:
+        if self._is_launch_script():
+            cmd = [self.executable_path]
+            level = self.log_level.lower()
+            if level == "debug":
+                cmd.append("--debug")
+            elif level == "trace":
+                cmd.append("--trace")
+            cmd.append("--")
+            cmd.extend(self._build_helper_args_for_launch_script())
+            return cmd
+
+        cmd = [self.executable_path]
+        cmd.extend(self._build_helper_args())
         return cmd
 
 

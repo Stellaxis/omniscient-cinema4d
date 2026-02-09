@@ -168,6 +168,96 @@ class C4DActions:
         if self.state_callback:
             self.state_callback(msg_type, payload)
 
+    @staticmethod
+    def _doc_fps(doc: Any) -> int:
+        try:
+            return max(1, int(doc.GetFps()))
+        except Exception:
+            return 30
+
+    @staticmethod
+    def _timeline_bounds(doc: Any, fps: int) -> Tuple[int, int]:
+        try:
+            start = doc.GetMinTime().GetFrame(fps)
+            end = doc.GetMaxTime().GetFrame(fps)
+            if start <= end:
+                return start, end
+            return end, start
+        except Exception:
+            return 0, 0
+
+    def _set_document_frame(self, doc: Any, frame: int, fps: int) -> int:
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return int(frame)
+
+        start, end = self._timeline_bounds(doc, fps)
+        clamped = max(start, min(int(frame), end))
+        target = c4d.BaseTime(clamped, fps)
+
+        set_doc_time = getattr(c4d.documents, "SetDocumentTime", None)
+        if callable(set_doc_time):
+            try:
+                if set_doc_time(doc, target):
+                    return clamped
+            except Exception:
+                pass
+
+        try:
+            doc.SetTime(target)
+        except Exception:
+            pass
+        return clamped
+
+    @staticmethod
+    def _set_timeline_playback(doc: Any, playing: bool, forward: bool = True) -> bool:
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return False
+
+        run_animation = getattr(c4d.documents, "RunAnimation", None)
+        if not callable(run_animation):
+            return False
+        try:
+            return bool(run_animation(doc, not playing, bool(forward)))
+        except Exception:
+            return False
+
+    def _emit_timeline_state_for_doc(self, doc: Any) -> None:
+        fps = self._doc_fps(doc)
+        start, end = self._timeline_bounds(doc, fps)
+        frame = start
+        try:
+            frame = int(doc.GetTime().GetFrame(fps))
+        except Exception:
+            pass
+
+        self._emit_state(
+            "timeline_state",
+            {
+                "frame": frame,
+                "start": start,
+                "end": end,
+                "fps": fps,
+                "playing": self._timeline_playing,
+                "recording": self._timeline_recording,
+                "focal_length": self._current_focal_mm,
+                "ts": time.time(),
+            },
+        )
+
+    def queue_timeline_snapshot(self) -> None:
+        def _apply() -> ActionResult:
+            doc = self._active_doc()
+            if doc is None:
+                return ActionResult(False, "No active document")
+            self._emit_timeline_state_for_doc(doc)
+            return ActionResult(True, "Published timeline snapshot")
+
+        self.action_queue.submit(_apply)
+
     def _handle_cam_motion(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply() -> ActionResult:
             try:
@@ -282,37 +372,41 @@ class C4DActions:
             if doc is None:
                 return ActionResult(False, "No active document")
 
-            fps = max(1, int(doc.GetFps()))
+            fps = self._doc_fps(doc)
             changed = False
 
             if action == "set_frame":
-                frame = self._safe_int(payload.get("frame"), 0)
-                doc.SetTime(c4d.BaseTime(frame, fps))
+                frame = self._safe_int(payload.get("frame"), doc.GetTime().GetFrame(fps))
+                self._set_document_frame(doc, frame, fps)
                 changed = True
-            elif action == "step":
+            elif action in ("step", "step_forward", "next_frame"):
                 direction = self._safe_int(payload.get("direction"), 1)
                 direction = -1 if direction < 0 else 1
                 current_frame = doc.GetTime().GetFrame(fps)
-                doc.SetTime(c4d.BaseTime(current_frame + direction, fps))
+                self._set_document_frame(doc, current_frame + direction, fps)
                 changed = True
+            elif action in ("step_back", "step_backward", "prev_frame", "previous_frame"):
+                current_frame = doc.GetTime().GetFrame(fps)
+                self._set_document_frame(doc, current_frame - 1, fps)
+                changed = True
+            elif action == "seek":
+                frame = self._safe_int(payload.get("frame"), doc.GetTime().GetFrame(fps))
+                self._set_document_frame(doc, frame, fps)
+                changed = True
+            elif action in ("play_back", "play_backward"):
+                changed = self._set_timeline_playback(doc, True, forward=False)
+                self._timeline_playing = True
             elif action in ("play", "play_forward", "resume"):
+                changed = self._set_timeline_playback(doc, True)
                 self._timeline_playing = True
             elif action in ("pause", "stop"):
+                changed = self._set_timeline_playback(doc, False)
                 self._timeline_playing = False
 
             if changed:
                 c4d.EventAdd()
 
-            self._emit_state(
-                "timeline_state",
-                {
-                    "frame": doc.GetTime().GetFrame(fps),
-                    "fps": fps,
-                    "playing": self._timeline_playing,
-                    "recording": self._timeline_recording,
-                    "ts": time.time(),
-                },
-            )
+            self._emit_timeline_state_for_doc(doc)
             return ActionResult(True, "Applied timeline {0}".format(action or "noop"))
 
         self.action_queue.submit(_apply)
@@ -395,22 +489,41 @@ class C4DActions:
             self._timeline_recording = False
 
         def _apply() -> ActionResult:
-            self._emit_state(
-                "timeline_state",
-                {
-                    "recording": self._timeline_recording,
-                    "playing": self._timeline_playing,
-                    "focal_length": self._current_focal_mm,
-                    "ts": time.time(),
-                },
-            )
+            doc = self._active_doc()
+            if doc is not None:
+                self._emit_timeline_state_for_doc(doc)
+            else:
+                self._emit_state(
+                    "timeline_state",
+                    {
+                        "recording": self._timeline_recording,
+                        "playing": self._timeline_playing,
+                        "focal_length": self._current_focal_mm,
+                        "ts": time.time(),
+                    },
+                )
             return ActionResult(True, "Applied camera_record")
 
         self.action_queue.submit(_apply)
         return ActionResult(True, "Queued camera_record")
 
     def _handle_playerReady(self, payload: Dict[str, Any]) -> ActionResult:
-        return ActionResult(True, "playerReady acknowledged")
+        def _apply() -> ActionResult:
+            doc = self._active_doc()
+            if doc is not None:
+                self._emit_timeline_state_for_doc(doc)
+            self._emit_state(
+                "focal_length",
+                {
+                    "mm": self._current_focal_mm,
+                    "focal_length": self._current_focal_mm,
+                    "ts": time.time(),
+                },
+            )
+            return ActionResult(True, "playerReady acknowledged")
+
+        self.action_queue.submit(_apply)
+        return ActionResult(True, "Queued playerReady")
 
     def _handle_clock_sync_ping(self, payload: Dict[str, Any]) -> ActionResult:
         seq = payload.get("seq")

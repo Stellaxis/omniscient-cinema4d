@@ -54,7 +54,7 @@ class StreamSessionManager:
             self._set_error("Failed to start helper process")
             return False
 
-        if not self.helper_process.wait_until_ready():
+        if not self.helper_process.wait_until_ready(timeout_s=30.0):
             self._set_error("Helper did not become ready")
             self.helper_process.stop()
             return False
@@ -82,7 +82,10 @@ class StreamSessionManager:
 
         self.status.phase = SessionPhase.RUNNING
         self.viewport_capture.configure(self.config.width, self.config.height)
-        self.viewport_capture.start()
+        if self.config.viewport_enabled:
+            self.viewport_capture.start()
+        else:
+            self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session started")
         return True
 
@@ -123,7 +126,10 @@ class StreamSessionManager:
             self._set_error("Failed to resume helper stream")
             return False
         self.status.phase = SessionPhase.RUNNING
-        self.viewport_capture.start()
+        if self.config.viewport_enabled:
+            self.viewport_capture.start()
+        else:
+            self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session resumed")
         return True
 
@@ -134,6 +140,11 @@ class StreamSessionManager:
             self._set_error("Failed to configure helper stream")
             return False
         self.viewport_capture.configure(config.width, config.height)
+        if self.status.phase == SessionPhase.RUNNING:
+            if config.viewport_enabled:
+                self.viewport_capture.start()
+            else:
+                self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session reconfigured")
         return True
 

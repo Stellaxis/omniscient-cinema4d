@@ -153,7 +153,7 @@ class HelperControlClient:
         *,
         session_id: Optional[str] = None,
         signaling_url: Optional[str] = None,
-        timeout_s: float = 5.0,
+        timeout_s: float = 20.0,
     ) -> Optional[ControlResponse]:
         return self.send_command(
             "start",

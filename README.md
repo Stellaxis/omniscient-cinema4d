@@ -44,6 +44,26 @@ To use the Omniscient Cinema 4D plugin, follow these steps:
    - **Menu Import**: Go to `Extensions > Omniscient Importer` and select the `.omni` file you exported.
 4. The camera, mesh, and video will be automatically imported into your scene.
 
+## Streaming (iOS Remote)
+
+The plugin now includes an Omniscient iOS remote streaming control path through `omniscient-helper`.
+
+1. In Cinema 4D, run `Extensions > Omniscient Stream`.
+2. A pairing URL and QR SVG path will be shown. The QR SVG is also opened automatically by default.
+3. In Omniscient iOS (Blender remote flow), scan the QR.
+4. Use `Extensions > Omniscient Stream Pause/Resume` to pause or resume the helper session.
+5. Run `Extensions > Omniscient Stream` again to stop the stream.
+
+Optional environment variables:
+
+- `OMNISCIENT_HELPER_BIN`: path to helper executable or `scripts/launch.sh`.
+- `OMNISCIENT_HELPER_DIR`: helper repo root (used for local signaling discovery).
+- `OMNISCIENT_SIGNALING_URL`: explicit signaling URL (if not set, plugin attempts local signaling first).
+- `OMNISCIENT_SESSION_ID`: fixed session ID (if not set, generated automatically).
+- `OMNISCIENT_C4D_CONTROL_ONLY`: `1` by default (control-only mode for M1). Set `0` to allow viewport streaming paths.
+- `OMNISCIENT_C4D_VIEWPORT_ENABLED`: force-enable/disable viewport channel (`1`/`0`).
+- `OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL`: timeline state poll cadence in seconds (default `0.25`).
+
 ## Compatibility
 
 - **Tested Cinema 4D Versions**: R26.107, 2023.1.3, 2023.2, 2024.0.2
