@@ -65,18 +65,52 @@ class LocalSignalingServer:
 
     @staticmethod
     def _discover_helper_dir() -> Optional[str]:
-        env = os.environ.get("OMNISCIENT_HELPER_DIR")
-        if env and os.path.isdir(env):
-            return env
+        def normalize(path: str) -> str:
+            return os.path.abspath(os.path.expanduser(path))
 
-        cwd = os.getcwd()
+        def is_helper_dir(path: str) -> bool:
+            scripts_dir = os.path.join(path, "scripts")
+            return os.path.isdir(path) and os.path.isdir(scripts_dir)
+
+        checked = set()
+
+        def probe(path: str) -> Optional[str]:
+            candidate = normalize(path)
+            if candidate in checked:
+                return None
+            checked.add(candidate)
+            if is_helper_dir(candidate):
+                return candidate
+            return None
+
+        env = os.environ.get("OMNISCIENT_HELPER_DIR")
+        if env:
+            direct = probe(env)
+            if direct:
+                return direct
+
+        helper_bin = os.environ.get("OMNISCIENT_HELPER_BIN")
+        if helper_bin:
+            helper_bin_abs = normalize(helper_bin)
+            derived = probe(os.path.join(os.path.dirname(helper_bin_abs), ".."))
+            if derived:
+                return derived
+
+        module_dir = normalize(os.path.dirname(__file__))
+        repo_root = normalize(os.path.join(module_dir, "..", "..", ".."))
+        cwd = normalize(os.getcwd())
+
         candidates = [
-            os.path.abspath(os.path.join(cwd, "..", "omniscient-helper")),
-            os.path.abspath(os.path.join(cwd, "..", "..", "omniscient-helper")),
+            os.path.join(cwd, "..", "omniscient-helper"),
+            os.path.join(cwd, "..", "..", "omniscient-helper"),
+            os.path.join(repo_root, "..", "omniscient-helper"),
+            os.path.join(repo_root, "omniscient-helper"),
+            os.path.join(repo_root, "..", "..", "omniscient-helper"),
         ]
         for path in candidates:
-            if os.path.isdir(path):
-                return path
+            resolved = probe(path)
+            if resolved:
+                return resolved
         return None
 
     @staticmethod

@@ -76,8 +76,27 @@ class OmniscientStreamCommand(c4d.plugins.CommandData):
                 )
             )
         else:
+            snapshot = runtime.get_diagnostics_snapshot()
+            session = snapshot.get("session", {})
+            diagnostics = snapshot.get("diagnostics", {})
+            last_error = (
+                session.get("last_error")
+                or diagnostics.get("last_error")
+                or "Unknown startup error (check C4D console)."
+            )
+            helper_executable = runtime.helper_process.config.executable_path
+            signaling_hint = signaling_url or runtime.session.config.signaling_url or "(default)"
+
             c4d.gui.MessageDialog(
-                "Failed to start Omniscient stream.\nSet OMNISCIENT_HELPER_BIN / OMNISCIENT_SIGNALING_URL and retry."
+                "Failed to start Omniscient stream.\n\n"
+                "Error: {0}\n"
+                "Helper executable: {1}\n"
+                "Signaling URL: {2}\n\n"
+                "Set OMNISCIENT_HELPER_BIN or OMNISCIENT_HELPER_DIR if auto-discovery is unavailable.".format(
+                    last_error,
+                    helper_executable,
+                    signaling_hint,
+                )
             )
         return True
 
