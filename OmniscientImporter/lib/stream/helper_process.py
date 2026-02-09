@@ -1,0 +1,137 @@
+"""Helper sidecar process lifecycle management."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+from threading import Lock
+from typing import Dict, List, Optional
+
+
+DEFAULT_SHM_PATH = "/tmp/omniscient_viewport.shm"
+DEFAULT_SOCKET_PATH = "/tmp/omniscient_helper.sock"
+
+
+@dataclass
+class HelperProcessConfig:
+    """Launch configuration for `omniscient-helper`."""
+
+    executable_path: str = "omniscient-helper"
+    shared_memory_path: str = DEFAULT_SHM_PATH
+    socket_path: str = DEFAULT_SOCKET_PATH
+    log_level: str = "info"
+    tcp_port: int = 8765
+    use_webrtc: bool = True
+    signaling_url: Optional[str] = None
+    session_id: Optional[str] = None
+    extra_args: List[str] = field(default_factory=list)
+    env_overrides: Dict[str, str] = field(default_factory=dict)
+    cwd: Optional[str] = None
+
+    def build_command(self) -> List[str]:
+        cmd = [
+            self.executable_path,
+            "--shm",
+            self.shared_memory_path,
+            "--socket",
+            self.socket_path,
+            "--log-level",
+            self.log_level,
+            "--tcp-port",
+            str(self.tcp_port),
+        ]
+        if self.use_webrtc:
+            cmd.append("--webrtc")
+        if self.signaling_url:
+            cmd.extend(["--signaling-url", self.signaling_url])
+        if self.session_id:
+            cmd.extend(["--session-id", self.session_id])
+        cmd.extend(self.extra_args)
+        return cmd
+
+
+class HelperProcess:
+    """Owns the helper subprocess for the session lifetime."""
+
+    def __init__(self, config: HelperProcessConfig):
+        self.config = config
+        self._proc: Optional[subprocess.Popen] = None
+        self._lock = Lock()
+
+    @property
+    def pid(self) -> Optional[int]:
+        return None if self._proc is None else self._proc.pid
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def poll(self) -> Optional[int]:
+        if self._proc is None:
+            return None
+        return self._proc.poll()
+
+    def start(self) -> bool:
+        with self._lock:
+            if self.is_running():
+                return True
+
+            env = os.environ.copy()
+            env.update(self.config.env_overrides)
+
+            cmd = self.config.build_command()
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    cwd=self.config.cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                self._proc = None
+                return False
+
+            return True
+
+    def wait_until_ready(self, timeout_s: float = 5.0, poll_interval_s: float = 0.05) -> bool:
+        deadline = time.monotonic() + max(timeout_s, 0.0)
+        while time.monotonic() <= deadline:
+            if not self.is_running():
+                return False
+            if os.path.exists(self.config.socket_path):
+                return True
+            time.sleep(poll_interval_s)
+        return False
+
+    def stop(self, timeout_s: float = 2.0) -> bool:
+        with self._lock:
+            if self._proc is None:
+                return True
+            proc = self._proc
+
+            if proc.poll() is not None:
+                self._proc = None
+                return True
+
+            proc.terminate()
+            deadline = time.monotonic() + max(timeout_s, 0.0)
+            while time.monotonic() <= deadline:
+                if proc.poll() is not None:
+                    self._proc = None
+                    return True
+                time.sleep(0.05)
+
+            proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self._proc = None
+            return True
+
+    def restart(self, timeout_s: float = 2.0) -> bool:
+        self.stop(timeout_s=timeout_s)
+        return self.start()
