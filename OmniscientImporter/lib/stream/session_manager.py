@@ -86,6 +86,7 @@ class StreamSessionManager:
             self.config.width,
             self.config.height,
             target_fps=self.config.target_fps,
+            depth_enabled=self.config.depth_enabled,
         )
         if self.config.viewport_enabled:
             if not self.viewport_capture.start():
@@ -154,7 +155,12 @@ class StreamSessionManager:
             self._set_error("Failed to configure helper stream")
             return False
         self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
-        self.viewport_capture.configure(config.width, config.height, target_fps=config.target_fps)
+        self.viewport_capture.configure(
+            config.width,
+            config.height,
+            target_fps=config.target_fps,
+            depth_enabled=config.depth_enabled,
+        )
         if self.status.phase == SessionPhase.RUNNING:
             if config.viewport_enabled:
                 self.viewport_capture.start()
@@ -224,6 +230,11 @@ class StreamSessionManager:
         self.diagnostics.set_counter("viewport_frames_written", stats.frames_written)
         self.diagnostics.set_counter("viewport_frames_dropped", stats.frames_dropped)
         self.diagnostics.set_counter("viewport_capture_errors", stats.capture_errors)
+        self.diagnostics.set_counter("viewport_depth_frames_attempted", stats.depth_frames_attempted)
+        self.diagnostics.set_counter("viewport_depth_frames_captured", stats.depth_frames_captured)
+        self.diagnostics.set_counter("viewport_depth_frames_fallback", stats.depth_frames_fallback)
+        self.diagnostics.set_counter("viewport_depth_frames_missing", stats.depth_frames_missing)
+        self.diagnostics.set_counter("viewport_depth_capture_errors", stats.depth_capture_errors)
         self.diagnostics.set_counter("viewport_shm_written", shm.frames_written)
         self.diagnostics.set_counter("viewport_shm_dropped_busy", shm.frames_dropped_busy)
         self.diagnostics.set_counter("viewport_shm_overwritten_ready", shm.frames_overwritten_ready)

@@ -220,6 +220,11 @@ class StreamRuntime:
                 os.environ.get("OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED", "0").lower()
                 in ("1", "true", "yes", "on")
             )
+        self.session.config.width, self.session.config.height = self._fit_dimensions_to_slot(
+            self.session.config.width,
+            self.session.config.height,
+            include_depth=self.session.config.depth_enabled,
+        )
 
         self.state_publisher.register_sink(self._send_state_to_helper_udp)
         self._register_control_handlers()
@@ -288,10 +293,22 @@ class StreamRuntime:
         if telemetry_toggle is not None:
             cfg.latency_telemetry_enabled = telemetry_toggle
 
+        depth_toggle = self._parse_bool(payload.get("depth_enabled", payload.get("depthEnabled")))
+        if depth_toggle is not None:
+            cfg.depth_enabled = depth_toggle
+
+        depth_downscale_value = payload.get("depth_downscale", payload.get("depthDownscale"))
+        if depth_downscale_value is not None:
+            cfg.depth_downscale = max(1, min(self._safe_int(depth_downscale_value, cfg.depth_downscale), 8))
+
         requested_w = self._safe_int(payload.get("width"), 0)
         requested_h = self._safe_int(payload.get("height"), 0)
         if requested_w > 0 and requested_h > 0:
-            cfg.width, cfg.height = self._fit_dimensions_to_slot(requested_w, requested_h)
+            cfg.width, cfg.height = self._fit_dimensions_to_slot(
+                requested_w,
+                requested_h,
+                include_depth=cfg.depth_enabled,
+            )
         elif resolution or aspect is not None:
             if not resolution:
                 resolution = self._infer_resolution_preset(cfg.width, cfg.height)
@@ -300,7 +317,17 @@ class StreamRuntime:
                 if aspect is not None
                 else (float(cfg.width) / float(cfg.height) if cfg.height > 0 else (16.0 / 9.0))
             )
-            cfg.width, cfg.height = self._resolve_stream_dimensions(resolution, ratio)
+            cfg.width, cfg.height = self._resolve_stream_dimensions(
+                resolution,
+                ratio,
+                include_depth=cfg.depth_enabled,
+            )
+        else:
+            cfg.width, cfg.height = self._fit_dimensions_to_slot(
+                cfg.width,
+                cfg.height,
+                include_depth=cfg.depth_enabled,
+            )
 
         try:
             self.session.configure_session(cfg)
@@ -316,6 +343,8 @@ class StreamRuntime:
                     "fps": cfg.target_fps,
                     "width": cfg.width,
                     "height": cfg.height,
+                    "depth_enabled": cfg.depth_enabled,
+                    "depth_downscale": cfg.depth_downscale,
                 },
             )
         except Exception:
@@ -397,11 +426,12 @@ class StreamRuntime:
         return "{0}p".format(closest)
 
     @staticmethod
-    def _fit_dimensions_to_slot(width: int, height: int) -> tuple[int, int]:
+    def _fit_dimensions_to_slot(width: int, height: int, include_depth: bool = False) -> tuple[int, int]:
         w = max(2, int(width))
         h = max(2, int(height))
         max_payload = max(4, SLOT_PAYLOAD_CAPACITY - 1024)
-        max_pixels = max(1, max_payload // 4)  # RGBA only, depth disabled for M2.
+        bytes_per_pixel = 8 if include_depth else 4
+        max_pixels = max(1, max_payload // bytes_per_pixel)
 
         pixels = w * h
         if pixels > max_pixels:
@@ -416,7 +446,12 @@ class StreamRuntime:
         return max(2, w), max(2, h)
 
     @classmethod
-    def _resolve_stream_dimensions(cls, resolution: str, aspect_ratio: float) -> tuple[int, int]:
+    def _resolve_stream_dimensions(
+        cls,
+        resolution: str,
+        aspect_ratio: float,
+        include_depth: bool = False,
+    ) -> tuple[int, int]:
         preset = str(resolution or "").strip().lower()
         if preset in ("sd", "540", "540p"):
             preset = "540p"
@@ -446,7 +481,7 @@ class StreamRuntime:
             w = int(base_short)
             h = int(round(float(w) / max(aspect, 1e-6)))
 
-        return cls._fit_dimensions_to_slot(w, h)
+        return cls._fit_dimensions_to_slot(w, h, include_depth=include_depth)
 
     def _send_state_to_helper_udp(self, payload: Dict[str, Any]) -> None:
         message = json.dumps(payload, separators=(",", ":")).encode("utf-8")

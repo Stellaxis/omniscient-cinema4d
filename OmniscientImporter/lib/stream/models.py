@@ -27,7 +27,7 @@ class StreamConfig:
     target_fps: int = 60
     jpeg_quality: int = 85
     h264_bitrate_kbps: int = 4000
-    depth_enabled: bool = True
+    depth_enabled: bool = False
     viewport_enabled: bool = True
     latency_telemetry_enabled: bool = False
     depth_downscale: int = 4
@@ -57,7 +57,7 @@ class StreamConfig:
             target_fps=int(payload.get("target_fps", 60)),
             jpeg_quality=int(payload.get("jpeg_quality", 85)),
             h264_bitrate_kbps=int(payload.get("h264_bitrate_kbps", 4000)),
-            depth_enabled=bool(payload.get("depth_enabled", True)),
+            depth_enabled=bool(payload.get("depth_enabled", False)),
             viewport_enabled=bool(payload.get("viewport_enabled", True)),
             latency_telemetry_enabled=bool(payload.get("latency_telemetry_enabled", False)),
             depth_downscale=int(payload.get("depth_downscale", 4)),
@@ -105,4 +105,3 @@ class StreamStatusSnapshot:
             "counters": dict(self.counters),
             "notes": dict(self.notes),
         }
-

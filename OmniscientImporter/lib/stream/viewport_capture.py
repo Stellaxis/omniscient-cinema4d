@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from array import array
 import json
 import logging
 import math
+import os
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .helper_process import DEFAULT_SHM_PATH
 from .shared_memory import SLOT_PAYLOAD_CAPACITY, SharedMemoryStats, SharedMemoryWriter
@@ -22,6 +25,8 @@ _IDENTITY_4X4_COL_MAJOR = [
     0.0, 0.0, 1.0, 0.0,
     0.0, 0.0, 0.0, 1.0,
 ]
+
+_TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 
 @dataclass
@@ -46,6 +51,11 @@ class ViewportCaptureStats:
     last_write_ms: float = 0.0
     last_frame_width: int = 0
     last_frame_height: int = 0
+    depth_frames_attempted: int = 0
+    depth_frames_captured: int = 0
+    depth_frames_fallback: int = 0
+    depth_frames_missing: int = 0
+    depth_capture_errors: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -58,6 +68,11 @@ class ViewportCaptureStats:
             "last_write_ms": float(self.last_write_ms),
             "last_frame_width": int(self.last_frame_width),
             "last_frame_height": int(self.last_frame_height),
+            "depth_frames_attempted": int(self.depth_frames_attempted),
+            "depth_frames_captured": int(self.depth_frames_captured),
+            "depth_frames_fallback": int(self.depth_frames_fallback),
+            "depth_frames_missing": int(self.depth_frames_missing),
+            "depth_capture_errors": int(self.depth_capture_errors),
         }
 
 
@@ -71,6 +86,12 @@ class ViewportCapture:
         self._width = 1280
         self._height = 720
         self._target_fps = 30
+        self._depth_enabled = False
+        self._depth_luma_fallback = (
+            str(os.environ.get("OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK", "0")).strip().lower() in _TRUE_STRINGS
+        )
+        self._depth_unavailable_logged = False
+        self._depth_fallback_logged = False
         self._next_capture_deadline = 0.0
         self._last_error: Optional[str] = None
         self._stats = ViewportCaptureStats()
@@ -87,9 +108,24 @@ class ViewportCapture:
     def last_error(self) -> Optional[str]:
         return self._last_error
 
-    def configure(self, width: int, height: int, target_fps: Optional[int] = None) -> None:
+    def configure(
+        self,
+        width: int,
+        height: int,
+        target_fps: Optional[int] = None,
+        depth_enabled: Optional[bool] = None,
+        depth_luma_fallback: Optional[bool] = None,
+    ) -> None:
         with self._lock:
-            clamped_w, clamped_h = self._resolve_dimensions(int(width), int(height))
+            if depth_enabled is not None:
+                self._depth_enabled = bool(depth_enabled)
+            if depth_luma_fallback is not None:
+                self._depth_luma_fallback = bool(depth_luma_fallback)
+            clamped_w, clamped_h = self._resolve_dimensions(
+                int(width),
+                int(height),
+                include_depth=self._depth_enabled,
+            )
             self._width = clamped_w
             self._height = clamped_h
             if target_fps is not None:
@@ -116,6 +152,8 @@ class ViewportCapture:
             self._running = True
             self._next_capture_deadline = 0.0
             self._last_error = None
+            self._depth_unavailable_logged = False
+            self._depth_fallback_logged = False
             return True
 
     def stop(self) -> None:
@@ -187,6 +225,8 @@ class ViewportCapture:
                 "width": int(self._width),
                 "height": int(self._height),
                 "target_fps": int(self._target_fps),
+                "depth_enabled": bool(self._depth_enabled),
+                "depth_luma_fallback": bool(self._depth_luma_fallback),
                 "last_error": self._last_error,
                 "capture": self._stats.to_dict(),
                 "shared_memory": {
@@ -217,13 +257,14 @@ class ViewportCapture:
         logger.warning("Viewport capture: %s", message)
 
     @staticmethod
-    def _resolve_dimensions(width: int, height: int) -> Tuple[int, int]:
+    def _resolve_dimensions(width: int, height: int, include_depth: bool = False) -> Tuple[int, int]:
         w = max(2, int(width))
         h = max(2, int(height))
 
-        # Reserve 1KB for metadata headroom and enforce RGBA-only payload fit.
+        # Reserve 1KB for metadata headroom and enforce payload fit.
         max_payload = max(4, SLOT_PAYLOAD_CAPACITY - 1024)
-        max_pixels = max(1, max_payload // 4)
+        bytes_per_pixel = 8 if include_depth else 4
+        max_pixels = max(1, max_payload // bytes_per_pixel)
         pixels = w * h
         if pixels > max_pixels:
             scale = math.sqrt(float(max_pixels) / float(max(1, pixels)))
@@ -251,7 +292,11 @@ class ViewportCapture:
             self._record_error("No active Cinema 4D document")
             return None
 
-        width, height = self._resolve_dimensions(self._width, self._height)
+        width, height = self._resolve_dimensions(
+            self._width,
+            self._height,
+            include_depth=self._depth_enabled,
+        )
         rgba_top_down = self._capture_rgba_bitmap(c4d, doc, width, height)
         if rgba_top_down is None:
             self._record_error("Viewport render capture failed")
@@ -261,6 +306,52 @@ class ViewportCapture:
             return None
 
         rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+        depth_bytes: Optional[bytes] = None
+        depth_source = ""
+
+        if self._depth_enabled:
+            self._stats.depth_frames_attempted += 1
+            depth_top_down: Optional[bytes] = None
+            try:
+                depth_top_down, depth_source = self._capture_depth_buffer(c4d, doc, width, height)
+            except Exception:
+                depth_top_down = None
+                depth_source = ""
+                self._stats.depth_capture_errors += 1
+
+            if depth_top_down is None and self._depth_luma_fallback:
+                depth_source = "luma_fallback"
+                depth_top_down = self._build_luma_depth_f32(rgba_top_down, width, height)
+
+            if depth_top_down is not None:
+                candidate = self._flip_vertical_f32(depth_top_down, width, height)
+                expected_depth_len = width * height * 4
+                if len(candidate) == expected_depth_len:
+                    depth_bytes = candidate
+                    self._depth_unavailable_logged = False
+                    if depth_source == "luma_fallback":
+                        self._stats.depth_frames_fallback += 1
+                        if not self._depth_fallback_logged:
+                            logger.info(
+                                "Depth fallback active: using luma-derived depth. "
+                                "Set OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK=0 to disable synthetic depth."
+                            )
+                            self._depth_fallback_logged = True
+                    else:
+                        self._stats.depth_frames_captured += 1
+                else:
+                    self._stats.depth_capture_errors += 1
+                    depth_source = ""
+
+            if depth_bytes is None:
+                self._stats.depth_frames_missing += 1
+                if not self._depth_unavailable_logged:
+                    logger.warning(
+                        "Depth enabled but no usable C4D depth buffer was available; "
+                        "continuing with color-only frames."
+                    )
+                    self._depth_unavailable_logged = True
+
         capture_time_ns = int(time.time_ns())
         self._frame_id += 1
 
@@ -272,16 +363,182 @@ class ViewportCapture:
             height=height,
             capture_time_ns=capture_time_ns,
         )
+        metadata["depthEnabled"] = bool(self._depth_enabled)
+        metadata["depthAvailable"] = bool(depth_bytes is not None)
+        if depth_source:
+            metadata["depthSource"] = depth_source
 
         return ViewportFrame(
             frame_id=self._frame_id,
             width=width,
             height=height,
             rgba_bytes=rgba_bottom_up,
-            depth_bytes=None,
+            depth_bytes=depth_bytes,
             metadata=metadata,
             capture_time_ns=capture_time_ns,
         )
+
+    def _capture_depth_buffer(
+        self,
+        _c4d_module: Any,
+        doc: Any,
+        width: int,
+        height: int,
+    ) -> Tuple[Optional[bytes], str]:
+        base_draw = None
+        try:
+            base_draw = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
+        except Exception:
+            base_draw = None
+        if base_draw is None:
+            return None, ""
+
+        for method_name in ("GetZBuffer", "GetDepthBuffer", "GetDepthMap", "GetZBufferData"):
+            method = getattr(base_draw, method_name, None)
+            if not callable(method):
+                continue
+
+            depth = self._call_depth_method(method, doc, width, height)
+            if depth is not None:
+                return depth, "basedraw.{0}".format(method_name)
+        return None, ""
+
+    def _call_depth_method(
+        self,
+        method: Any,
+        doc: Any,
+        width: int,
+        height: int,
+    ) -> Optional[bytes]:
+        for args in (
+            (),
+            (int(width), int(height)),
+            (doc,),
+            (doc, int(width), int(height)),
+            (0, 0, int(width), int(height)),
+            (doc, 0, 0, int(width), int(height)),
+        ):
+            try:
+                result = method(*args)
+            except TypeError:
+                continue
+            except Exception:
+                continue
+
+            depth = self._coerce_depth_result(result, width, height)
+            if depth is not None:
+                return depth
+        return None
+
+    def _coerce_depth_result(self, result: Any, width: int, height: int) -> Optional[bytes]:
+        direct = self._coerce_depth_payload(result, width, height)
+        if direct is not None:
+            return direct
+
+        if isinstance(result, dict):
+            for key in ("depth", "zbuffer", "buffer", "data", "depthBuffer"):
+                if key not in result:
+                    continue
+                candidate = self._coerce_depth_payload(result.get(key), width, height)
+                if candidate is not None:
+                    return candidate
+            return None
+
+        if isinstance(result, (tuple, list)):
+            for item in result:
+                candidate = self._coerce_depth_payload(item, width, height)
+                if candidate is not None:
+                    return candidate
+            return None
+        return None
+
+    def _coerce_depth_payload(self, raw: Any, width: int, height: int) -> Optional[bytes]:
+        if raw is None:
+            return None
+
+        expected_pixels = int(width) * int(height)
+        expected_bytes = expected_pixels * 4
+
+        if isinstance(raw, memoryview):
+            raw = raw.tobytes()
+
+        if isinstance(raw, (bytes, bytearray)):
+            payload = bytes(raw)
+            if len(payload) == expected_bytes:
+                return payload
+            if len(payload) == expected_pixels * 2:
+                return self._u16_depth_to_f32(payload)
+            return None
+
+        if isinstance(raw, array):
+            if raw.typecode in ("f", "d"):
+                if len(raw) != expected_pixels:
+                    return None
+                values = array("f")
+                values.fromlist([self._normalize_depth_value(v) for v in raw])
+                return values.tobytes()
+            if raw.typecode in ("H", "h"):
+                if len(raw) != expected_pixels:
+                    return None
+                values = array("f")
+                values.fromlist([float(max(0, int(v))) / 65535.0 for v in raw])
+                return values.tobytes()
+            return None
+
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+            try:
+                if len(raw) != expected_pixels:
+                    return None
+            except Exception:
+                return None
+            try:
+                values = array("f")
+                values.fromlist([self._normalize_depth_value(v) for v in raw])  # type: ignore[arg-type]
+                return values.tobytes()
+            except Exception:
+                return None
+
+        return None
+
+    @staticmethod
+    def _u16_depth_to_f32(payload_u16: bytes) -> bytes:
+        count = len(payload_u16) // 2
+        values = array("f", [0.0] * count)
+        for idx in range(count):
+            value_u16 = struct.unpack_from("<H", payload_u16, idx * 2)[0]
+            values[idx] = float(value_u16) / 65535.0
+        return values.tobytes()
+
+    @staticmethod
+    def _normalize_depth_value(value: Any) -> float:
+        try:
+            val = float(value)
+        except Exception:
+            return 0.0
+        if not math.isfinite(val):
+            return 0.0
+        if val <= 0.0:
+            return 0.0
+        if val >= 1.0:
+            return 1.0
+        return val
+
+    @staticmethod
+    def _build_luma_depth_f32(rgba_top_down: bytes, width: int, height: int) -> bytes:
+        expected = int(width) * int(height) * 4
+        if len(rgba_top_down) < expected:
+            return bytes()
+
+        depth_values = array("f")
+        idx = 0
+        while idx + 3 < expected:
+            r = rgba_top_down[idx + 0]
+            g = rgba_top_down[idx + 1]
+            b = rgba_top_down[idx + 2]
+            luma = (0.2126 * float(r) + 0.7152 * float(g) + 0.0722 * float(b)) / 255.0
+            depth_values.append(float(max(0.0, min(1.0, 1.0 - luma))))
+            idx += 4
+        return depth_values.tobytes()
 
     def _capture_rgba_bitmap(self, c4d_module: Any, doc: Any, width: int, height: int) -> Optional[bytes]:
         bitmap = c4d_module.bitmaps.BaseBitmap()
@@ -483,6 +740,20 @@ class ViewportCapture:
             src_start = src_y * stride
             dst_start = dst_y * stride
             flipped[dst_start:dst_start + stride] = rgba_top_down[src_start:src_start + stride]
+        return bytes(flipped)
+
+    @staticmethod
+    def _flip_vertical_f32(depth_top_down: bytes, width: int, height: int) -> bytes:
+        stride = int(width) * 4
+        expected = stride * int(height)
+        if len(depth_top_down) != expected:
+            return depth_top_down
+        flipped = bytearray(expected)
+        for src_y in range(int(height)):
+            dst_y = int(height) - 1 - src_y
+            src_start = src_y * stride
+            dst_start = dst_y * stride
+            flipped[dst_start:dst_start + stride] = depth_top_down[src_start:src_start + stride]
         return bytes(flipped)
 
     def _build_frame_metadata(
