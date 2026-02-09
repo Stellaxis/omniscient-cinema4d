@@ -132,6 +132,7 @@ class StreamRuntime:
         self._last_timeline_snapshot_ts = 0.0
         self._last_latency_report_ts = 0.0
         self._last_latency_log_ts = 0.0
+        self._last_control_udp_rx_ts = 0.0
         self._clock_sync_samples_ms: Deque[float] = deque(maxlen=120)
 
         self._helper_reachable_state = DebouncedBooleanState()
@@ -151,6 +152,9 @@ class StreamRuntime:
         )
         self._reconnect_request_cooldown_s = self._env_float(
             "OMNISCIENT_C4D_RECONNECT_COOLDOWN", 5.0, min_value=0.5
+        )
+        self._control_udp_infer_window_s = self._env_float(
+            "OMNISCIENT_C4D_CONTROL_INFER_WINDOW", 15.0, min_value=0.0
         )
         self._network_recovery_after_s = self._env_float(
             "OMNISCIENT_C4D_NETWORK_RECOVERY_AFTER", 20.0, min_value=2.0
@@ -857,10 +861,31 @@ class StreamRuntime:
         self._webrtc_disconnected_since = 0.0
         self._webrtc_connected_once = False
         self._last_reconnect_request_ts = 0.0
+        self._last_control_udp_rx_ts = 0.0
         self._clock_sync_samples_ms.clear()
         self._helper_reachable_state = DebouncedBooleanState()
         self._webrtc_state = DebouncedBooleanState()
         self._control_state = DebouncedBooleanState()
+
+    def _effective_connection_flags(
+        self,
+        helper_status: Optional[Dict[str, Any]],
+        now_monotonic: Optional[float] = None,
+    ) -> tuple[bool, bool]:
+        payload = helper_status or {}
+        webrtc_connected = bool(payload.get("webrtc_connected", False))
+        control_connected = bool(payload.get("control_connected", False))
+
+        # In control-only mode, helper runtime status may not update connection flags.
+        # Use recent control UDP traffic as a best-effort proof that both channels are live.
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if self._last_control_udp_rx_ts > 0.0:
+            active_for = now - self._last_control_udp_rx_ts
+            if active_for <= self._control_udp_infer_window_s:
+                control_connected = True
+                webrtc_connected = True
+
+        return webrtc_connected, control_connected
 
     def _track_helper_health(self, helper_status: Optional[Dict[str, Any]]) -> None:
         if not self._desired_running:
@@ -921,8 +946,7 @@ class StreamRuntime:
             return
 
         now = time.monotonic()
-        webrtc_connected = bool(helper_status.get("webrtc_connected", False))
-        control_connected = bool(helper_status.get("control_connected", False))
+        webrtc_connected, control_connected = self._effective_connection_flags(helper_status, now)
 
         _, webrtc_changed = self._webrtc_state.update(webrtc_connected, now, self._state_debounce_s)
         if webrtc_changed:
@@ -1202,7 +1226,12 @@ class StreamRuntime:
 
             try:
                 text = data.decode("utf-8")
-                self.session.handle_control_message(text)
+                payload = json.loads(text)
+                if isinstance(payload, dict):
+                    self._last_control_udp_rx_ts = time.monotonic()
+                    self.session.handle_control_message(payload)
+                else:
+                    self.session.handle_control_message(text)
                 self.diagnostics.increment("control_messages_received")
                 self._post_main_thread_event()
             except Exception:
@@ -1248,13 +1277,13 @@ class StreamRuntime:
 
     def _emit_status_logs(self, helper_status: Optional[Dict[str, Any]]) -> None:
         reachable = helper_status is not None
-        status_payload = helper_status or {}
+        webrtc_connected, control_connected = self._effective_connection_flags(helper_status)
         payload = {
             "phase": self.session.status.phase.value,
             "helper_running": self.session.status.helper_running,
             "helper_reachable": reachable,
-            "webrtc_connected": bool(status_payload.get("webrtc_connected", False)),
-            "control_connected": bool(status_payload.get("control_connected", False)),
+            "webrtc_connected": webrtc_connected,
+            "control_connected": control_connected,
             "ready": None if self._ready_state is None else self._ready_state.ready,
             "recovering": bool(self._recovery_in_progress),
         }
@@ -1278,8 +1307,7 @@ class StreamRuntime:
             text = "Omniscient Stream recovering | reason={0}".format(self._last_recovery_reason or "unknown")
         elif status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED):
             hs = status.last_helper_status or {}
-            webrtc = bool(hs.get("webrtc_connected", False))
-            control = bool(hs.get("control_connected", False))
+            webrtc, control = self._effective_connection_flags(hs)
             helper_reachable = self._helper_reachable_state.stable
             if helper_reachable is False:
                 text = "Omniscient Stream {0} | helper unreachable".format(status.phase.value)

@@ -124,6 +124,57 @@ class DepthPayloadTests(unittest.TestCase):
             self.assertLessEqual(value, 1.0)
 
 
+class ViewportRenderFlagTests(unittest.TestCase):
+    def test_render_flags_default_to_safe_clone_behavior(self):
+        key_no_clone = "OMNISCIENT_C4D_RENDER_NODOCCLONE"
+        key_preview = "OMNISCIENT_C4D_RENDER_PREVIEW"
+        old_no_clone = os.environ.get(key_no_clone)
+        old_preview = os.environ.get(key_preview)
+        try:
+            os.environ.pop(key_no_clone, None)
+            os.environ[key_preview] = "1"
+            capture = ViewportCapture()
+
+            class _C4D:
+                RENDERFLAGS_EXTERNAL = 0x01
+                RENDERFLAGS_NODOCUMENTCLONE = 0x02
+                RENDERFLAGS_PREVIEWRENDER = 0x04
+
+            flags = capture._build_render_flags(_C4D())
+            self.assertEqual(flags & _C4D.RENDERFLAGS_EXTERNAL, _C4D.RENDERFLAGS_EXTERNAL)
+            self.assertEqual(flags & _C4D.RENDERFLAGS_PREVIEWRENDER, _C4D.RENDERFLAGS_PREVIEWRENDER)
+            self.assertEqual(flags & _C4D.RENDERFLAGS_NODOCUMENTCLONE, 0)
+        finally:
+            if old_no_clone is None:
+                os.environ.pop(key_no_clone, None)
+            else:
+                os.environ[key_no_clone] = old_no_clone
+            if old_preview is None:
+                os.environ.pop(key_preview, None)
+            else:
+                os.environ[key_preview] = old_preview
+
+    def test_render_flags_allow_opt_in_nodocumentclone(self):
+        key = "OMNISCIENT_C4D_RENDER_NODOCCLONE"
+        original = os.environ.get(key)
+        try:
+            os.environ[key] = "1"
+            capture = ViewportCapture()
+
+            class _C4D:
+                RENDERFLAGS_EXTERNAL = 0x01
+                RENDERFLAGS_NODOCUMENTCLONE = 0x02
+                RENDERFLAGS_PREVIEWRENDER = 0x00
+
+            flags = capture._build_render_flags(_C4D())
+            self.assertEqual(flags & _C4D.RENDERFLAGS_NODOCUMENTCLONE, _C4D.RENDERFLAGS_NODOCUMENTCLONE)
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+
 class _FakeHelperProcessConfig:
     def __init__(self, shared_memory_path: str):
         self.shared_memory_path = shared_memory_path

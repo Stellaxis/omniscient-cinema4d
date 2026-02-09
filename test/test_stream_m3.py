@@ -87,6 +87,29 @@ class RuntimeDefaultsTests(unittest.TestCase):
             else:
                 os.environ[key] = original
 
+    def test_infers_connection_from_recent_control_udp(self):
+        key = "OMNISCIENT_C4D_CONTROL_ONLY"
+        original = os.environ.get(key)
+        runtime = None
+        try:
+            os.environ[key] = "1"
+            runtime = StreamRuntime()
+            runtime._last_control_udp_rx_ts = 100.0
+            runtime._control_udp_infer_window_s = 10.0
+            webrtc, control = runtime._effective_connection_flags(
+                {"webrtc_connected": False, "control_connected": False},
+                now_monotonic=105.0,
+            )
+            self.assertTrue(webrtc)
+            self.assertTrue(control)
+        finally:
+            if runtime is not None:
+                runtime.shutdown()
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
 
 class RecoveryPolicyTests(unittest.TestCase):
     def test_backoff_is_exponential_and_capped(self):

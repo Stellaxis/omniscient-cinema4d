@@ -29,6 +29,10 @@ _IDENTITY_4X4_COL_MAJOR = [
 _TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 
+def _env_true(name: str, default: str = "0") -> bool:
+    return str(os.environ.get(name, default)).strip().lower() in _TRUE_STRINGS
+
+
 @dataclass
 class ViewportFrame:
     frame_id: int
@@ -87,9 +91,13 @@ class ViewportCapture:
         self._height = 720
         self._target_fps = 30
         self._depth_enabled = False
-        self._depth_luma_fallback = (
-            str(os.environ.get("OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK", "0")).strip().lower() in _TRUE_STRINGS
-        )
+        self._depth_luma_fallback = _env_true("OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK", "0")
+        # RenderDocument with RENDERFLAGS_NODOCUMENTCLONE is only safe in restricted contexts.
+        # Keep it disabled by default to avoid editor/main-thread crashes.
+        self._unsafe_no_document_clone = _env_true("OMNISCIENT_C4D_RENDER_NODOCCLONE", "0")
+        self._force_preview_render = _env_true("OMNISCIENT_C4D_RENDER_PREVIEW", "1")
+        # BaseDraw access can be unstable during viewport transitions; keep optional.
+        self._basedraw_introspection = _env_true("OMNISCIENT_C4D_BASEDRAW_INTROSPECTION", "0")
         self._depth_unavailable_logged = False
         self._depth_fallback_logged = False
         self._next_capture_deadline = 0.0
@@ -227,6 +235,9 @@ class ViewportCapture:
                 "target_fps": int(self._target_fps),
                 "depth_enabled": bool(self._depth_enabled),
                 "depth_luma_fallback": bool(self._depth_luma_fallback),
+                "unsafe_no_document_clone": bool(self._unsafe_no_document_clone),
+                "force_preview_render": bool(self._force_preview_render),
+                "basedraw_introspection": bool(self._basedraw_introspection),
                 "last_error": self._last_error,
                 "capture": self._stats.to_dict(),
                 "shared_memory": {
@@ -385,6 +396,9 @@ class ViewportCapture:
         width: int,
         height: int,
     ) -> Tuple[Optional[bytes], str]:
+        if not self._basedraw_introspection:
+            return None, ""
+
         base_draw = None
         try:
             base_draw = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
@@ -552,15 +566,10 @@ class ViewportCapture:
         rd = doc.GetActiveRenderData()
         if rd is None:
             return None
-        rd_clone = self._clone_render_data(c4d_module, rd)
-        self._set_render_resolution(c4d_module, rd_clone, width, height)
+        render_data = self._extract_render_data(rd)
+        self._set_render_resolution(c4d_module, render_data, width, height, self._force_preview_render)
 
-        render_data = self._extract_render_data(rd_clone)
-        flags = (
-            int(getattr(c4d_module, "RENDERFLAGS_EXTERNAL", 0))
-            | int(getattr(c4d_module, "RENDERFLAGS_NODOCUMENTCLONE", 0))
-            | int(getattr(c4d_module, "RENDERFLAGS_PREVIEWRENDER", 0))
-        )
+        flags = self._build_render_flags(c4d_module)
 
         render_fn = getattr(c4d_module.documents, "RenderDocument", None)
         if not callable(render_fn):
@@ -584,22 +593,8 @@ class ViewportCapture:
         return self._bitmap_to_rgba(c4d_module, bitmap, width, height)
 
     @staticmethod
-    def _clone_render_data(c4d_module: Any, render_data: Any) -> Any:
-        clone_fn = getattr(render_data, "GetClone", None)
-        if not callable(clone_fn):
-            return render_data
-
-        for args in ((), (getattr(c4d_module, "COPYFLAGS_0", 0),)):
-            try:
-                clone = clone_fn(*args)
-                if clone is not None:
-                    return clone
-            except Exception:
-                continue
-        return render_data
-
-    @staticmethod
     def _extract_render_data(render_data: Any) -> Any:
+        # Prefer GetData() to avoid mutating live render settings in the editor.
         for getter in ("GetData", "GetDataInstance"):
             fn = getattr(render_data, getter, None)
             if callable(fn):
@@ -612,7 +607,13 @@ class ViewportCapture:
         return render_data
 
     @staticmethod
-    def _set_render_resolution(c4d_module: Any, render_data: Any, width: int, height: int) -> None:
+    def _set_render_resolution(
+        c4d_module: Any,
+        render_data: Any,
+        width: int,
+        height: int,
+        force_preview_render: bool,
+    ) -> None:
         key_x = getattr(c4d_module, "RDATA_XRES", None)
         key_y = getattr(c4d_module, "RDATA_YRES", None)
         key_engine = getattr(c4d_module, "RDATA_RENDERENGINE", None)
@@ -628,11 +629,19 @@ class ViewportCapture:
                 render_data[key_y] = int(height)
             except Exception:
                 pass
-        if key_engine is not None and engine_preview is not None:
+        if force_preview_render and key_engine is not None and engine_preview is not None:
             try:
                 render_data[key_engine] = engine_preview
             except Exception:
                 pass
+
+    def _build_render_flags(self, c4d_module: Any) -> int:
+        flags = int(getattr(c4d_module, "RENDERFLAGS_EXTERNAL", 0))
+        if self._force_preview_render:
+            flags |= int(getattr(c4d_module, "RENDERFLAGS_PREVIEWRENDER", 0))
+        if self._unsafe_no_document_clone:
+            flags |= int(getattr(c4d_module, "RENDERFLAGS_NODOCUMENTCLONE", 0))
+        return flags
 
     @staticmethod
     def _render_result_ok(c4d_module: Any, result: Any) -> bool:
@@ -773,36 +782,37 @@ class ViewportCapture:
         is_ortho = False
         is_reverse_z = False
 
-        base_draw = None
-        try:
-            base_draw = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
-        except Exception:
+        if self._basedraw_introspection:
             base_draw = None
+            try:
+                base_draw = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
+            except Exception:
+                base_draw = None
 
-        if base_draw is not None:
-            view_matrix = self._read_base_draw_matrix(
-                c4d_module,
-                base_draw,
-                "DRAW_GET_VIEWMATRIX_INV_CAMERA",
-                view_matrix,
-            )
-            proj_matrix = self._read_base_draw_matrix(
-                c4d_module,
-                base_draw,
-                "DRAW_GET_VIEWMATRIX_PROJECTION",
-                proj_matrix,
-            )
+            if base_draw is not None:
+                view_matrix = self._read_base_draw_matrix(
+                    c4d_module,
+                    base_draw,
+                    "DRAW_GET_VIEWMATRIX_INV_CAMERA",
+                    view_matrix,
+                )
+                proj_matrix = self._read_base_draw_matrix(
+                    c4d_module,
+                    base_draw,
+                    "DRAW_GET_VIEWMATRIX_PROJECTION",
+                    proj_matrix,
+                )
 
-            camera = None
-            get_scene_camera = getattr(base_draw, "GetSceneCamera", None)
-            if callable(get_scene_camera):
-                try:
-                    camera = get_scene_camera(doc)
-                except Exception:
-                    camera = None
-            if camera is not None:
-                near, far = self._camera_clip_planes(c4d_module, camera, near, far)
-                is_ortho = self._camera_is_ortho(c4d_module, camera)
+                camera = None
+                get_scene_camera = getattr(base_draw, "GetSceneCamera", None)
+                if callable(get_scene_camera):
+                    try:
+                        camera = get_scene_camera(doc)
+                    except Exception:
+                        camera = None
+                if camera is not None:
+                    near, far = self._camera_clip_planes(c4d_module, camera, near, far)
+                    is_ortho = self._camera_is_ortho(c4d_module, camera)
 
         return {
             "frame_id": int(frame_id),

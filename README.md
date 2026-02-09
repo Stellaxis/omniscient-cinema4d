@@ -62,6 +62,9 @@ Optional environment variables:
 - `OMNISCIENT_SESSION_ID`: fixed session ID (if not set, generated automatically).
 - `OMNISCIENT_C4D_CONTROL_ONLY`: `0` by default (viewport streaming enabled). Set `1` for control-only mode.
 - `OMNISCIENT_C4D_VIEWPORT_ENABLED`: force-enable/disable viewport channel (`1`/`0`).
+- `OMNISCIENT_C4D_RENDER_PREVIEW`: `1` by default to force preview render backend in viewport capture.
+- `OMNISCIENT_C4D_RENDER_NODOCCLONE`: `0` by default. Set `1` only in known-safe contexts.
+- `OMNISCIENT_C4D_BASEDRAW_INTROSPECTION`: `0` by default. Set `1` to enable BaseDraw-derived camera/depth metadata probes.
 - `OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL`: timeline state poll cadence in seconds (default `0.25`).
 
 ## Compatibility
