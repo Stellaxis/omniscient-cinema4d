@@ -70,14 +70,14 @@ class MainThreadEventStateTests(unittest.TestCase):
 
 
 class RuntimeDefaultsTests(unittest.TestCase):
-    def test_control_only_defaults_to_enabled(self):
+    def test_control_only_defaults_to_disabled(self):
         key = "OMNISCIENT_C4D_CONTROL_ONLY"
         original = os.environ.get(key)
         runtime = None
         try:
             os.environ.pop(key, None)
             runtime = StreamRuntime()
-            self.assertFalse(runtime.session.config.viewport_enabled)
+            self.assertTrue(runtime.session.config.viewport_enabled)
             self.assertFalse(runtime.session.config.depth_enabled)
         finally:
             if runtime is not None:

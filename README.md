@@ -60,7 +60,7 @@ Optional environment variables:
 - `OMNISCIENT_HELPER_DIR`: helper repo root (used for local signaling discovery).
 - `OMNISCIENT_SIGNALING_URL`: explicit signaling URL (if not set, plugin attempts local signaling first).
 - `OMNISCIENT_SESSION_ID`: fixed session ID (if not set, generated automatically).
-- `OMNISCIENT_C4D_CONTROL_ONLY`: `1` by default (control-only mode for M1). Set `0` to allow viewport streaming paths.
+- `OMNISCIENT_C4D_CONTROL_ONLY`: `0` by default (viewport streaming enabled). Set `1` for control-only mode.
 - `OMNISCIENT_C4D_VIEWPORT_ENABLED`: force-enable/disable viewport channel (`1`/`0`).
 - `OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL`: timeline state poll cadence in seconds (default `0.25`).
 

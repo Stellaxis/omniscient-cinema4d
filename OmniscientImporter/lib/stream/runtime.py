@@ -217,7 +217,7 @@ class StreamRuntime:
             diagnostics=self.diagnostics,
         )
 
-        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "1").lower() not in (
+        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "0").lower() not in (
             "0",
             "false",
             "no",
