@@ -50,13 +50,29 @@ class StreamSessionManager:
         self.status.last_error = None
         self.diagnostics.record("info", "session", "Starting stream session")
 
+        self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
+        self.viewport_capture.configure(
+            self.config.width,
+            self.config.height,
+            target_fps=self.config.target_fps,
+            depth_enabled=self.config.depth_enabled,
+        )
+        if self.config.viewport_enabled:
+            if not self.viewport_capture.start():
+                self._set_error("Failed to start viewport capture")
+                return False
+        else:
+            self.viewport_capture.stop()
+
         if not self.helper_process.start():
             self._set_error("Failed to start helper process")
+            self.viewport_capture.stop()
             return False
 
         if not self.helper_process.wait_until_ready(timeout_s=30.0):
             self._set_error("Helper did not become ready")
             self.helper_process.stop()
+            self.viewport_capture.stop()
             return False
         self.status.helper_running = True
 
@@ -64,6 +80,7 @@ class StreamSessionManager:
             self._set_error("Failed to connect helper control socket")
             self.helper_process.stop()
             self.status.helper_running = False
+            self.viewport_capture.stop()
             return False
 
         response = self.helper_control.start(
@@ -78,26 +95,10 @@ class StreamSessionManager:
             self.helper_control.close()
             self.helper_process.stop()
             self.status.helper_running = False
+            self.viewport_capture.stop()
             return False
 
         self.status.phase = SessionPhase.RUNNING
-        self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
-        self.viewport_capture.configure(
-            self.config.width,
-            self.config.height,
-            target_fps=self.config.target_fps,
-            depth_enabled=self.config.depth_enabled,
-        )
-        if self.config.viewport_enabled:
-            if not self.viewport_capture.start():
-                self._set_error("Failed to start viewport capture")
-                self.helper_control.stop()
-                self.helper_control.close()
-                self.helper_process.stop()
-                self.status.helper_running = False
-                return False
-        else:
-            self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session started")
         self._sync_viewport_diagnostics()
         return True

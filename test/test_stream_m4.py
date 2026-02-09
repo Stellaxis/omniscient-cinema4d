@@ -15,11 +15,15 @@ from stream.models import StreamConfig
 from stream.runtime import StreamRuntime
 from stream.shared_memory import (
     HEADER_SIZE,
+    SHM_MAGIC,
     SLOT_PAYLOAD_OFFSET,
     SLOT_SIZE,
     TOTAL_SIZE,
     SharedMemoryWriter,
 )
+from stream.session_manager import StreamSessionManager
+from stream.helper_control_client import ControlResponse
+from stream.models import SessionPhase
 from stream.viewport_capture import ViewportCapture
 
 
@@ -118,6 +122,95 @@ class DepthPayloadTests(unittest.TestCase):
         for value in values:
             self.assertGreaterEqual(value, 0.0)
             self.assertLessEqual(value, 1.0)
+
+
+class _FakeHelperProcessConfig:
+    def __init__(self, shared_memory_path: str):
+        self.shared_memory_path = shared_memory_path
+
+
+class _FakeHelperProcess:
+    def __init__(self, shared_memory_path: str):
+        self.config = _FakeHelperProcessConfig(shared_memory_path)
+        self.started = False
+        self.stopped = False
+
+    def start(self) -> bool:
+        self.started = True
+        return True
+
+    def wait_until_ready(self, timeout_s: float = 30.0) -> bool:
+        return True
+
+    def stop(self) -> bool:
+        self.stopped = True
+        return True
+
+
+class _FakeHelperControl:
+    def __init__(self, shared_memory_path: str):
+        self.shared_memory_path = shared_memory_path
+        self.connected = False
+        self.start_called = False
+
+    def connect(self) -> bool:
+        self.connected = True
+        return True
+
+    def close(self) -> None:
+        self.connected = False
+
+    def start(self, _config: StreamConfig, *, session_id=None, signaling_url=None) -> ControlResponse:
+        self.start_called = True
+        if not os.path.exists(self.shared_memory_path):
+            return ControlResponse(msg_type="start", success=False, error="missing shared memory")
+        with open(self.shared_memory_path, "rb") as handle:
+            magic = handle.read(4)
+        if magic != SHM_MAGIC:
+            return ControlResponse(msg_type="start", success=False, error="invalid shared memory header")
+        return ControlResponse(msg_type="start", success=True)
+
+    def stop(self, timeout_s: float = 5.0) -> ControlResponse:
+        return ControlResponse(msg_type="stop", success=True)
+
+
+class SessionStartupOrderingTests(unittest.TestCase):
+    def test_start_session_initializes_shared_memory_before_helper_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shm_path = os.path.join(tmp, "viewport.shm")
+            helper_process = _FakeHelperProcess(shm_path)
+            helper_control = _FakeHelperControl(shm_path)
+            capture = ViewportCapture(shm_path)
+            manager = StreamSessionManager(
+                helper_process=helper_process,
+                helper_control=helper_control,
+                viewport_capture=capture,
+            )
+
+            config = StreamConfig(
+                width=640,
+                height=360,
+                target_fps=30,
+                viewport_enabled=True,
+                depth_enabled=False,
+            )
+            ok = manager.start_session(
+                session_id="session-test",
+                signaling_url="http://127.0.0.1:8787",
+                config=config,
+            )
+            self.assertTrue(ok)
+            self.assertTrue(helper_process.started)
+            self.assertTrue(helper_control.start_called)
+            self.assertEqual(manager.status.phase, SessionPhase.RUNNING)
+            self.assertTrue(capture.is_running())
+            self.assertTrue(os.path.exists(shm_path))
+            with open(shm_path, "rb") as handle:
+                self.assertEqual(handle.read(4), SHM_MAGIC)
+
+            self.assertTrue(manager.stop_session())
+            self.assertTrue(helper_process.stopped)
+            self.assertEqual(manager.status.phase, SessionPhase.IDLE)
 
 
 if __name__ == "__main__":
