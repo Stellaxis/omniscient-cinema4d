@@ -68,11 +68,42 @@ class DebouncedBooleanState:
         return self.stable, False
 
 
+@dataclass
+class MainThreadEventState:
+    pending: bool = False
+    handling: bool = False
+    repost_requested: bool = False
+
+    def mark_pending(self) -> bool:
+        if self.pending:
+            return False
+        self.pending = True
+        return True
+
+    def begin_handling(self) -> bool:
+        # The currently delivered event is no longer pending.
+        self.pending = False
+        if self.handling:
+            self.repost_requested = True
+            return False
+        self.handling = True
+        self.repost_requested = False
+        return True
+
+    def finish_handling(self) -> bool:
+        self.handling = False
+        should_repost = self.repost_requested
+        self.repost_requested = False
+        return should_repost
+
+
 class StreamRuntime:
     """Coordinates stream session, control routing, polling, diagnostics, and pairing."""
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._event_state_lock = threading.Lock()
+        self._event_state = MainThreadEventState()
         self._poll_stop = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
@@ -186,7 +217,7 @@ class StreamRuntime:
             diagnostics=self.diagnostics,
         )
 
-        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "0").lower() not in (
+        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "1").lower() not in (
             "0",
             "false",
             "no",
@@ -1178,19 +1209,42 @@ class StreamRuntime:
                 self.diagnostics.record("warning", "control", "Failed to parse control UDP payload")
 
     def _post_main_thread_event(self) -> None:
+        should_post = False
+        with self._event_state_lock:
+            should_post = self._event_state.mark_pending()
+        if not should_post:
+            return
+
         try:
             import c4d  # type: ignore
 
             c4d.SpecialEventAdd(OMNISCIENT_STREAM_EVENT_ID)
         except Exception:
-            pass
+            with self._event_state_lock:
+                self._event_state.pending = False
 
     def on_main_thread_event(self) -> None:
-        applied = self.actions.action_queue.drain(max_items=64)
-        if applied:
-            self.diagnostics.increment("main_thread_actions_applied", applied)
-        self.session.capture_tick()
-        self._refresh_status_ui()
+        with self._event_state_lock:
+            should_handle = self._event_state.begin_handling()
+        if not should_handle:
+            return
+
+        try:
+            applied = self.actions.action_queue.drain(max_items=64)
+            if applied:
+                self.diagnostics.increment("main_thread_actions_applied", applied)
+
+            try:
+                self.session.capture_tick()
+            except Exception:
+                logger.exception("Stream capture tick failed on main thread")
+
+            self._refresh_status_ui()
+        finally:
+            with self._event_state_lock:
+                should_repost = self._event_state.finish_handling()
+            if should_repost:
+                self._post_main_thread_event()
 
     def _emit_status_logs(self, helper_status: Optional[Dict[str, Any]]) -> None:
         reachable = helper_status is not None

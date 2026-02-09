@@ -150,8 +150,9 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
 
     def DestroyWindow(self):
         self.SetTimer(0)
-        global _stream_panel_dialog
-        _stream_panel_dialog = None
+        # Keep the global dialog reference alive through close teardown.
+        # Releasing the last Python ref inside this callback can race with
+        # C4D's remaining close notifications on 2026 and crash in the Python bridge.
         return True
 
     def Timer(self, msg):
@@ -420,6 +421,17 @@ def main():
             info=0,
             description="Loads .omni files"):
         print("Failed to register Omni File Loader.")
+
+
+def PluginMessage(mid, data):
+    end_activity = getattr(c4d, "C4DPL_ENDACTIVITY", None)
+    if end_activity is not None and mid == end_activity:
+        try:
+            get_stream_runtime().shutdown()
+        except Exception:
+            pass
+    return False
+
 
 if __name__ == "__main__":
     main()

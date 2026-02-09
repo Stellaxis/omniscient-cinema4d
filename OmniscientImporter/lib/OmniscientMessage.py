@@ -50,6 +50,7 @@ class CustomDialog(c4d.gui.GeDialog):
     ID_BUTTON_UPDATE = 1002
 
     def __init__(self, title, message, update_url=""):
+        super().__init__()
         self.title = title
         self.message = message
         self.update_url = update_url

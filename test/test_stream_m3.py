@@ -10,7 +10,7 @@ if LIB_ROOT not in sys.path:
     sys.path.insert(0, LIB_ROOT)
 
 from stream.diagnostics import StreamDiagnostics
-from stream.runtime import DebouncedBooleanState, StreamRuntime
+from stream.runtime import DebouncedBooleanState, MainThreadEventState, StreamRuntime
 
 
 class DebounceStateTests(unittest.TestCase):
@@ -46,6 +46,46 @@ class DebounceStateTests(unittest.TestCase):
         self.assertTrue(stable)
         self.assertFalse(changed)
         self.assertIsNone(state.pending)
+
+
+class MainThreadEventStateTests(unittest.TestCase):
+    def test_mark_pending_coalesces_posts(self):
+        state = MainThreadEventState()
+        self.assertTrue(state.mark_pending())
+        self.assertFalse(state.mark_pending())
+
+    def test_reentrant_begin_requests_repost(self):
+        state = MainThreadEventState()
+        self.assertTrue(state.mark_pending())
+        self.assertTrue(state.begin_handling())
+        self.assertFalse(state.begin_handling())
+        self.assertTrue(state.repost_requested)
+        self.assertTrue(state.finish_handling())
+
+    def test_finish_without_repost(self):
+        state = MainThreadEventState()
+        self.assertTrue(state.mark_pending())
+        self.assertTrue(state.begin_handling())
+        self.assertFalse(state.finish_handling())
+
+
+class RuntimeDefaultsTests(unittest.TestCase):
+    def test_control_only_defaults_to_enabled(self):
+        key = "OMNISCIENT_C4D_CONTROL_ONLY"
+        original = os.environ.get(key)
+        runtime = None
+        try:
+            os.environ.pop(key, None)
+            runtime = StreamRuntime()
+            self.assertFalse(runtime.session.config.viewport_enabled)
+            self.assertFalse(runtime.session.config.depth_enabled)
+        finally:
+            if runtime is not None:
+                runtime.shutdown()
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
 
 
 class RecoveryPolicyTests(unittest.TestCase):
