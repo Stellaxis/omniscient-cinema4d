@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -20,6 +21,7 @@ from .helper_process import DEFAULT_SHM_PATH, HelperProcess, HelperProcessConfig
 from .models import SessionPhase, StreamConfig
 from .pairing import PairingInfo, create_pairing_info, make_session_id
 from .session_manager import StreamSessionManager
+from .shared_memory import SLOT_PAYLOAD_CAPACITY
 from .signaling_server import LocalSignalingServer, SignalingReadyState, discover_helper_dir
 from .state_publisher import StatePublisher
 
@@ -39,6 +41,7 @@ class StreamRuntime:
         self._lock = threading.RLock()
         self._poll_stop = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
+        self._capture_thread: Optional[threading.Thread] = None
         self._udp_thread: Optional[threading.Thread] = None
         self._udp_socket: Optional[socket.socket] = None
         self._to_ios_socket: Optional[socket.socket] = None
@@ -105,7 +108,7 @@ class StreamRuntime:
             diagnostics=self.diagnostics,
         )
 
-        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "1").lower() not in (
+        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "0").lower() not in (
             "0",
             "false",
             "no",
@@ -113,7 +116,12 @@ class StreamRuntime:
         if control_only:
             self.session.config.viewport_enabled = False
             self.session.config.depth_enabled = False
-            self.session.config.target_fps = int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30"))
+
+        if "OMNISCIENT_C4D_TARGET_FPS" in os.environ:
+            try:
+                self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30")))
+            except (TypeError, ValueError):
+                self.session.config.target_fps = 30
 
         if "OMNISCIENT_C4D_VIEWPORT_ENABLED" in os.environ:
             self.session.config.viewport_enabled = os.environ.get("OMNISCIENT_C4D_VIEWPORT_ENABLED", "0").lower() in (
@@ -182,21 +190,137 @@ class StreamRuntime:
         cfg = StreamConfig.from_dict(current.to_dict())
 
         resolution = str(payload.get("resolution", "")).strip().lower()
-        if resolution:
-            mapped = {
-                "1080p": (1920, 1080),
-                "720p": (1280, 720),
-                "540p": (960, 540),
-                "360p": (640, 360),
-            }.get(resolution)
-            if mapped:
-                cfg.width, cfg.height = mapped
+        aspect = self._parse_aspect_ratio(payload.get("aspectRatio", payload.get("aspect_ratio")))
+        fps_value = payload.get("fps", payload.get("target_fps", payload.get("targetFps")))
+        if fps_value is not None:
+            cfg.target_fps = max(1, min(self._safe_int(fps_value, cfg.target_fps), 120))
+
+        requested_w = self._safe_int(payload.get("width"), 0)
+        requested_h = self._safe_int(payload.get("height"), 0)
+        if requested_w > 0 and requested_h > 0:
+            cfg.width, cfg.height = self._fit_dimensions_to_slot(requested_w, requested_h)
+        elif resolution or aspect is not None:
+            if not resolution:
+                resolution = self._infer_resolution_preset(cfg.width, cfg.height)
+            ratio = (
+                float(aspect)
+                if aspect is not None
+                else (float(cfg.width) / float(cfg.height) if cfg.height > 0 else (16.0 / 9.0))
+            )
+            cfg.width, cfg.height = self._resolve_stream_dimensions(resolution, ratio)
 
         try:
             self.session.configure_session(cfg)
-            self.diagnostics.record("info", "control", "Applied stream config", {"resolution": resolution})
+            if self.session.status.phase == SessionPhase.RUNNING:
+                self.helper_control.request_keyframe(timeout_s=1.0)
+            self.diagnostics.record(
+                "info",
+                "control",
+                "Applied stream config",
+                {
+                    "resolution": resolution,
+                    "aspectRatio": aspect,
+                    "fps": cfg.target_fps,
+                    "width": cfg.width,
+                    "height": cfg.height,
+                },
+            )
         except Exception:
             logger.exception("Failed applying config payload: %s", payload)
+
+    @staticmethod
+    def _safe_int(value: Any, default: int = 0) -> int:
+        try:
+            return int(round(float(value)))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _parse_aspect_ratio(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            raw = str(value).strip().lower()
+        except Exception:
+            return None
+        if not raw:
+            return None
+        if ":" in raw:
+            try:
+                lhs, rhs = raw.split(":", 1)
+                w = float(lhs.strip())
+                h = float(rhs.strip())
+                if not math.isfinite(w) or not math.isfinite(h) or w <= 0.0 or h <= 0.0:
+                    return None
+                return float(w / h)
+            except Exception:
+                return None
+        try:
+            ratio = float(raw.replace(",", "."))
+            if not math.isfinite(ratio) or ratio <= 0.0:
+                return None
+            return ratio
+        except Exception:
+            return None
+
+    @staticmethod
+    def _infer_resolution_preset(width: int, height: int) -> str:
+        short_edge = max(2, min(int(width), int(height)))
+        presets = (360, 540, 720, 1080)
+        closest = min(presets, key=lambda value: abs(value - short_edge))
+        return "{0}p".format(closest)
+
+    @staticmethod
+    def _fit_dimensions_to_slot(width: int, height: int) -> tuple[int, int]:
+        w = max(2, int(width))
+        h = max(2, int(height))
+        max_payload = max(4, SLOT_PAYLOAD_CAPACITY - 1024)
+        max_pixels = max(1, max_payload // 4)  # RGBA only, depth disabled for M2.
+
+        pixels = w * h
+        if pixels > max_pixels:
+            scale = math.sqrt(float(max_pixels) / float(max(1, pixels)))
+            w = max(2, int(float(w) * scale))
+            h = max(2, int(float(h) * scale))
+
+        if w % 2 != 0:
+            w -= 1
+        if h % 2 != 0:
+            h -= 1
+        return max(2, w), max(2, h)
+
+    @classmethod
+    def _resolve_stream_dimensions(cls, resolution: str, aspect_ratio: float) -> tuple[int, int]:
+        preset = str(resolution or "").strip().lower()
+        if preset in ("sd", "540", "540p"):
+            preset = "540p"
+        elif preset in ("hd", "1080", "1080p"):
+            preset = "1080p"
+        elif preset in ("4k", "2160", "2160p"):
+            preset = "2160p"
+        elif preset not in ("360p", "540p", "720p", "1080p", "2160p"):
+            preset = "720p"
+
+        base_short = {
+            "2160p": 2160,
+            "1080p": 1080,
+            "720p": 720,
+            "540p": 540,
+            "360p": 360,
+        }.get(preset, 720)
+
+        aspect = float(aspect_ratio or (16.0 / 9.0))
+        if not math.isfinite(aspect) or aspect <= 0.0:
+            aspect = 16.0 / 9.0
+
+        if aspect >= 1.0:
+            h = int(base_short)
+            w = int(round(float(h) * aspect))
+        else:
+            w = int(base_short)
+            h = int(round(float(w) / max(aspect, 1e-6)))
+
+        return cls._fit_dimensions_to_slot(w, h)
 
     def _send_state_to_helper_udp(self, payload: Dict[str, Any]) -> None:
         message = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -275,6 +399,7 @@ class StreamRuntime:
                 return False
 
             self._start_poller_locked()
+            self._start_capture_pump_locked()
 
             self.pairing_info = create_pairing_info(
                 session_id=resolved_session,
@@ -393,6 +518,16 @@ class StreamRuntime:
         self._poll_thread = threading.Thread(target=self._poll_loop, name="omniscient-stream-poll", daemon=True)
         self._poll_thread.start()
 
+    def _start_capture_pump_locked(self) -> None:
+        if self._capture_thread and self._capture_thread.is_alive():
+            return
+        self._capture_thread = threading.Thread(
+            target=self._capture_pump_loop,
+            name="omniscient-stream-capture-pump",
+            daemon=True,
+        )
+        self._capture_thread.start()
+
     def _start_udp_listener_locked(self) -> None:
         if self._udp_thread and self._udp_thread.is_alive():
             return
@@ -415,9 +550,12 @@ class StreamRuntime:
             self._udp_thread.join(timeout=1.0)
         if self._poll_thread and self._poll_thread.is_alive():
             self._poll_thread.join(timeout=1.0)
+        if self._capture_thread and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=1.0)
 
         self._udp_thread = None
         self._poll_thread = None
+        self._capture_thread = None
 
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
@@ -431,6 +569,23 @@ class StreamRuntime:
             except Exception:
                 logger.exception("Stream poll loop error")
             self._poll_stop.wait(0.5)
+
+    def _capture_pump_loop(self) -> None:
+        while not self._poll_stop.is_set():
+            try:
+                status = self.session.status
+                cfg = self.session.config
+                if status.phase != SessionPhase.RUNNING or not cfg.viewport_enabled:
+                    self._poll_stop.wait(0.1)
+                    continue
+
+                fps = max(1, int(cfg.target_fps))
+                interval = 1.0 / float(fps)
+                self._post_main_thread_event()
+                self._poll_stop.wait(max(0.001, min(interval, 0.1)))
+            except Exception:
+                logger.exception("Stream capture pump error")
+                self._poll_stop.wait(0.25)
 
     def _queue_periodic_timeline_snapshot(self) -> None:
         if self.session.status.phase not in (SessionPhase.RUNNING, SessionPhase.PAUSED):
@@ -523,6 +678,7 @@ class StreamRuntime:
         applied = self.actions.action_queue.drain(max_items=64)
         if applied:
             self.diagnostics.increment("main_thread_actions_applied", applied)
+        self.session.capture_tick()
         self._refresh_status_ui()
 
     def _emit_status_logs(self, helper_status: Dict[str, Any]) -> None:

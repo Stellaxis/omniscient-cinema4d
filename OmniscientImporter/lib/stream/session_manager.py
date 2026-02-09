@@ -81,12 +81,24 @@ class StreamSessionManager:
             return False
 
         self.status.phase = SessionPhase.RUNNING
-        self.viewport_capture.configure(self.config.width, self.config.height)
+        self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
+        self.viewport_capture.configure(
+            self.config.width,
+            self.config.height,
+            target_fps=self.config.target_fps,
+        )
         if self.config.viewport_enabled:
-            self.viewport_capture.start()
+            if not self.viewport_capture.start():
+                self._set_error("Failed to start viewport capture")
+                self.helper_control.stop()
+                self.helper_control.close()
+                self.helper_process.stop()
+                self.status.helper_running = False
+                return False
         else:
             self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session started")
+        self._sync_viewport_diagnostics()
         return True
 
     def stop_session(self) -> bool:
@@ -118,6 +130,7 @@ class StreamSessionManager:
         self.status.phase = SessionPhase.PAUSED
         self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session paused")
+        self._sync_viewport_diagnostics()
         return True
 
     def resume_session(self) -> bool:
@@ -131,6 +144,7 @@ class StreamSessionManager:
         else:
             self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session resumed")
+        self._sync_viewport_diagnostics()
         return True
 
     def configure_session(self, config: StreamConfig) -> bool:
@@ -139,13 +153,15 @@ class StreamSessionManager:
         if not response or not response.success:
             self._set_error("Failed to configure helper stream")
             return False
-        self.viewport_capture.configure(config.width, config.height)
+        self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
+        self.viewport_capture.configure(config.width, config.height, target_fps=config.target_fps)
         if self.status.phase == SessionPhase.RUNNING:
             if config.viewport_enabled:
                 self.viewport_capture.start()
             else:
                 self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session reconfigured")
+        self._sync_viewport_diagnostics()
         return True
 
     def poll_helper_status(self, timeout_s: float = 0.3) -> Optional[Dict[str, Any]]:
@@ -166,6 +182,26 @@ class StreamSessionManager:
     def handle_control_message(self, payload: Any) -> bool:
         return self.control_router.route(payload)
 
+    def capture_tick(self) -> bool:
+        if self.status.phase != SessionPhase.RUNNING:
+            return False
+        if not self.config.viewport_enabled:
+            return False
+
+        result = self.viewport_capture.capture_tick()
+        if result is None:
+            return False
+
+        if result:
+            self.diagnostics.increment("viewport_frames_written")
+        else:
+            self.diagnostics.increment("viewport_frames_dropped")
+            err = self.viewport_capture.last_error()
+            if err:
+                self.diagnostics.record("warning", "viewport", err)
+        self._sync_viewport_diagnostics()
+        return bool(result)
+
     def get_snapshot(self) -> StreamStatusSnapshot:
         diagnostic_snapshot = self.diagnostics.snapshot()
         return StreamStatusSnapshot(
@@ -179,3 +215,16 @@ class StreamSessionManager:
         self.status.phase = SessionPhase.ERROR
         self.status.last_error = message
         self.diagnostics.record("error", "session", message)
+
+    def _sync_viewport_diagnostics(self) -> None:
+        stats = self.viewport_capture.stats
+        shm = self.viewport_capture.shared_memory_stats
+        self.diagnostics.set_counter("viewport_frames_attempted", stats.frames_attempted)
+        self.diagnostics.set_counter("viewport_frames_captured", stats.frames_captured)
+        self.diagnostics.set_counter("viewport_frames_written", stats.frames_written)
+        self.diagnostics.set_counter("viewport_frames_dropped", stats.frames_dropped)
+        self.diagnostics.set_counter("viewport_capture_errors", stats.capture_errors)
+        self.diagnostics.set_counter("viewport_shm_written", shm.frames_written)
+        self.diagnostics.set_counter("viewport_shm_dropped_busy", shm.frames_dropped_busy)
+        self.diagnostics.set_counter("viewport_shm_overwritten_ready", shm.frames_overwritten_ready)
+        self.diagnostics.set_counter("viewport_shm_write_errors", shm.write_errors)

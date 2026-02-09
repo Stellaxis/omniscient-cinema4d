@@ -12,6 +12,7 @@ from .helper_control_client import HelperControlClient, ControlResponse
 from .control_router import ControlMessageRouter
 from .state_publisher import StatePublisher
 from .viewport_capture import ViewportCapture, ViewportFrame
+from .shared_memory import SharedMemoryStats, SharedMemoryWriter
 from .c4d_actions import C4DActions, ActionResult
 from .session_manager import StreamSessionManager
 from .runtime import OMNISCIENT_STREAM_EVENT_ID, StreamRuntime, get_stream_runtime
@@ -28,6 +29,8 @@ __all__ = [
     "SessionPhase",
     "SessionStatus",
     "StatePublisher",
+    "SharedMemoryStats",
+    "SharedMemoryWriter",
     "StreamConfig",
     "StreamDiagnostics",
     "StreamSessionManager",
