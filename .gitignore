@@ -1,2 +1,9 @@
 __pycache__
 .DS_Store
+native/c4d_bridge/build
+native/c4d_bridge/_sdk_build_xcode
+_sdk_build_xcode_test
+_sdk_custom_paths_test.txt
+OmniscientImporter/native/*.xlib
+OmniscientImporter/native_plugin/omniscient_c4d_bridge/*.xlib
+OmniscientImporter/native_plugin/omniscient_c4d_bridge/res/c4d_symbols.h

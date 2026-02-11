@@ -1,0 +1,19 @@
+// The platforms this module is targeting.
+Platform=Win64;OSX;Linux
+
+// DLL indicates a Cinema 4D plugin module.
+Type=DLL
+
+// Framework dependencies for this native bridge module.
+APIS=\
+cinema.framework;\
+core.framework;\
+math.framework;\
+image.framework
+
+// Enable Cinema API plugin features.
+C4D=true
+stylecheck.level=3
+
+// Must be globally unique and must not use the net.maxon domain.
+ModuleId=com.stellaxis.omniscient.c4d.native_bridge
