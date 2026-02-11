@@ -246,7 +246,7 @@ class StreamRuntime:
         self.to_ios_udp_port = int(
             os.environ.get("OMNISCIENT_C4D_TO_IOS_UDP_PORT", str(DEFAULT_TO_IOS_UDP_PORT))
         )
-        self.auto_open_qr = os.environ.get("OMNISCIENT_C4D_AUTO_OPEN_QR", "1").lower() not in (
+        self.auto_open_qr = os.environ.get("OMNISCIENT_C4D_AUTO_OPEN_QR", "0").lower() not in (
             "0",
             "false",
             "no",

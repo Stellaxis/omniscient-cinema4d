@@ -105,35 +105,38 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         self._qr_area = StreamQRUserArea()
         self._last_pairing_url = ""
         self._qr_svg_path = ""
+        self._debug = os.environ.get("OMNISCIENT_C4D_STREAM_DEBUG", "0").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
 
     def CreateLayout(self):
-        self.SetTitle("Omniscient Stream Panel")
+        self.SetTitle("Omniscient Stream")
         if not self.GroupBegin(self.ID_GROUP_MAIN, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 1, 0, ""):
             return False
         self.GroupBorderSpace(10, 10, 10, 10)
 
         self.AddStaticText(self.ID_STATUS, c4d.BFH_SCALEFIT, name="Status: idle")
         self.AddSeparatorH(c4d.BFH_SCALEFIT)
-        self.AddStaticText(0, c4d.BFH_LEFT, name="Signaling URL")
-        self.AddEditText(self.ID_SIGNALING, c4d.BFH_SCALEFIT)
-        self.AddStaticText(0, c4d.BFH_LEFT, name="Session ID")
-        self.AddEditText(self.ID_SESSION, c4d.BFH_SCALEFIT)
-        self.AddStaticText(0, c4d.BFH_LEFT, name="Pairing URL")
-        self.AddEditText(self.ID_PAIRING, c4d.BFH_SCALEFIT)
-        self.AddStaticText(0, c4d.BFH_LEFT, name="QR SVG Path")
-        self.AddEditText(self.ID_QR_PATH, c4d.BFH_SCALEFIT)
-        self.AddSeparatorH(c4d.BFH_SCALEFIT)
 
-        self.AddStaticText(0, c4d.BFH_LEFT, name="Pairing QR")
+        if self._debug:
+            self.AddStaticText(0, c4d.BFH_LEFT, name="Signaling URL")
+            self.AddEditText(self.ID_SIGNALING, c4d.BFH_SCALEFIT)
+            self.AddStaticText(0, c4d.BFH_LEFT, name="Session ID")
+            self.AddEditText(self.ID_SESSION, c4d.BFH_SCALEFIT)
+            self.AddStaticText(0, c4d.BFH_LEFT, name="Pairing URL")
+            self.AddEditText(self.ID_PAIRING, c4d.BFH_SCALEFIT)
+            self.AddSeparatorH(c4d.BFH_SCALEFIT)
+
         self.AddUserArea(self.ID_QR_AREA, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 320)
         self.AttachUserArea(self._qr_area, self.ID_QR_AREA)
         self.AddSeparatorH(c4d.BFH_SCALEFIT)
 
-        if self.GroupBegin(0, c4d.BFH_SCALEFIT, 3, 0, ""):
-            self.AddButton(self.ID_BUTTON_REFRESH, c4d.BFH_SCALEFIT, name="Refresh")
-            self.AddButton(self.ID_BUTTON_COPY, c4d.BFH_SCALEFIT, name="Copy Pairing URL")
-            self.AddButton(self.ID_BUTTON_OPEN_QR, c4d.BFH_SCALEFIT, name="Open QR File")
-        self.GroupEnd()
+        if self._debug:
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 3, 0, ""):
+                self.AddButton(self.ID_BUTTON_REFRESH, c4d.BFH_SCALEFIT, name="Refresh")
+                self.AddButton(self.ID_BUTTON_COPY, c4d.BFH_SCALEFIT, name="Copy Pairing URL")
+                self.AddButton(self.ID_BUTTON_OPEN_QR, c4d.BFH_SCALEFIT, name="Open QR File")
+            self.GroupEnd()
 
         if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 0, ""):
             self.AddButton(self.ID_BUTTON_START_STOP, c4d.BFH_SCALEFIT, name="Start Stream")
@@ -227,10 +230,10 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         pairing_url = str(pairing.get("pairing_url") or "")
         qr_svg_path = str(pairing.get("qr_svg_path") or "")
 
-        self.SetString(self.ID_SIGNALING, signaling_url)
-        self.SetString(self.ID_SESSION, session_id)
-        self.SetString(self.ID_PAIRING, pairing_url)
-        self.SetString(self.ID_QR_PATH, qr_svg_path)
+        if self._debug:
+            self.SetString(self.ID_SIGNALING, signaling_url)
+            self.SetString(self.ID_SESSION, session_id)
+            self.SetString(self.ID_PAIRING, pairing_url)
         self._qr_svg_path = qr_svg_path
 
         if pairing_url != self._last_pairing_url:
@@ -251,6 +254,16 @@ def open_stream_panel():
     global _stream_panel_dialog
     if _stream_panel_dialog is None:
         _stream_panel_dialog = OmniscientStreamPanelDialog()
+
+    runtime = get_stream_runtime()
+    if not runtime.is_running():
+        session_id = os.environ.get("OMNISCIENT_SESSION_ID")
+        if not session_id:
+            session_id = "c4d-{0}".format(int(time.time()))
+            os.environ["OMNISCIENT_SESSION_ID"] = session_id
+        signaling_url = os.environ.get("OMNISCIENT_SIGNALING_URL")
+        runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
+
     _stream_panel_dialog.Open(
         dlgtype=c4d.DLG_TYPE_ASYNC,
         pluginid=OMNISCIENT_STREAM_PANEL_COMMAND_ID,
@@ -376,12 +389,12 @@ def main():
     # Register stream start/stop command
     if not c4d.plugins.RegisterCommandPlugin(
             id=OMNISCIENT_STREAM_COMMAND_ID,
-            str="Omniscient Stream",
+            str="Omniscient Stream Toggle",
             info=0,
             icon=icon_bitmap,
             help="Start/stop Omniscient iOS remote streaming.",
             dat=OmniscientStreamCommand()):
-        print("Failed to register Omniscient Stream command plugin.")
+        print("Failed to register Omniscient Stream Toggle command plugin.")
 
     if not c4d.plugins.RegisterCommandPlugin(
             id=OMNISCIENT_STREAM_PAUSE_COMMAND_ID,
@@ -394,10 +407,10 @@ def main():
 
     if not c4d.plugins.RegisterCommandPlugin(
             id=OMNISCIENT_STREAM_PANEL_COMMAND_ID,
-            str="Omniscient Stream Panel",
+            str="Omniscient Stream",
             info=0,
             icon=icon_bitmap,
-            help="Open Omniscient stream panel with pairing QR and controls.",
+            help="Open Omniscient Stream with pairing QR and controls.",
             dat=OmniscientStreamPanelCommand()):
         print("Failed to register Omniscient Stream Panel command plugin.")
 
