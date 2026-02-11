@@ -796,10 +796,22 @@ class StreamRuntime:
     def resume_stream(self) -> bool:
         ok = self.session.resume_session()
         if ok:
-            self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record("info", "runtime", "Stream resumed")
             self._post_main_thread_event()
+            # Request a keyframe on a background thread after a short delay
+            # so the capture pump has time to write a fresh frame to shared
+            # memory before the helper encodes the I-frame.
+            t = threading.Timer(0.15, self._deferred_keyframe_after_resume)
+            t.daemon = True
+            t.start()
         return ok
+
+    def _deferred_keyframe_after_resume(self) -> None:
+        try:
+            if self.session.status.phase == SessionPhase.RUNNING:
+                self.helper_control.request_keyframe(timeout_s=1.0)
+        except Exception:
+            pass
 
     def request_keyframe(self) -> bool:
         response = self.helper_control.request_keyframe(timeout_s=1.0)

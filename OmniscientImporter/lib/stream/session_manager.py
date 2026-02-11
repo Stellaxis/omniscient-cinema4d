@@ -130,7 +130,12 @@ class StreamSessionManager:
             self._set_error("Failed to pause helper stream")
             return False
         self.status.phase = SessionPhase.PAUSED
-        self.viewport_capture.stop()
+        # Do NOT stop viewport_capture here.  The capture pump loop already
+        # skips capture ticks when the phase is PAUSED, so no frames are
+        # written to shared memory.  Closing and reopening the shared memory
+        # writer resets the ring-buffer header (write_idx/read_idx) which
+        # confuses the helper's reader and causes it to miss every frame
+        # after resume.
         self.diagnostics.record("info", "session", "Stream session paused")
         self._sync_viewport_diagnostics()
         return True
@@ -141,10 +146,11 @@ class StreamSessionManager:
             self._set_error("Failed to resume helper stream")
             return False
         self.status.phase = SessionPhase.RUNNING
-        if self.config.viewport_enabled:
+        # Viewport capture is kept alive across pause/resume; the pump loop
+        # resumes writing frames as soon as phase changes back to RUNNING.
+        # Only start if it was never started (e.g. first run).
+        if self.config.viewport_enabled and not self.viewport_capture.is_running():
             self.viewport_capture.start()
-        else:
-            self.viewport_capture.stop()
         self.diagnostics.record("info", "session", "Stream session resumed")
         self._sync_viewport_diagnostics()
         return True
