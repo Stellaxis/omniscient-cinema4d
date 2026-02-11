@@ -10,6 +10,7 @@ if LIB_ROOT not in sys.path:
     sys.path.insert(0, LIB_ROOT)
 
 from stream.diagnostics import StreamDiagnostics
+from stream.models import SessionPhase
 from stream.runtime import DebouncedBooleanState, MainThreadEventState, StreamRuntime
 
 
@@ -68,6 +69,15 @@ class MainThreadEventStateTests(unittest.TestCase):
         self.assertTrue(state.begin_handling())
         self.assertFalse(state.finish_handling())
 
+    def test_stale_pending_detection_and_clear(self):
+        state = MainThreadEventState()
+        self.assertTrue(state.mark_pending(now_monotonic=10.0))
+        self.assertFalse(state.stale_pending(10.5, 1.0))
+        self.assertTrue(state.stale_pending(11.1, 1.0))
+        state.clear_pending()
+        self.assertFalse(state.pending)
+        self.assertFalse(state.stale_pending(12.0, 1.0))
+
 
 class RuntimeDefaultsTests(unittest.TestCase):
     def test_control_only_defaults_to_disabled(self):
@@ -110,6 +120,29 @@ class RuntimeDefaultsTests(unittest.TestCase):
             else:
                 os.environ[key] = original
 
+    def test_does_not_infer_connection_from_udp_when_not_control_only(self):
+        key = "OMNISCIENT_C4D_CONTROL_ONLY"
+        original = os.environ.get(key)
+        runtime = None
+        try:
+            os.environ[key] = "0"
+            runtime = StreamRuntime()
+            runtime._last_control_udp_rx_ts = 100.0
+            runtime._control_udp_infer_window_s = 10.0
+            webrtc, control = runtime._effective_connection_flags(
+                {"webrtc_connected": False, "control_connected": False},
+                now_monotonic=105.0,
+            )
+            self.assertFalse(webrtc)
+            self.assertFalse(control)
+        finally:
+            if runtime is not None:
+                runtime.shutdown()
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
 
 class RecoveryPolicyTests(unittest.TestCase):
     def test_backoff_is_exponential_and_capped(self):
@@ -140,6 +173,107 @@ class RecoveryPolicyTests(unittest.TestCase):
         values = deque([1.0, 2.0, 3.0, 4.0, 5.0])
         self.assertAlmostEqual(StreamRuntime._series_avg(values), 3.0)
         self.assertAlmostEqual(StreamRuntime._series_p95(values), 4.0)
+
+
+class CapturePumpPolicyTests(unittest.TestCase):
+    def test_capture_pump_waits_for_ready_or_webrtc_and_helper_reachable(self):
+        runtime = StreamRuntime()
+        try:
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime.session.config.viewport_enabled = True
+            runtime._helper_reachable = True
+            runtime.session.status.last_helper_status = {"webrtc_connected": False, "control_connected": False}
+            self.assertFalse(runtime._should_pump_capture())
+
+            runtime._ready_state = type("Ready", (), {"ready": True})()
+            self.assertTrue(runtime._should_pump_capture())
+
+            runtime._ready_state = None
+            runtime.session.status.last_helper_status = {"webrtc_connected": True, "control_connected": True}
+            self.assertTrue(runtime._should_pump_capture())
+
+            runtime._helper_reachable = False
+            self.assertFalse(runtime._should_pump_capture())
+        finally:
+            runtime.shutdown()
+
+    def test_caps_dimensions_by_max_short_edge(self):
+        key = "OMNISCIENT_C4D_MAX_SHORT_EDGE"
+        original = os.environ.get(key)
+        runtime = None
+        try:
+            os.environ[key] = "360"
+            runtime = StreamRuntime()
+            w, h = runtime._cap_dimensions_for_performance(1920, 1080, include_depth=False)
+            self.assertLessEqual(min(w, h), 360)
+        finally:
+            if runtime is not None:
+                runtime.shutdown()
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_stale_main_event_pending_is_reposted(self):
+        runtime = StreamRuntime()
+        try:
+            runtime._main_event_stall_s = 0.01
+            runtime._event_state.pending = True
+            runtime._event_state.pending_since = 1.0
+            runtime._event_state.handling = False
+            runtime._post_main_thread_event = lambda: runtime.diagnostics.increment("watchdog_reposts")
+
+            import stream.runtime as runtime_module
+
+            original_monotonic = runtime_module.time.monotonic
+            runtime_module.time.monotonic = lambda: 2.0
+            try:
+                runtime._recover_stale_main_thread_event()
+            finally:
+                runtime_module.time.monotonic = original_monotonic
+
+            self.assertFalse(runtime._event_state.pending)
+            self.assertEqual(runtime.diagnostics.snapshot()["counters"].get("main_thread_event_stale_reposts"), 1)
+            self.assertEqual(runtime.diagnostics.snapshot()["counters"].get("watchdog_reposts"), 1)
+        finally:
+            runtime.shutdown()
+
+
+class ConfigApplyPolicyTests(unittest.TestCase):
+    def test_noop_config_is_ignored(self):
+        runtime = StreamRuntime()
+        calls = []
+        original = runtime.session.configure_session
+        try:
+            def _configure(cfg):
+                calls.append((cfg.width, cfg.height, cfg.target_fps))
+                runtime.session.config = cfg
+                return True
+
+            runtime.session.configure_session = _configure
+            runtime._apply_stream_config({})
+            self.assertEqual(calls, [])
+        finally:
+            runtime.session.configure_session = original
+            runtime.shutdown()
+
+    def test_duplicate_config_payload_is_debounced(self):
+        runtime = StreamRuntime()
+        calls = []
+        original = runtime.session.configure_session
+        try:
+            def _configure(cfg):
+                calls.append((cfg.width, cfg.height, cfg.target_fps))
+                runtime.session.config = cfg
+                return True
+
+            runtime.session.configure_session = _configure
+            runtime._apply_stream_config({"fps": 45})
+            runtime._apply_stream_config({"fps": 45})
+            self.assertEqual(len(calls), 1)
+        finally:
+            runtime.session.configure_session = original
+            runtime.shutdown()
 
 
 class DiagnosticsGaugeTests(unittest.TestCase):

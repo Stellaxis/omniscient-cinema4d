@@ -1,0 +1,1081 @@
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+LIB_ROOT = os.path.join(REPO_ROOT, "OmniscientImporter", "lib")
+if LIB_ROOT not in sys.path:
+    sys.path.insert(0, LIB_ROOT)
+
+from stream.native_boundary import NATIVE_CAPTURE_BLACK_FRAME, NativeCaptureBoundary
+from stream.c4d_actions import ActionResult, C4DActions, MainThreadActionQueue
+from stream.viewport_capture import ViewportCapture
+
+
+class NativeBoundaryTests(unittest.TestCase):
+    def test_native_boundary_default_is_disabled_even_when_library_exists(self):
+        key = "OMNISCIENT_C4D_NATIVE_CAPTURE"
+        original = os.environ.get(key)
+        original_probe = NativeCaptureBoundary._bridge_exists_on_disk
+        try:
+            os.environ.pop(key, None)
+            NativeCaptureBoundary._bridge_exists_on_disk = lambda self: True
+            boundary = NativeCaptureBoundary()
+            self.assertFalse(boundary.is_enabled())
+        finally:
+            NativeCaptureBoundary._bridge_exists_on_disk = original_probe
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_native_boundary_can_be_forced_on(self):
+        key = "OMNISCIENT_C4D_NATIVE_CAPTURE"
+        original = os.environ.get(key)
+        try:
+            os.environ[key] = "1"
+            boundary = NativeCaptureBoundary()
+            self.assertTrue(boundary.is_enabled())
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_native_boundary_can_be_forced_off(self):
+        key = "OMNISCIENT_C4D_NATIVE_CAPTURE"
+        original = os.environ.get(key)
+        try:
+            os.environ[key] = "0"
+            boundary = NativeCaptureBoundary()
+            self.assertFalse(boundary.is_enabled())
+            self.assertFalse(boundary.is_available())
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_native_boundary_missing_library_reports_error(self):
+        boundary = NativeCaptureBoundary(
+            enabled=True,
+            library_path="/tmp/omniscient_missing_native_boundary.dylib",
+        )
+        self.assertFalse(boundary.is_available())
+        self.assertIn("not found", (boundary.last_error() or ""))
+
+    def test_native_boundary_capture_through_mocked_library(self):
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 1)
+
+                def _capture(width, height, stride, dst, _dst_size, _flags):
+                    total = int(stride) * int(height)
+                    for idx in range(total):
+                        dst[idx] = (idx * 3) % 251
+                    return 0
+
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(_capture)
+
+        with tempfile.NamedTemporaryFile() as handle:
+            boundary = NativeCaptureBoundary(
+                enabled=True,
+                library_path=handle.name,
+                cdll_loader=lambda _path: _FakeLib(),
+            )
+            self.assertTrue(boundary.is_available())
+            rgba = boundary.capture_rgba(2, 2)
+            self.assertIsNotNone(rgba)
+            self.assertEqual(len(rgba), 16)
+            self.assertEqual(rgba[0], 0)
+            self.assertEqual(rgba[1], 3)
+            rgba_second = boundary.capture_rgba(2, 2)
+            self.assertEqual(rgba, rgba_second)
+            self.assertIsNot(rgba, rgba_second)
+
+    def test_native_boundary_ready_probe_is_advisory_by_default(self):
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 0)
+
+                def _capture(width, height, stride, dst, _dst_size, _flags):
+                    total = int(stride) * int(height)
+                    for idx in range(total):
+                        dst[idx] = (idx * 11) % 251
+                    return 0
+
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(_capture)
+
+        with tempfile.NamedTemporaryFile() as handle:
+            with mock.patch.dict(os.environ, {"OMNISCIENT_C4D_NATIVE_STRICT_READY": "0"}, clear=False):
+                boundary = NativeCaptureBoundary(
+                    enabled=True,
+                    library_path=handle.name,
+                    cdll_loader=lambda _path: _FakeLib(),
+                )
+                rgba = boundary.capture_rgba(2, 2)
+                self.assertIsNotNone(rgba)
+                self.assertEqual(len(rgba), 16)
+
+    def test_native_boundary_ready_probe_can_hard_stop_when_requested(self):
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 0)
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(lambda *_args: 0)
+
+        with tempfile.NamedTemporaryFile() as handle:
+            with mock.patch.dict(os.environ, {"OMNISCIENT_C4D_NATIVE_STRICT_READY": "1"}, clear=False):
+                boundary = NativeCaptureBoundary(
+                    enabled=True,
+                    library_path=handle.name,
+                    cdll_loader=lambda _path: _FakeLib(),
+                )
+                rgba = boundary.capture_rgba(2, 2)
+                self.assertIsNone(rgba)
+                self.assertEqual(boundary.last_capture_rc(), -11)
+
+    def test_native_boundary_not_ready_is_always_blocked_for_c4d_plugin_modules(self):
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.capture_called = False
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 0)
+
+                def _capture(*_args):
+                    self.capture_called = True
+                    return 0
+
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(_capture)
+
+        key_required = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        key_strict = "OMNISCIENT_C4D_NATIVE_STRICT_READY"
+        old_required = os.environ.get(key_required)
+        old_strict = os.environ.get(key_strict)
+        existing = sys.modules.get("c4d")
+
+        class _FakeC4D:
+            @staticmethod
+            def GetC4DVersion():
+                return 2026001
+
+        try:
+            os.environ[key_required] = "2026001"
+            os.environ[key_strict] = "0"
+            sys.modules["c4d"] = _FakeC4D()
+            fake_lib = _FakeLib()
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(
+                    enabled=True,
+                    library_path=handle.name,
+                    cdll_loader=lambda _path: fake_lib,
+                )
+                rgba = boundary.capture_rgba(2, 2)
+                self.assertIsNone(rgba)
+                self.assertEqual(boundary.last_capture_rc(), -11)
+                self.assertFalse(fake_lib.capture_called)
+                self.assertIn("blocked for safety", str(boundary.last_error() or ""))
+        finally:
+            if old_required is None:
+                os.environ.pop(key_required, None)
+            else:
+                os.environ[key_required] = old_required
+            if old_strict is None:
+                os.environ.pop(key_strict, None)
+            else:
+                os.environ[key_strict] = old_strict
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_native_boundary_candidates_include_c4d_platform_suffixes(self):
+        boundary = NativeCaptureBoundary(enabled=False)
+        candidates = boundary._candidate_paths()
+        self.assertTrue(any(path.endswith(".xdl64") for path in candidates))
+        self.assertTrue(any(path.endswith(".xso64") for path in candidates))
+
+    def test_native_boundary_honors_required_host_version_guard(self):
+        key = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        original = os.environ.get(key)
+        existing = sys.modules.get("c4d")
+
+        class _FakeC4D:
+            @staticmethod
+            def GetC4DVersion():
+                return 2026001
+
+        try:
+            os.environ[key] = "2026002"
+            sys.modules["c4d"] = _FakeC4D()
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(enabled=True, library_path=handle.name)
+                self.assertFalse(boundary.is_available())
+                self.assertIn("host version mismatch", str(boundary.last_error() or ""))
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_native_boundary_allows_newer_host_than_required_guard(self):
+        key = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        original = os.environ.get(key)
+        existing = sys.modules.get("c4d")
+
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_GetApiVersion = _FakeFn(lambda: 2026100)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 0)
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(lambda *_args: 0)
+
+        class _FakeC4D:
+            @staticmethod
+            def GetC4DVersion():
+                return 2026102
+
+        try:
+            os.environ[key] = "2026000"
+            sys.modules["c4d"] = _FakeC4D()
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(
+                    enabled=True,
+                    library_path=handle.name,
+                    cdll_loader=lambda _path: _FakeLib(),
+                )
+                # Guard passes (host >= required), library remains available.
+                self.assertTrue(boundary.is_available())
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_native_boundary_refuses_xlib_without_required_host_guard(self):
+        key = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        original = os.environ.get(key)
+        try:
+            os.environ.pop(key, None)
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(enabled=True, library_path=handle.name)
+                self.assertFalse(boundary.is_available())
+                self.assertIn("OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION", str(boundary.last_error() or ""))
+        finally:
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_native_boundary_rejects_bridge_built_for_newer_c4d_api(self):
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_GetApiVersion = _FakeFn(lambda: 2026100)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 0)
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(lambda *_args: 0)
+
+        existing = sys.modules.get("c4d")
+
+        class _FakeC4D:
+            @staticmethod
+            def GetC4DVersion():
+                return 2026000
+
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            with mock.patch.dict(
+                os.environ,
+                {"OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION": "2026000"},
+                clear=False,
+            ):
+                with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                    boundary = NativeCaptureBoundary(
+                        enabled=True,
+                        library_path=handle.name,
+                        cdll_loader=lambda _path: _FakeLib(),
+                    )
+                    self.assertFalse(boundary.is_available())
+                    self.assertIn("native plugin API mismatch", str(boundary.last_error() or ""))
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_native_boundary_uses_process_image_when_registered_without_required_guard(self):
+        key = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        original = os.environ.get(key)
+        original_collect = NativeCaptureBoundary.__dict__["_collect_c4d_host_context"]
+        original_try_bind = NativeCaptureBoundary._try_bind_symbols_from_process_image
+
+        def _collect(_path):
+            return {
+                "plugin_registered": True,
+                "plugin_registered_any_type": True,
+                "c4d_version": 2026102,
+                "startup_write_path": "/tmp",
+                "prefs_plugins_dir": "/tmp/plugins",
+                "bridge_in_prefs_plugins": True,
+            }
+
+        def _bind_from_process(self, path):
+            self._library = object()
+            self._loaded_path = path
+            self._last_error = None
+            self._capture_fn = object()
+            return True
+
+        try:
+            os.environ.pop(key, None)
+            NativeCaptureBoundary._collect_c4d_host_context = staticmethod(_collect)
+            NativeCaptureBoundary._try_bind_symbols_from_process_image = _bind_from_process
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(enabled=True, library_path=handle.name, cdll_loader=None)
+                self.assertTrue(boundary.is_available())
+                self.assertIsNone(boundary.last_error())
+        finally:
+            NativeCaptureBoundary._collect_c4d_host_context = original_collect
+            NativeCaptureBoundary._try_bind_symbols_from_process_image = original_try_bind
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+    def test_native_boundary_refuses_direct_plugin_load_when_registered_rebind_fails(self):
+        key_required = "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+        key_allow = "OMNISCIENT_C4D_NATIVE_ALLOW_DIRECT_PLUGIN_LOAD"
+        old_required = os.environ.get(key_required)
+        old_allow = os.environ.get(key_allow)
+        original_collect = NativeCaptureBoundary.__dict__["_collect_c4d_host_context"]
+        original_try_bind = NativeCaptureBoundary._try_bind_symbols_from_process_image
+        original_try_bind_loaded = NativeCaptureBoundary._try_bind_symbols_from_loaded_module
+
+        def _collect(_path):
+            return {
+                "plugin_registered": True,
+                "plugin_registered_any_type": True,
+                "c4d_version": 2026102,
+                "startup_write_path": "/tmp",
+                "prefs_plugins_dir": "/tmp/plugins",
+                "bridge_in_prefs_plugins": True,
+            }
+
+        def _bind_from_process(_self, _path):
+            return False
+
+        def _bind_from_loaded(_self, _path):
+            return False
+
+        try:
+            os.environ[key_required] = "2026000"
+            os.environ.pop(key_allow, None)
+            NativeCaptureBoundary._collect_c4d_host_context = staticmethod(_collect)
+            NativeCaptureBoundary._try_bind_symbols_from_process_image = _bind_from_process
+            NativeCaptureBoundary._try_bind_symbols_from_loaded_module = _bind_from_loaded
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                boundary = NativeCaptureBoundary(enabled=True, library_path=handle.name, cdll_loader=None)
+                self.assertFalse(boundary.is_available())
+                self.assertIn("refusing direct ctypes load", str(boundary.last_error() or ""))
+        finally:
+            NativeCaptureBoundary._collect_c4d_host_context = original_collect
+            NativeCaptureBoundary._try_bind_symbols_from_process_image = original_try_bind
+            NativeCaptureBoundary._try_bind_symbols_from_loaded_module = original_try_bind_loaded
+            if old_required is None:
+                os.environ.pop(key_required, None)
+            else:
+                os.environ[key_required] = old_required
+            if old_allow is None:
+                os.environ.pop(key_allow, None)
+            else:
+                os.environ[key_allow] = old_allow
+
+    def test_native_boundary_skips_rebind_when_already_bound_from_loaded_module(self):
+        boundary = NativeCaptureBoundary(enabled=False)
+        boundary._loaded_path = "/tmp/fake_bridge.xlib"
+        boundary._plugin_registered = True
+        boundary._bound_from_process_image = False
+        boundary._bound_from_loaded_module = True
+        boundary._registration_refresh_interval_s = 0.0
+        boundary._last_registration_refresh_ts = 0.0
+        boundary._query_plugin_registration = lambda: True
+        boundary._query_plugin_registration_any_type = lambda: True
+
+        def _unexpected_rebind(*_args, **_kwargs):
+            raise AssertionError("Rebind should not be attempted when already bound from loaded module")
+
+        boundary._try_bind_symbols_from_process_image = _unexpected_rebind
+        boundary._try_bind_symbols_from_loaded_module = _unexpected_rebind
+        boundary._refresh_plugin_registration_if_needed()
+
+    def test_native_boundary_refresh_disabled_skips_registration_queries(self):
+        boundary = NativeCaptureBoundary(enabled=False)
+        boundary._loaded_path = "/tmp/fake_bridge.xlib"
+        boundary._registration_refresh_interval_s = 0.0
+
+        def _unexpected_query():
+            raise AssertionError("Registration query should not run when refresh is disabled")
+
+        boundary._query_plugin_registration = _unexpected_query
+        boundary._query_plugin_registration_any_type = _unexpected_query
+        boundary._refresh_plugin_registration_if_needed()
+
+    def test_native_boundary_refresh_does_not_rebind_by_default(self):
+        boundary = NativeCaptureBoundary(enabled=False)
+        boundary._loaded_path = "/tmp/fake_bridge.xlib"
+        boundary._plugin_registered = False
+        boundary._plugin_registered_any_type = False
+        boundary._bound_from_process_image = False
+        boundary._bound_from_loaded_module = False
+        boundary._registration_refresh_interval_s = 0.001
+        boundary._last_registration_refresh_ts = 0.0
+        boundary._rebind_on_registration_refresh = False
+        boundary._query_plugin_registration = lambda: True
+        boundary._query_plugin_registration_any_type = lambda: True
+
+        def _unexpected_rebind(*_args, **_kwargs):
+            raise AssertionError("Rebind should not run unless explicitly enabled")
+
+        boundary._try_bind_symbols_from_process_image = _unexpected_rebind
+        boundary._try_bind_symbols_from_loaded_module = _unexpected_rebind
+        boundary._refresh_plugin_registration_if_needed()
+        self.assertTrue(boundary._plugin_registered)
+        self.assertTrue(boundary._plugin_registered_any_type)
+
+    def test_sdk_entrypoint_delegates_to_shared_native_source(self):
+        main_path = os.path.join(
+            REPO_ROOT,
+            "native",
+            "c4d_bridge",
+            "omniscient_c4d_bridge",
+            "source",
+            "main.cpp",
+        )
+        with open(main_path, "r", encoding="utf-8") as handle:
+            content = handle.read().strip()
+        self.assertEqual(content, '#include "../../src/omniscient_c4d_bridge.cpp"')
+
+    def test_native_source_avoids_selector_probe_and_forced_redraw(self):
+        src_path = os.path.join(
+            REPO_ROOT,
+            "native",
+            "c4d_bridge",
+            "src",
+            "omniscient_c4d_bridge.cpp",
+        )
+        with open(src_path, "r", encoding="utf-8") as handle:
+            content = handle.read()
+        self.assertNotIn("GetViewPortBitmap", content)
+        self.assertNotIn("FORCEFULLREDRAW", content)
+        self.assertIn("GetViewportImage", content)
+        self.assertIn("std::atomic<bool> g_isReady{false};", content)
+        self.assertIn("capture is blocked for safety", content)
+        self.assertIn("return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;", content)
+        self.assertNotIn("if (OmniscientNative_IsReady() == 0)", content)
+
+
+class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
+    def test_screen_capture_fallback_is_used_when_render_path_unavailable(self):
+        capture = ViewportCapture()
+        capture._screen_capture_fallback = True
+
+        class _DisabledNativeBoundary:
+            def is_enabled(self):
+                return False
+
+            def snapshot(self):
+                return {"enabled": False}
+
+        class _FakeDocs:
+            RenderDocument = None
+
+        class _FakeC4D:
+            documents = _FakeDocs()
+
+        capture._native_boundary = _DisabledNativeBoundary()
+        capture._capture_rgba_screencapture = lambda *_args: bytes([7, 8, 9, 255])
+        rgba = capture._capture_rgba_bitmap(_FakeC4D(), object(), 1, 1)
+        self.assertEqual(rgba, bytes([7, 8, 9, 255]))
+        self.assertEqual(capture._last_color_source, "screen_capture")
+
+    def test_native_capture_short_circuits_render_document_path(self):
+        capture = ViewportCapture()
+        capture._native_capture_disabled = False
+
+        class _FakeNativeBoundary:
+            def is_enabled(self):
+                return True
+
+            def is_available(self):
+                return True
+
+            def capture_rgba(self, width, height, flags=0):
+                self._args = (width, height, flags)
+                return bytes([10, 20, 30, 255] * (width * height))
+
+            def last_capture_rc(self):
+                return 0
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        class _FakeDocs:
+            @staticmethod
+            def RenderDocument(*_args):
+                raise AssertionError("RenderDocument should not run when native capture succeeds")
+
+        class _FakeC4D:
+            documents = _FakeDocs()
+
+        capture._native_boundary = _FakeNativeBoundary()
+        rgba = capture._capture_rgba_bitmap(_FakeC4D(), object(), 1, 1)
+        self.assertEqual(rgba, bytes([10, 20, 30, 255]))
+
+    def test_native_capture_black_frames_do_not_disable_native_boundary(self):
+        key_threshold = "OMNISCIENT_C4D_NATIVE_DISABLE_AFTER_FAILURES"
+        key_retry = "OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW"
+        old_threshold = os.environ.get(key_threshold)
+        old_retry = os.environ.get(key_retry)
+        try:
+            os.environ[key_threshold] = "2"
+            os.environ[key_retry] = "0"
+            capture = ViewportCapture()
+            capture._native_capture_disabled = False
+
+            class _FailingBoundary:
+                def __init__(self):
+                    self.calls = 0
+
+                def is_enabled(self):
+                    return True
+
+                def capture_rgba(self, _width, _height, flags=0):
+                    self.calls += 1
+                    self._last_flags = flags
+                    return None
+
+                def last_capture_rc(self):
+                    return NATIVE_CAPTURE_BLACK_FRAME
+
+                def last_error(self):
+                    return "native capture returned black frame"
+
+                def snapshot(self):
+                    return {"enabled": True}
+
+            failing = _FailingBoundary()
+            capture._native_boundary = failing
+
+            self.assertIsNone(capture._capture_rgba_native(2, 2))
+            self.assertFalse(capture._native_capture_disabled)
+            self.assertIsNone(capture._capture_rgba_native(2, 2))
+            self.assertFalse(capture._native_capture_disabled)
+            self.assertIsNone(capture._capture_rgba_native(2, 2))
+            self.assertFalse(capture._native_capture_disabled)
+            self.assertEqual(failing.calls, 3)
+        finally:
+            if old_threshold is None:
+                os.environ.pop(key_threshold, None)
+            else:
+                os.environ[key_threshold] = old_threshold
+            if old_retry is None:
+                os.environ.pop(key_retry, None)
+            else:
+                os.environ[key_retry] = old_retry
+
+    def test_native_black_frame_skips_renderdocument_fallback(self):
+        capture = ViewportCapture()
+        capture._native_black_skip_renderdoc = True
+
+        class _BlackNativeBoundary:
+            def is_enabled(self):
+                return True
+
+            def is_available(self):
+                return True
+
+            def capture_rgba(self, width, height, flags=0):
+                self._args = (width, height, flags)
+                return None
+
+            def last_capture_rc(self):
+                return NATIVE_CAPTURE_BLACK_FRAME
+
+            def last_error(self):
+                return "native capture returned black frame"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        class _FakeDocs:
+            @staticmethod
+            def RenderDocument(*_args):
+                raise AssertionError("RenderDocument should not run on native black-frame short-circuit")
+
+        class _FakeC4D:
+            documents = _FakeDocs()
+
+        capture._native_boundary = _BlackNativeBoundary()
+        rgba = capture._capture_rgba_bitmap(_FakeC4D(), object(), 1, 1)
+        self.assertIsNone(rgba)
+
+    def test_renderdocument_fallback_is_disabled_in_native_enabled_sessions_by_default(self):
+        key_native = "OMNISCIENT_C4D_NATIVE_CAPTURE"
+        key_fallback = "OMNISCIENT_C4D_RENDERDOCUMENT_FALLBACK"
+        old_native = os.environ.get(key_native)
+        old_fallback = os.environ.get(key_fallback)
+        try:
+            os.environ[key_native] = "1"
+            os.environ.pop(key_fallback, None)
+            capture = ViewportCapture()
+            self.assertFalse(capture._renderdocument_fallback)
+        finally:
+            if old_native is None:
+                os.environ.pop(key_native, None)
+            else:
+                os.environ[key_native] = old_native
+            if old_fallback is None:
+                os.environ.pop(key_fallback, None)
+            else:
+                os.environ[key_fallback] = old_fallback
+
+    def test_renderdocument_is_not_called_when_fallback_is_disabled(self):
+        capture = ViewportCapture()
+        capture._renderdocument_fallback = False
+
+        class _FailingNativeBoundary:
+            def is_enabled(self):
+                return True
+
+            def capture_rgba(self, _width, _height, flags=0):
+                self._flags = flags
+                return None
+
+            def last_capture_rc(self):
+                return -1
+
+            def last_error(self):
+                return "native failed"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        class _FakeDocs:
+            @staticmethod
+            def RenderDocument(*_args):
+                raise AssertionError("RenderDocument should not run when fallback is disabled")
+
+        class _FakeC4D:
+            documents = _FakeDocs()
+
+        capture._native_boundary = _FailingNativeBoundary()
+        self.assertIsNone(capture._capture_rgba_bitmap(_FakeC4D(), object(), 1, 1))
+
+    def test_force_main_view_redraw_requires_main_thread(self):
+        draw_called = {"value": False}
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return False
+
+        class _FakeC4D:
+            threading = _Threading()
+            DRAWFLAGS_NO_THREAD = 1
+            DRAWFLAGS_NO_ANIMATION = 2
+            DRAWFLAGS_ONLY_ACTIVE_VIEW = 4
+            DRAWFLAGS_FORCEFULLREDRAW = 8
+
+            @staticmethod
+            def DrawViews(*_args):
+                draw_called["value"] = True
+                return True
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            self.assertFalse(ViewportCapture._force_main_view_redraw())
+            self.assertFalse(draw_called["value"])
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_capture_frame_passes_through_black_frame_by_default(self):
+        capture = ViewportCapture()
+        capture._width = 2
+        capture._height = 2
+        capture._depth_enabled = False
+        capture._capture_rgba_bitmap = lambda *_args: bytes([0, 0, 0, 255] * 4)
+
+        class _Docs:
+            @staticmethod
+            def GetActiveDocument():
+                return object()
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return True
+
+        class _FakeC4D:
+            documents = _Docs()
+            threading = _Threading()
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            frame = capture._capture_frame()
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.rgba_bytes, bytes([0, 0, 0, 255] * 4))
+            self.assertEqual(capture._black_frame_streak, 1)
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_capture_frame_rejects_black_frame_when_configured(self):
+        capture = ViewportCapture()
+        capture._reject_black_frames = True
+        capture._width = 2
+        capture._height = 2
+        capture._depth_enabled = False
+        capture._capture_rgba_bitmap = lambda *_args: bytes([0, 0, 0, 255] * 4)
+
+        class _Docs:
+            @staticmethod
+            def GetActiveDocument():
+                return object()
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return True
+
+        class _FakeC4D:
+            documents = _Docs()
+            threading = _Threading()
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            frame = capture._capture_frame()
+            self.assertIsNone(frame)
+            self.assertEqual(capture._black_frame_streak, 1)
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_capture_frame_tracks_identical_frame_streak(self):
+        capture = ViewportCapture()
+        capture._width = 2
+        capture._height = 2
+        capture._depth_enabled = False
+        capture._capture_rgba_bitmap = lambda *_args: bytes([16, 32, 64, 255] * 4)
+
+        class _Docs:
+            @staticmethod
+            def GetActiveDocument():
+                return object()
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return True
+
+        class _FakeC4D:
+            documents = _Docs()
+            threading = _Threading()
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            frame1 = capture._capture_frame()
+            frame2 = capture._capture_frame()
+            frame3 = capture._capture_frame()
+            self.assertIsNotNone(frame1)
+            self.assertIsNotNone(frame2)
+            self.assertIsNotNone(frame3)
+            self.assertFalse(bool(frame1.metadata.get("colorFrameIdentical")))
+            self.assertTrue(bool(frame2.metadata.get("colorFrameIdentical")))
+            self.assertEqual(int(frame3.metadata.get("colorFrameIdenticalStreak", -1)), 2)
+            self.assertEqual(capture._identical_frame_streak, 2)
+            self.assertGreaterEqual(capture._max_identical_frame_streak, 2)
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_capture_frame_can_refresh_stale_native_frame(self):
+        capture = ViewportCapture()
+        capture._width = 2
+        capture._height = 2
+        capture._depth_enabled = False
+        capture._native_stale_redraw_streak = 1
+        capture._native_stale_redraw_cooldown_s = 0.0
+        capture._capture_rgba_bitmap = lambda *_args: bytes([12, 34, 56, 255] * 4)
+
+        class _NativeBoundary:
+            @staticmethod
+            def is_enabled():
+                return True
+
+        capture._native_boundary = _NativeBoundary()
+        redraw_called = {"value": 0}
+
+        def _force_redraw():
+            redraw_called["value"] += 1
+            return True
+
+        refresh_calls = {"value": 0}
+        refreshed_frames = {"value": 0}
+
+        def _native_refresh(_w: int, _h: int):
+            refresh_calls["value"] += 1
+            if redraw_called["value"] <= 0:
+                return None
+            refreshed_frames["value"] += 1
+            return bytes([200, 10, 20, 255] * 4)
+
+        capture._force_main_view_redraw = _force_redraw
+        capture._capture_rgba_native = _native_refresh
+
+        class _Docs:
+            @staticmethod
+            def GetActiveDocument():
+                return object()
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return True
+
+        class _FakeC4D:
+            documents = _Docs()
+            threading = _Threading()
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            frame1 = capture._capture_frame()
+            frame2 = capture._capture_frame()
+            self.assertIsNotNone(frame1)
+            self.assertIsNotNone(frame2)
+            self.assertFalse(bool(frame1.metadata.get("colorFrameIdentical")))
+            self.assertFalse(bool(frame2.metadata.get("colorFrameIdentical")))
+            self.assertEqual(frame2.rgba_bytes, bytes([200, 10, 20, 255] * 4))
+            self.assertEqual(refresh_calls["value"], 3)
+            self.assertEqual(refreshed_frames["value"], 1)
+            self.assertEqual(redraw_called["value"], 1)
+            self.assertEqual(capture._identical_frame_streak, 0)
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
+    def test_auto_enables_native_after_black_streak_when_not_explicitly_configured(self):
+        capture = ViewportCapture()
+        capture._native_capture_env_explicit = False
+        capture._native_auto_enable_on_black = True
+        capture._native_auto_enable_black_streak = 3
+        capture._black_frame_streak = 3
+
+        class _DisabledBoundary:
+            def is_enabled(self):
+                return False
+
+            def snapshot(self):
+                return {"enabled": False}
+
+        class _EnabledBoundary:
+            def is_enabled(self):
+                return True
+
+            def is_available(self):
+                return True
+
+            def loaded_path(self):
+                return "/tmp/omniscient_c4d_bridge.xlib"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        enabled = _EnabledBoundary()
+        capture._native_boundary = _DisabledBoundary()
+        capture._create_enabled_native_boundary = staticmethod(lambda: enabled)
+        capture._maybe_enable_native_on_black()
+        self.assertTrue(capture._native_auto_enable_attempted)
+        self.assertIs(capture._native_boundary, enabled)
+
+    def test_does_not_auto_enable_native_when_native_env_was_explicit(self):
+        capture = ViewportCapture()
+        capture._native_capture_env_explicit = True
+        capture._native_auto_enable_on_black = True
+        capture._native_auto_enable_black_streak = 1
+        capture._black_frame_streak = 4
+
+        class _DisabledBoundary:
+            def is_enabled(self):
+                return False
+
+            def snapshot(self):
+                return {"enabled": False}
+
+        capture._native_boundary = _DisabledBoundary()
+        called = {"value": False}
+
+        def _factory():
+            called["value"] = True
+            raise AssertionError("factory must not be called when env is explicit")
+
+        capture._create_enabled_native_boundary = staticmethod(_factory)
+        capture._maybe_enable_native_on_black()
+        self.assertFalse(capture._native_auto_enable_attempted)
+        self.assertFalse(called["value"])
+
+
+class C4DActionsCoalesceTests(unittest.TestCase):
+    def test_coalesced_action_applies_latest_payload_only(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        seen = []
+
+        def _apply(payload):
+            seen.append(int(payload.get("v", 0)))
+            return ActionResult(True, "ok")
+
+        actions._submit_coalesced_action("cam_pose", {"v": 1}, _apply)
+        actions._submit_coalesced_action("cam_pose", {"v": 2}, _apply)
+        actions._submit_coalesced_action("cam_pose", {"v": 3}, _apply)
+
+        processed = queue.drain(max_items=8)
+        self.assertEqual(processed, 1)
+        self.assertEqual(seen, [3])
+
+    def test_coalesced_action_requeues_when_new_payload_arrives_during_apply(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        seen = []
+
+        def _apply(payload):
+            value = int(payload.get("v", 0))
+            seen.append(value)
+            if value == 1:
+                actions._submit_coalesced_action("cam_motion", {"v": 2}, _apply)
+            return ActionResult(True, "ok")
+
+        actions._submit_coalesced_action("cam_motion", {"v": 1}, _apply)
+        processed = queue.drain(max_items=8)
+        self.assertEqual(processed, 2)
+        self.assertEqual(seen, [1, 2])
+
+    def test_flush_redraw_disabled_by_default_clears_pending_without_c4d(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            queue = MainThreadActionQueue()
+            actions = C4DActions(action_queue=queue)
+            actions._redraw_pending = True
+            self.assertFalse(actions.flush_redraw())
+            self.assertFalse(actions._redraw_pending)
+
+    def test_flush_redraw_calls_event_add_when_enabled(self):
+        with mock.patch.dict(os.environ, {"OMNISCIENT_C4D_ACTION_EVENTADD": "1"}, clear=False):
+            queue = MainThreadActionQueue()
+            actions = C4DActions(action_queue=queue)
+            actions._redraw_pending = True
+            actions._min_redraw_interval_s = 0.0
+
+            existing = sys.modules.get("c4d")
+
+            class _FakeC4D:
+                called = False
+
+                @staticmethod
+                def EventAdd():
+                    _FakeC4D.called = True
+
+            try:
+                sys.modules["c4d"] = _FakeC4D()
+                self.assertTrue(actions.flush_redraw())
+                self.assertTrue(_FakeC4D.called)
+            finally:
+                if existing is None:
+                    sys.modules.pop("c4d", None)
+                else:
+                    sys.modules["c4d"] = existing
+
+
+if __name__ == "__main__":
+    unittest.main()
