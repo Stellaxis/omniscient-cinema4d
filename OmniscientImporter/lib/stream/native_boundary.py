@@ -1,0 +1,791 @@
+"""Optional native C4D boundary loader for viewport capture."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
+
+
+logger = logging.getLogger(__name__)
+
+_TRUE_STRINGS = {"1", "true", "yes", "on"}
+
+NATIVE_ABI_VERSION = 1
+NATIVE_CAPTURE_OK = 0
+NATIVE_CAPTURE_FAILED = -1
+NATIVE_CAPTURE_NO_DOCUMENT = -2
+NATIVE_CAPTURE_NO_BASEDRAW = -3
+NATIVE_CAPTURE_ALLOC_FAILED = -4
+NATIVE_CAPTURE_ENOSYS = -38
+NATIVE_CAPTURE_NOT_READY = -11
+NATIVE_CAPTURE_INVALID_ARGS = -22
+NATIVE_CAPTURE_NO_IMAGE_REF = -101
+NATIVE_CAPTURE_BLACK_FRAME = -102
+NATIVE_BOUNDARY_COMMAND_PLUGIN_ID = 1063036
+NATIVE_LIFECYCLE_INIT_SYS = 0x01
+NATIVE_LIFECYCLE_PLUGIN_START = 0x02
+NATIVE_LIFECYCLE_COMMAND_REGISTERED = 0x04
+NATIVE_LIFECYCLE_READY_FLAG = 0x08
+NATIVE_LIFECYCLE_MAINTHREAD_NODRAW = 0x10
+NATIVE_LIFECYCLE_ACTIVE_DOCUMENT = 0x20
+NATIVE_LIFECYCLE_ACTIVE_BASEDRAW = 0x40
+
+
+def _env_true(name: str, default: str = "0") -> bool:
+    return str(os.environ.get(name, default)).strip().lower() in _TRUE_STRINGS
+
+
+def _file_md5(path: str) -> str:
+    normalized = str(path or "").strip()
+    if not normalized:
+        return "unknown"
+    try:
+        digest = hashlib.md5()  # nosec B324 - non-cryptographic fingerprint for diagnostics only.
+        with open(normalized, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except Exception:
+        return "unknown"
+
+
+@dataclass
+class NativeBoundarySnapshot:
+    enabled: bool
+    loaded_path: str
+    available: bool
+    last_error: Optional[str]
+    last_capture_rc: Optional[int]
+    plugin_registered: Optional[bool] = None
+    plugin_registered_any_type: Optional[bool] = None
+    c4d_version: Optional[int] = None
+    native_api_version: Optional[int] = None
+    startup_write_path: str = ""
+    prefs_plugins_dir: str = ""
+    bridge_in_prefs_plugins: Optional[bool] = None
+    bound_from_process_image: bool = False
+    lifecycle_state: Optional[int] = None
+    lifecycle_flags: Optional[List[str]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "loaded_path": str(self.loaded_path or ""),
+            "available": bool(self.available),
+            "last_error": self.last_error,
+            "last_capture_rc": self.last_capture_rc,
+            "plugin_registered": self.plugin_registered,
+            "plugin_registered_any_type": self.plugin_registered_any_type,
+            "c4d_version": self.c4d_version,
+            "native_api_version": self.native_api_version,
+            "startup_write_path": str(self.startup_write_path or ""),
+            "prefs_plugins_dir": str(self.prefs_plugins_dir or ""),
+            "bridge_in_prefs_plugins": self.bridge_in_prefs_plugins,
+            "bound_from_process_image": bool(self.bound_from_process_image),
+            "lifecycle_state": self.lifecycle_state,
+            "lifecycle_flags": list(self.lifecycle_flags or []),
+        }
+
+
+class NativeCaptureBoundary:
+    """Loads a native capture library with a small C ABI surface."""
+
+    def __init__(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        library_path: Optional[str] = None,
+        cdll_loader: Optional[Callable[[str], Any]] = None,
+    ):
+        self._lock = threading.RLock()
+        self._requested_path = str(
+            library_path
+            if library_path is not None
+            else os.environ.get("OMNISCIENT_C4D_NATIVE_BRIDGE_LIB", "")
+        ).strip()
+        if enabled is None:
+            raw_enabled = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
+            # Native capture stays opt-in by default to avoid loading host-specific
+            # C4D bridge modules through ctypes unintentionally.
+            self._enabled = str(raw_enabled).strip().lower() in _TRUE_STRINGS if raw_enabled is not None else False
+        else:
+            self._enabled = bool(enabled)
+        self._cdll_loader = cdll_loader or ctypes.CDLL
+        self._library: Optional[Any] = None
+        self._abi_fn: Optional[Any] = None
+        self._ready_fn: Optional[Any] = None
+        self._capture_fn: Optional[Any] = None
+        self._lifecycle_fn: Optional[Any] = None
+        self._api_version_fn: Optional[Any] = None
+        self._loaded_path = ""
+        self._last_error: Optional[str] = None
+        self._last_capture_rc: Optional[int] = None
+        self._last_lifecycle_state: Optional[int] = None
+        self._capture_buffer: Optional[Any] = None
+        self._capture_buffer_size = 0
+        self._capture_view: Optional[memoryview] = None
+        self._plugin_registered: Optional[bool] = None
+        self._plugin_registered_any_type: Optional[bool] = None
+        self._c4d_version: Optional[int] = None
+        self._native_api_version: Optional[int] = None
+        self._startup_write_path = ""
+        self._prefs_plugins_dir = ""
+        self._bridge_in_prefs_plugins: Optional[bool] = None
+        self._bound_from_process_image = False
+        self._bound_from_loaded_module = False
+        self._allow_direct_plugin_ctypes_load = _env_true("OMNISCIENT_C4D_NATIVE_ALLOW_DIRECT_PLUGIN_LOAD", "0")
+        refresh_interval_raw = os.environ.get("OMNISCIENT_C4D_NATIVE_REGISTRATION_REFRESH_S", "0")
+        try:
+            refresh_interval = float(refresh_interval_raw)
+        except (TypeError, ValueError):
+            refresh_interval = 0.0
+        self._registration_refresh_interval_s = max(0.0, refresh_interval)
+        self._rebind_on_registration_refresh = _env_true(
+            "OMNISCIENT_C4D_NATIVE_REBIND_ON_REFRESH",
+            "0",
+        )
+        self._last_registration_refresh_ts = 0.0
+
+        if self._enabled:
+            self._load_library()
+
+    def _bridge_exists_on_disk(self) -> bool:
+        try:
+            import c4d  # type: ignore  # noqa: F401
+        except Exception:
+            return False
+        for path in self._candidate_paths():
+            if os.path.exists(path):
+                return True
+        return False
+
+    def bridge_exists_on_disk(self) -> bool:
+        return self._bridge_exists_on_disk()
+
+    def is_enabled(self) -> bool:
+        return bool(self._enabled)
+
+    def is_available(self) -> bool:
+        with self._lock:
+            if not self._enabled or self._capture_fn is None:
+                return False
+            return True
+
+    def loaded_path(self) -> str:
+        with self._lock:
+            return str(self._loaded_path)
+
+    def last_error(self) -> Optional[str]:
+        with self._lock:
+            return self._last_error
+
+    def last_capture_rc(self) -> Optional[int]:
+        with self._lock:
+            return self._last_capture_rc
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            snap = NativeBoundarySnapshot(
+                enabled=self._enabled,
+                loaded_path=self._loaded_path,
+                available=self.is_available(),
+                last_error=self._last_error,
+                last_capture_rc=self._last_capture_rc,
+                plugin_registered=self._plugin_registered,
+                plugin_registered_any_type=self._plugin_registered_any_type,
+                c4d_version=self._c4d_version,
+                native_api_version=self._native_api_version,
+                startup_write_path=self._startup_write_path,
+                prefs_plugins_dir=self._prefs_plugins_dir,
+                bridge_in_prefs_plugins=self._bridge_in_prefs_plugins,
+                bound_from_process_image=self._bound_from_process_image,
+                lifecycle_state=self._last_lifecycle_state,
+                lifecycle_flags=self._decode_lifecycle_state(self._last_lifecycle_state),
+            )
+            return snap.to_dict()
+
+    def capture_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
+        with self._lock:
+            if not self._enabled or self._capture_fn is None:
+                return None
+            self._refresh_plugin_registration_if_needed()
+            lifecycle_state = self._read_lifecycle_state()
+
+            if self._ready_fn is not None:
+                try:
+                    ready = int(self._ready_fn())
+                    if ready == 0:
+                        self._last_capture_rc = NATIVE_CAPTURE_NOT_READY
+                        strict_ready = _env_true("OMNISCIENT_C4D_NATIVE_STRICT_READY", "0")
+                        if self._is_c4d_plugin_module(self._loaded_path):
+                            strict_ready = strict_ready or (self._plugin_registered is not True)
+                            registration_note = ""
+                            if self._plugin_registered_any_type and self._plugin_registered is False:
+                                registration_note = (
+                                    "; plugin id is present but not as command type "
+                                    "(possible plugin id collision)"
+                                )
+                            elif self._plugin_registered is False:
+                                registration_note = (
+                                    "; plugin command is not registered in C4D "
+                                    "(install .xlib in a C4D plugin search path)"
+                                )
+                            lifecycle_note = ""
+                            decoded = self._decode_lifecycle_state(lifecycle_state)
+                            if lifecycle_state is not None:
+                                lifecycle_note = "; lifecycle=0x{0:02x} ({1})".format(
+                                    int(lifecycle_state),
+                                    ",".join(decoded) if decoded else "none",
+                                )
+                            self._last_error = (
+                                "native boundary reported not ready "
+                                "({0} on C4D plugin modules{1}{2})".format(
+                                    "capture blocked for safety" if strict_ready else "continuing with capture attempt",
+                                    registration_note,
+                                    lifecycle_note,
+                                )
+                            )
+                        else:
+                            self._last_error = "native boundary reported not ready"
+                        if strict_ready:
+                            return None
+                except Exception as exc:
+                    self._last_error = "native ready probe failed: {0}".format(exc)
+
+            w = max(1, int(width))
+            h = max(1, int(height))
+            stride = w * 4
+            payload_size = stride * h
+            buffer = self._ensure_capture_buffer(payload_size)
+            if buffer is None:
+                self._last_capture_rc = None
+                self._last_error = "native capture buffer allocation failed"
+                return None
+
+            try:
+                rc = int(self._capture_fn(w, h, stride, buffer, payload_size, int(flags)))
+            except Exception as exc:
+                self._last_capture_rc = None
+                self._last_error = "native capture call failed: {0}".format(exc)
+                return None
+
+            self._last_capture_rc = rc
+            if rc != NATIVE_CAPTURE_OK:
+                if rc == NATIVE_CAPTURE_FAILED:
+                    self._last_error = "native capture failed"
+                elif rc == NATIVE_CAPTURE_NO_DOCUMENT:
+                    self._last_error = "native capture failed: no active document"
+                elif rc == NATIVE_CAPTURE_NO_BASEDRAW:
+                    self._last_error = "native capture failed: no active base draw"
+                elif rc == NATIVE_CAPTURE_ALLOC_FAILED:
+                    self._last_error = "native capture failed: allocation failure"
+                elif rc == NATIVE_CAPTURE_INVALID_ARGS:
+                    self._last_error = "native capture failed: invalid arguments"
+                elif rc == NATIVE_CAPTURE_ENOSYS:
+                    self._last_error = "native boundary capture is not implemented"
+                elif rc == NATIVE_CAPTURE_NOT_READY:
+                    self._last_error = "native boundary is not ready"
+                elif rc == NATIVE_CAPTURE_NO_IMAGE_REF:
+                    self._last_error = "native capture failed to acquire viewport image reference"
+                elif rc == NATIVE_CAPTURE_BLACK_FRAME:
+                    self._last_error = "native capture returned black frame"
+                else:
+                    self._last_error = "native capture failed with code {0}".format(rc)
+                return None
+
+            self._last_error = None
+            if self._capture_view is None:
+                return None
+            # Return an immutable snapshot for this frame. Returning a shared
+            # memoryview causes stale-frame detection and size checks to read
+            # mutated data when the buffer is reused on the next capture.
+            return bytes(self._capture_view[:payload_size])
+
+    def _ensure_capture_buffer(self, payload_size: int) -> Optional[Any]:
+        size = max(1, int(payload_size))
+        if self._capture_buffer is not None and self._capture_buffer_size >= size:
+            return self._capture_buffer
+        try:
+            buffer = (ctypes.c_uint8 * size)()
+        except Exception:
+            self._capture_buffer = None
+            self._capture_buffer_size = 0
+            self._capture_view = None
+            return None
+        self._capture_buffer = buffer
+        self._capture_buffer_size = size
+        self._capture_view = memoryview(buffer).cast("B")
+        return buffer
+
+    def _load_library(self) -> None:
+        candidates = self._candidate_paths()
+        if not candidates:
+            self._last_error = "native boundary enabled but no library path was provided"
+            return
+
+        for path in candidates:
+            if not os.path.exists(path):
+                continue
+            context = self._collect_c4d_host_context(path)
+            self._plugin_registered = context.get("plugin_registered")
+            self._plugin_registered_any_type = context.get("plugin_registered_any_type")
+            self._c4d_version = context.get("c4d_version")
+            self._startup_write_path = str(context.get("startup_write_path") or "")
+            self._prefs_plugins_dir = str(context.get("prefs_plugins_dir") or "")
+            self._bridge_in_prefs_plugins = context.get("bridge_in_prefs_plugins")
+            logger.info(
+                "Native boundary host context: plugin_registered=%s plugin_registered_any_type=%s c4d_version=%s startup_write_path=%s prefs_plugins_dir=%s bridge_in_prefs_plugins=%s",
+                self._plugin_registered,
+                self._plugin_registered_any_type,
+                self._c4d_version,
+                self._startup_write_path or "none",
+                self._prefs_plugins_dir or "none",
+                self._bridge_in_prefs_plugins,
+            )
+            if self._plugin_registered is False and self._prefs_plugins_dir:
+                logger.warning(
+                    "C4D command plugin %d is not registered. Install/copy the bridge module into a C4D plugin path such as: %s",
+                    NATIVE_BOUNDARY_COMMAND_PLUGIN_ID,
+                    self._prefs_plugins_dir,
+                )
+            if self._plugin_registered_any_type and self._plugin_registered is False:
+                logger.warning(
+                    "C4D plugin id %d exists but is not registered as command type; possible plugin id collision.",
+                    NATIVE_BOUNDARY_COMMAND_PLUGIN_ID,
+                )
+            if path.endswith((".xlib", ".xdl64", ".xso64")):
+                fingerprint = _file_md5(path)
+                if self._plugin_registered:
+                    if self._try_bind_symbols_from_process_image(path):
+                        logger.info(
+                            "Native boundary symbols resolved from loaded C4D process image: %s (md5=%s)",
+                            path,
+                            fingerprint,
+                        )
+                        return
+                    if self._try_bind_symbols_from_loaded_module(path):
+                        logger.info(
+                            "Native boundary symbols resolved from loaded module handle (RTLD_NOLOAD): %s (md5=%s)",
+                            path,
+                            fingerprint,
+                        )
+                        return
+                    if not self._allow_direct_plugin_ctypes_load:
+                        self._last_error = (
+                            "native plugin module is already loaded by C4D, but symbols could not be "
+                            "bound from process image/RTLD_NOLOAD; refusing direct ctypes load to avoid "
+                            "duplicate module state. Set OMNISCIENT_C4D_NATIVE_ALLOW_DIRECT_PLUGIN_LOAD=1 "
+                            "to override."
+                        )
+                        continue
+                if not self._has_host_version_guard():
+                    self._last_error = (
+                        "refusing to load C4D plugin module via ctypes without "
+                        "OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION"
+                    )
+                    continue
+                if not self._host_version_allowed():
+                    continue
+                logger.warning(
+                    "Loading C4D plugin module via ctypes: %s (md5=%s). "
+                    "Ensure host/version compatibility explicitly.",
+                    path,
+                    fingerprint,
+                )
+            else:
+                fingerprint = _file_md5(path)
+                if not self._host_version_allowed():
+                    continue
+            try:
+                library = self._cdll_loader(path)
+            except OSError as exc:
+                self._last_error = "failed to load native library {0}: {1}".format(path, exc)
+                continue
+            except Exception as exc:
+                self._last_error = "unexpected loader error for {0}: {1}".format(path, exc)
+                continue
+
+            if not self._bind_symbols(library):
+                continue
+            self._library = library
+            self._loaded_path = path
+            self._bound_from_process_image = False
+            self._last_error = None
+            logger.info("Native capture boundary loaded: %s (md5=%s)", path, fingerprint)
+            return
+
+        if self._requested_path and not os.path.exists(self._requested_path):
+            self._last_error = "native library not found: {0}".format(self._requested_path)
+        elif self._last_error is None:
+            self._last_error = "native library not found in known locations"
+
+    def _bind_symbols(self, library: Any) -> bool:
+        abi_fn = getattr(library, "OmniscientNative_GetAbiVersion", None)
+        api_version_fn = getattr(library, "OmniscientNative_GetApiVersion", None)
+        ready_fn = getattr(library, "OmniscientNative_IsReady", None)
+        capture_fn = getattr(library, "OmniscientNative_CaptureViewportRGBA", None)
+        lifecycle_fn = getattr(library, "OmniscientNative_GetLifecycleState", None)
+
+        if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
+            self._last_error = "native boundary is missing required symbols"
+            return False
+
+        try:
+            abi_fn.argtypes = []
+            abi_fn.restype = ctypes.c_int32
+            if callable(api_version_fn):
+                api_version_fn.argtypes = []
+                api_version_fn.restype = ctypes.c_int32
+            ready_fn.argtypes = []
+            ready_fn.restype = ctypes.c_int32
+            if callable(lifecycle_fn):
+                lifecycle_fn.argtypes = []
+                lifecycle_fn.restype = ctypes.c_int32
+            capture_fn.argtypes = [
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_int32,
+                ctypes.c_uint32,
+            ]
+            capture_fn.restype = ctypes.c_int32
+        except Exception as exc:
+            self._last_error = "failed to bind native boundary symbols: {0}".format(exc)
+            return False
+
+        try:
+            abi = int(abi_fn())
+        except Exception as exc:
+            self._last_error = "failed to read native ABI version: {0}".format(exc)
+            return False
+        if abi != NATIVE_ABI_VERSION:
+            self._last_error = "native ABI mismatch: expected {0}, got {1}".format(NATIVE_ABI_VERSION, abi)
+            return False
+        native_api_version: Optional[int] = None
+        if callable(api_version_fn):
+            try:
+                native_api_version = int(api_version_fn())
+            except Exception:
+                self._last_error = "failed to read native API version"
+                return False
+        self._native_api_version = native_api_version
+        if not self._host_api_compatible(native_api_version):
+            return False
+
+        self._abi_fn = abi_fn
+        self._api_version_fn = api_version_fn if callable(api_version_fn) else None
+        self._ready_fn = ready_fn
+        self._capture_fn = capture_fn
+        self._lifecycle_fn = lifecycle_fn if callable(lifecycle_fn) else None
+        return True
+
+    def _host_api_compatible(self, native_api_version: Optional[int]) -> bool:
+        if native_api_version is None:
+            return True
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return True
+        host_getter = getattr(c4d, "GetC4DVersion", None)
+        if not callable(host_getter):
+            return True
+        try:
+            host_version = int(host_getter())
+        except Exception:
+            return True
+        if host_version < int(native_api_version):
+            self._last_error = (
+                "native plugin API mismatch: bridge was built for C4D API {0}, "
+                "but host is {1}. Rebuild with a matching SDK or run a newer C4D build."
+            ).format(native_api_version, host_version)
+            return False
+        return True
+
+    def _host_version_allowed(self) -> bool:
+        required_raw = str(os.environ.get("OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION", "")).strip()
+        if not required_raw:
+            return True
+        try:
+            required = int(required_raw)
+        except (TypeError, ValueError):
+            self._last_error = (
+                "invalid OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION={0}".format(required_raw)
+            )
+            return False
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            self._last_error = (
+                "native host version guard is enabled but c4d module is unavailable"
+            )
+            return False
+        host_getter = getattr(c4d, "GetC4DVersion", None)
+        if not callable(host_getter):
+            self._last_error = "native host version guard is enabled but GetC4DVersion is unavailable"
+            return False
+        try:
+            host_version = int(host_getter())
+        except Exception:
+            self._last_error = "native host version guard failed to read current C4D version"
+            return False
+        # Treat required host version as a minimum compatibility floor so
+        # patch/minor host updates (e.g. 2026102) remain valid for 2026100.
+        if host_version < required:
+            self._last_error = (
+                "native host version mismatch: expected >= {0}, got {1}".format(required, host_version)
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _is_c4d_plugin_module(path: str) -> bool:
+        return str(path).endswith((".xlib", ".xdl64", ".xso64"))
+
+    @staticmethod
+    def _has_host_version_guard() -> bool:
+        return bool(str(os.environ.get("OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION", "")).strip())
+
+    def _candidate_paths(self) -> List[str]:
+        if self._requested_path:
+            return [self._requested_path]
+
+        paths: List[str] = []
+
+        plugin_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        native_dir = os.path.join(plugin_root, "native")
+        for candidate in (
+            os.path.join(native_dir, "libomniscient_c4d_bridge.dylib"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.dylib"),
+            os.path.join(native_dir, "libomniscient_c4d_bridge.so"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.so"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.dll"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.xlib"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.xdl64"),
+            os.path.join(native_dir, "omniscient_c4d_bridge.xso64"),
+        ):
+            if candidate not in paths:
+                paths.append(candidate)
+
+        return paths
+
+    @staticmethod
+    def _query_plugin_registration() -> Optional[bool]:
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return None
+        plugins_api = getattr(c4d, "plugins", None)
+        if plugins_api is None:
+            return None
+        find_plugin = getattr(plugins_api, "FindPlugin", None)
+        plugin_type = getattr(c4d, "PLUGINTYPE_COMMAND", None)
+        if not callable(find_plugin) or plugin_type is None:
+            return None
+        try:
+            return find_plugin(int(NATIVE_BOUNDARY_COMMAND_PLUGIN_ID), int(plugin_type)) is not None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _query_plugin_registration_any_type() -> Optional[bool]:
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return None
+        plugins_api = getattr(c4d, "plugins", None)
+        if plugins_api is None:
+            return None
+        find_plugin = getattr(plugins_api, "FindPlugin", None)
+        plugin_type_any = getattr(c4d, "PLUGINTYPE_ANY", None)
+        if not callable(find_plugin) or plugin_type_any is None:
+            return None
+        try:
+            return find_plugin(int(NATIVE_BOUNDARY_COMMAND_PLUGIN_ID), int(plugin_type_any)) is not None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _collect_c4d_host_context(bridge_path: str) -> Dict[str, Any]:
+        context: Dict[str, Any] = {
+            "plugin_registered": None,
+            "plugin_registered_any_type": None,
+            "c4d_version": None,
+            "startup_write_path": "",
+            "prefs_plugins_dir": "",
+            "bridge_in_prefs_plugins": None,
+        }
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return context
+
+        get_version = getattr(c4d, "GetC4DVersion", None)
+        if callable(get_version):
+            try:
+                context["c4d_version"] = int(get_version())
+            except Exception:
+                context["c4d_version"] = None
+
+        storage_api = getattr(c4d, "storage", None)
+        startup_write_path = ""
+        if storage_api is not None:
+            get_startup_write_path = getattr(storage_api, "GeGetStartupWritePath", None)
+            if callable(get_startup_write_path):
+                try:
+                    startup_write_path = str(get_startup_write_path() or "").strip()
+                except Exception:
+                    startup_write_path = ""
+        context["startup_write_path"] = startup_write_path
+        if startup_write_path:
+            prefs_plugins_dir = os.path.join(startup_write_path, "plugins")
+            context["prefs_plugins_dir"] = prefs_plugins_dir
+            bridge_name = os.path.basename(str(bridge_path or "").strip())
+            if bridge_name:
+                direct_path = os.path.join(prefs_plugins_dir, bridge_name)
+                nested_path = os.path.join(prefs_plugins_dir, "omniscient_c4d_bridge", bridge_name)
+                any_subdir_hit = False
+                try:
+                    if os.path.isdir(prefs_plugins_dir):
+                        for entry in os.listdir(prefs_plugins_dir):
+                            candidate = os.path.join(prefs_plugins_dir, entry, bridge_name)
+                            if os.path.exists(candidate):
+                                any_subdir_hit = True
+                                break
+                except Exception:
+                    any_subdir_hit = False
+                context["bridge_in_prefs_plugins"] = (
+                    os.path.exists(direct_path) or os.path.exists(nested_path) or any_subdir_hit
+                )
+
+        plugins_api = getattr(c4d, "plugins", None)
+        if plugins_api is None:
+            return context
+        find_plugin = getattr(plugins_api, "FindPlugin", None)
+        plugin_type = getattr(c4d, "PLUGINTYPE_COMMAND", None)
+        if not callable(find_plugin) or plugin_type is None:
+            return context
+        try:
+            context["plugin_registered"] = (
+                find_plugin(int(NATIVE_BOUNDARY_COMMAND_PLUGIN_ID), int(plugin_type)) is not None
+            )
+        except Exception:
+            context["plugin_registered"] = None
+        plugin_type_any = getattr(c4d, "PLUGINTYPE_ANY", None)
+        if plugin_type_any is not None:
+            try:
+                context["plugin_registered_any_type"] = (
+                    find_plugin(int(NATIVE_BOUNDARY_COMMAND_PLUGIN_ID), int(plugin_type_any)) is not None
+                )
+            except Exception:
+                context["plugin_registered_any_type"] = None
+        return context
+
+    def _refresh_plugin_registration_if_needed(self) -> None:
+        if not self._is_c4d_plugin_module(self._loaded_path):
+            return
+        if self._registration_refresh_interval_s <= 0.0:
+            return
+        now = time.monotonic()
+        if (now - self._last_registration_refresh_ts) < self._registration_refresh_interval_s:
+            return
+        self._last_registration_refresh_ts = now
+        latest_cmd = self._query_plugin_registration()
+        latest_any = self._query_plugin_registration_any_type()
+        if latest_cmd is not None and latest_cmd != self._plugin_registered:
+            logger.info(
+                "Native boundary plugin registration changed: command=%s -> %s",
+                self._plugin_registered,
+                latest_cmd,
+            )
+            self._plugin_registered = latest_cmd
+        if latest_any is not None and latest_any != self._plugin_registered_any_type:
+            logger.info(
+                "Native boundary plugin registration changed: any_type=%s -> %s",
+                self._plugin_registered_any_type,
+                latest_any,
+            )
+            self._plugin_registered_any_type = latest_any
+        if (
+            self._rebind_on_registration_refresh
+            and self._plugin_registered
+            and not self._bound_from_process_image
+            and not self._bound_from_loaded_module
+        ):
+            if self._try_bind_symbols_from_process_image(self._loaded_path):
+                return
+            self._try_bind_symbols_from_loaded_module(self._loaded_path)
+
+    def _try_bind_symbols_from_process_image(self, path: str) -> bool:
+        try:
+            process_library = ctypes.CDLL(None)
+        except Exception:
+            return False
+        if not self._bind_symbols(process_library):
+            return False
+        self._library = process_library
+        self._loaded_path = path
+        self._bound_from_process_image = True
+        self._bound_from_loaded_module = False
+        self._last_error = None
+        logger.info("Native boundary symbols rebound from process image.")
+        return True
+
+    def _try_bind_symbols_from_loaded_module(self, path: str) -> bool:
+        rtld_noload = int(getattr(os, "RTLD_NOLOAD", 0))
+        if rtld_noload == 0:
+            return False
+        mode = rtld_noload | int(getattr(os, "RTLD_NOW", 0)) | int(getattr(os, "RTLD_LOCAL", 0))
+        try:
+            loaded_library = ctypes.CDLL(path, mode=mode)
+        except Exception:
+            return False
+        if not self._bind_symbols(loaded_library):
+            return False
+        self._library = loaded_library
+        self._loaded_path = path
+        self._bound_from_process_image = False
+        self._bound_from_loaded_module = True
+        self._last_error = None
+        logger.info("Native boundary symbols rebound from loaded module handle.")
+        return True
+
+    def _read_lifecycle_state(self) -> Optional[int]:
+        if self._lifecycle_fn is None:
+            return self._last_lifecycle_state
+        try:
+            self._last_lifecycle_state = int(self._lifecycle_fn())
+        except Exception:
+            return self._last_lifecycle_state
+        return self._last_lifecycle_state
+
+    @staticmethod
+    def _decode_lifecycle_state(state: Optional[int]) -> List[str]:
+        if state is None:
+            return []
+        value = int(state)
+        flags: List[str] = []
+        if value & NATIVE_LIFECYCLE_INIT_SYS:
+            flags.append("init_sys")
+        if value & NATIVE_LIFECYCLE_PLUGIN_START:
+            flags.append("plugin_start")
+        if value & NATIVE_LIFECYCLE_COMMAND_REGISTERED:
+            flags.append("command_registered")
+        if value & NATIVE_LIFECYCLE_READY_FLAG:
+            flags.append("ready_flag")
+        if value & NATIVE_LIFECYCLE_MAINTHREAD_NODRAW:
+            flags.append("mainthread_nodraw")
+        if value & NATIVE_LIFECYCLE_ACTIVE_DOCUMENT:
+            flags.append("active_document")
+        if value & NATIVE_LIFECYCLE_ACTIVE_BASEDRAW:
+            flags.append("active_basedraw")
+        return flags

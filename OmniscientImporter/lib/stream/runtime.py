@@ -8,8 +8,10 @@ import logging
 import math
 import os
 import socket
+import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
@@ -73,28 +75,47 @@ class MainThreadEventState:
     pending: bool = False
     handling: bool = False
     repost_requested: bool = False
+    pending_since: float = 0.0
+    handling_since: float = 0.0
 
-    def mark_pending(self) -> bool:
+    def mark_pending(self, now_monotonic: Optional[float] = None) -> bool:
         if self.pending:
             return False
         self.pending = True
+        self.pending_since = float(time.monotonic() if now_monotonic is None else now_monotonic)
         return True
 
-    def begin_handling(self) -> bool:
+    def begin_handling(self, now_monotonic: Optional[float] = None) -> bool:
         # The currently delivered event is no longer pending.
         self.pending = False
+        self.pending_since = 0.0
         if self.handling:
             self.repost_requested = True
             return False
         self.handling = True
+        self.handling_since = float(time.monotonic() if now_monotonic is None else now_monotonic)
         self.repost_requested = False
         return True
 
     def finish_handling(self) -> bool:
         self.handling = False
+        self.handling_since = 0.0
         should_repost = self.repost_requested
         self.repost_requested = False
         return should_repost
+
+    def stale_pending(self, now_monotonic: float, max_age_s: float) -> bool:
+        if max_age_s <= 0.0:
+            return False
+        if self.handling:
+            return False
+        if not self.pending or self.pending_since <= 0.0:
+            return False
+        return (float(now_monotonic) - self.pending_since) >= float(max_age_s)
+
+    def clear_pending(self) -> None:
+        self.pending = False
+        self.pending_since = 0.0
 
 
 class StreamRuntime:
@@ -112,7 +133,9 @@ class StreamRuntime:
         self._to_ios_socket: Optional[socket.socket] = None
 
         self._last_status_signature: Optional[str] = None
+        self._last_applied_config_signature: Optional[Dict[str, Any]] = None
         self._last_status_text: str = ""
+        self._helper_reachable: bool = False
         self._last_ready_poll_ts = 0.0
         self._ready_state: Optional[SignalingReadyState] = None
         self._desired_running = False
@@ -168,6 +191,38 @@ class StreamRuntime:
         self._latency_report_interval_s = self._env_float(
             "OMNISCIENT_C4D_LATENCY_REPORT_INTERVAL", 2.0, min_value=0.2
         )
+        self._capture_tick_slow_warn_s = self._env_float(
+            "OMNISCIENT_C4D_CAPTURE_TICK_SLOW_WARN_S", 0.35, min_value=0.0
+        )
+        self._capture_tick_stall_warn_s = self._env_float(
+            "OMNISCIENT_C4D_CAPTURE_TICK_STALL_WARN_S", 2.0, min_value=0.2
+        )
+        self._capture_tick_stall_log_interval_s = self._env_float(
+            "OMNISCIENT_C4D_CAPTURE_TICK_STALL_LOG_INTERVAL_S", 5.0, min_value=0.5
+        )
+        self._capture_tick_stall_dump_stacks = (
+            str(os.environ.get("OMNISCIENT_C4D_CAPTURE_TICK_STALL_DUMP_STACKS", "1")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        self._main_event_stall_s = self._env_float(
+            "OMNISCIENT_C4D_MAIN_EVENT_STALL_S",
+            1.0,
+            min_value=0.0,
+        )
+        self._main_thread_action_drain_max = max(
+            1,
+            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAINTHREAD_ACTION_DRAIN_MAX", "8"), 8),
+        )
+        self._capture_watchdog_lock = threading.Lock()
+        self._capture_tick_in_progress = False
+        self._capture_tick_started_ts = 0.0
+        self._capture_tick_last_stall_log_ts = 0.0
+        self._capture_tick_last_thread_id: Optional[int] = None
+        self._last_main_event_handled_ts = 0.0
+        self._max_stream_short_edge = max(
+            0,
+            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAX_SHORT_EDGE", "360"), 360),
+        )
         try:
             interval = float(os.environ.get("OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL", "0.25"))
         except (TypeError, ValueError):
@@ -221,12 +276,12 @@ class StreamRuntime:
             diagnostics=self.diagnostics,
         )
 
-        control_only = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "0").lower() not in (
+        self._control_only_mode = os.environ.get("OMNISCIENT_C4D_CONTROL_ONLY", "0").lower() not in (
             "0",
             "false",
             "no",
         )
-        if control_only:
+        if self._control_only_mode:
             self.session.config.viewport_enabled = False
             self.session.config.depth_enabled = False
 
@@ -256,6 +311,11 @@ class StreamRuntime:
                 in ("1", "true", "yes", "on")
             )
         self.session.config.width, self.session.config.height = self._fit_dimensions_to_slot(
+            self.session.config.width,
+            self.session.config.height,
+            include_depth=self.session.config.depth_enabled,
+        )
+        self.session.config.width, self.session.config.height = self._cap_dimensions_for_performance(
             self.session.config.width,
             self.session.config.height,
             include_depth=self.session.config.depth_enabled,
@@ -363,9 +423,37 @@ class StreamRuntime:
                 cfg.height,
                 include_depth=cfg.depth_enabled,
             )
+        cfg.width, cfg.height = self._cap_dimensions_for_performance(
+            cfg.width,
+            cfg.height,
+            include_depth=cfg.depth_enabled,
+        )
+        signature = {
+            "width": int(cfg.width),
+            "height": int(cfg.height),
+            "target_fps": int(cfg.target_fps),
+            "depth_enabled": bool(cfg.depth_enabled),
+            "depth_downscale": int(cfg.depth_downscale),
+            "latency_telemetry_enabled": bool(cfg.latency_telemetry_enabled),
+            "viewport_enabled": bool(cfg.viewport_enabled),
+        }
+        current_signature = {
+            "width": int(current.width),
+            "height": int(current.height),
+            "target_fps": int(current.target_fps),
+            "depth_enabled": bool(current.depth_enabled),
+            "depth_downscale": int(current.depth_downscale),
+            "latency_telemetry_enabled": bool(current.latency_telemetry_enabled),
+            "viewport_enabled": bool(current.viewport_enabled),
+        }
+        if signature == current_signature:
+            return
+        if signature == self._last_applied_config_signature:
+            return
 
         try:
             self.session.configure_session(cfg)
+            self._last_applied_config_signature = signature
             if self.session.status.phase == SessionPhase.RUNNING:
                 self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record(
@@ -479,6 +567,27 @@ class StreamRuntime:
         if h % 2 != 0:
             h -= 1
         return max(2, w), max(2, h)
+
+    def _cap_dimensions_for_performance(
+        self,
+        width: int,
+        height: int,
+        include_depth: bool = False,
+    ) -> tuple[int, int]:
+        cap = int(self._max_stream_short_edge)
+        if cap <= 0:
+            return int(width), int(height)
+
+        w = max(2, int(width))
+        h = max(2, int(height))
+        short_edge = min(w, h)
+        if short_edge <= cap:
+            return w, h
+
+        scale = float(cap) / float(short_edge)
+        w = max(2, int(round(float(w) * scale)))
+        h = max(2, int(round(float(h) * scale)))
+        return self._fit_dimensions_to_slot(w, h, include_depth=include_depth)
 
     @classmethod
     def _resolve_stream_dimensions(
@@ -794,33 +903,69 @@ class StreamRuntime:
         while not self._poll_stop.is_set():
             try:
                 helper_status = self.session.poll_helper_status(timeout_s=0.2)
+                self._helper_reachable = helper_status is not None
                 self._track_helper_health(helper_status)
                 self._track_connection_state(helper_status)
                 self._publish_latency_report(helper_status)
                 self._poll_ready_state()
                 self._queue_periodic_timeline_snapshot()
+                self._monitor_capture_tick_stall()
+                self._recover_stale_main_thread_event()
                 self._emit_status_logs(helper_status)
-                self._post_main_thread_event()
+                if (not self._should_pump_capture()) or self.actions.action_queue.has_items():
+                    self._post_main_thread_event()
             except Exception:
                 logger.exception("Stream poll loop error")
             self._poll_stop.wait(self._poll_interval_s)
 
     def _capture_pump_loop(self) -> None:
+        next_deadline = 0.0
         while not self._poll_stop.is_set():
             try:
-                status = self.session.status
-                cfg = self.session.config
-                if status.phase != SessionPhase.RUNNING or not cfg.viewport_enabled:
-                    self._poll_stop.wait(0.1)
+                if not self._should_pump_capture():
+                    next_deadline = 0.0
+                    self._poll_stop.wait(0.05)
                     continue
 
+                cfg = self.session.config
                 fps = max(1, int(cfg.target_fps))
                 interval = 1.0 / float(fps)
+
+                now = time.monotonic()
+                if next_deadline <= 0.0:
+                    next_deadline = now
+                if now < next_deadline:
+                    self._poll_stop.wait(max(0.001, next_deadline - now))
+                    continue
+
+                self._monitor_capture_tick_stall()
+                self._recover_stale_main_thread_event()
                 self._post_main_thread_event()
-                self._poll_stop.wait(max(0.001, min(interval, 0.1)))
+                next_deadline += interval
+                if next_deadline <= now:
+                    missed = int((now - next_deadline) / interval) + 1
+                    next_deadline += float(missed) * interval
+                # Keep wakeups tight and let fixed-phase cadence control effective rate.
+                self._poll_stop.wait(0.001)
             except Exception:
                 logger.exception("Stream capture pump error")
                 self._poll_stop.wait(0.25)
+
+    def _should_pump_capture(self) -> bool:
+        status = self.session.status
+        cfg = self.session.config
+        if status.phase != SessionPhase.RUNNING or not cfg.viewport_enabled:
+            return False
+        if not self._helper_reachable:
+            return False
+
+        helper_status = status.last_helper_status or {}
+        webrtc_connected, _control_connected = self._effective_connection_flags(helper_status)
+        if webrtc_connected:
+            return True
+
+        ready = None if self._ready_state is None else self._ready_state.ready
+        return bool(ready)
 
     def _queue_periodic_timeline_snapshot(self) -> None:
         if self.session.status.phase not in (SessionPhase.RUNNING, SessionPhase.PAUSED):
@@ -879,7 +1024,7 @@ class StreamRuntime:
         # In control-only mode, helper runtime status may not update connection flags.
         # Use recent control UDP traffic as a best-effort proof that both channels are live.
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)
-        if self._last_control_udp_rx_ts > 0.0:
+        if self._control_only_mode and self._last_control_udp_rx_ts > 0.0:
             active_for = now - self._last_control_udp_rx_ts
             if active_for <= self._control_udp_infer_window_s:
                 control_connected = True
@@ -1233,14 +1378,16 @@ class StreamRuntime:
                 else:
                     self.session.handle_control_message(text)
                 self.diagnostics.increment("control_messages_received")
-                self._post_main_thread_event()
+                if not self._should_pump_capture():
+                    self._post_main_thread_event()
             except Exception:
                 self.diagnostics.record("warning", "control", "Failed to parse control UDP payload")
 
     def _post_main_thread_event(self) -> None:
         should_post = False
+        now = time.monotonic()
         with self._event_state_lock:
-            should_post = self._event_state.mark_pending()
+            should_post = self._event_state.mark_pending(now)
         if not should_post:
             return
 
@@ -1250,23 +1397,55 @@ class StreamRuntime:
             c4d.SpecialEventAdd(OMNISCIENT_STREAM_EVENT_ID)
         except Exception:
             with self._event_state_lock:
-                self._event_state.pending = False
+                self._event_state.clear_pending()
 
     def on_main_thread_event(self) -> None:
+        now = time.monotonic()
         with self._event_state_lock:
-            should_handle = self._event_state.begin_handling()
+            should_handle = self._event_state.begin_handling(now)
         if not should_handle:
             return
 
         try:
-            applied = self.actions.action_queue.drain(max_items=64)
+            self._last_main_event_handled_ts = now
+            applied = self.actions.action_queue.drain(max_items=int(self._main_thread_action_drain_max))
             if applied:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
 
             try:
-                self.session.capture_tick()
+                if self._should_pump_capture():
+                    capture_started = time.monotonic()
+                    with self._capture_watchdog_lock:
+                        self._capture_tick_in_progress = True
+                        self._capture_tick_started_ts = capture_started
+                        self._capture_tick_last_stall_log_ts = 0.0
+                        self._capture_tick_last_thread_id = threading.get_ident()
+                    try:
+                        self.session.capture_tick()
+                    finally:
+                        capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
+                        with self._capture_watchdog_lock:
+                            self._capture_tick_in_progress = False
+                            self._capture_tick_started_ts = 0.0
+                            self._capture_tick_last_stall_log_ts = 0.0
+                            self._capture_tick_last_thread_id = None
+                        if (
+                            self._capture_tick_slow_warn_s > 0.0
+                            and capture_elapsed_s >= self._capture_tick_slow_warn_s
+                        ):
+                            logger.warning(
+                                "Main-thread capture tick was slow (%.1f ms, threshold=%.1f ms).",
+                                capture_elapsed_s * 1000.0,
+                                self._capture_tick_slow_warn_s * 1000.0,
+                            )
             except Exception:
                 logger.exception("Stream capture tick failed on main thread")
+
+            try:
+                if self.actions.flush_redraw():
+                    self.diagnostics.increment("main_thread_event_add_calls")
+            except Exception:
+                logger.exception("Flushing redraw request failed on main thread")
 
             self._refresh_status_ui()
         finally:
@@ -1275,15 +1454,153 @@ class StreamRuntime:
             if should_repost:
                 self._post_main_thread_event()
 
+    def _recover_stale_main_thread_event(self) -> None:
+        if self._main_event_stall_s <= 0.0:
+            return
+        now = time.monotonic()
+        should_repost = False
+        pending_age = 0.0
+        with self._event_state_lock:
+            if self._event_state.stale_pending(now, self._main_event_stall_s):
+                pending_age = max(0.0, now - self._event_state.pending_since)
+                self._event_state.clear_pending()
+                should_repost = True
+        if not should_repost:
+            return
+        self.diagnostics.increment("main_thread_event_stale_reposts")
+        logger.warning(
+            "Main-thread event watchdog: reposting stale event after %.2fs pending.",
+            pending_age,
+        )
+        self._post_main_thread_event()
+
+    def _monitor_capture_tick_stall(self) -> None:
+        warn_after_s = float(self._capture_tick_stall_warn_s)
+        if warn_after_s <= 0.0:
+            return
+
+        now = time.monotonic()
+        with self._capture_watchdog_lock:
+            if not self._capture_tick_in_progress or self._capture_tick_started_ts <= 0.0:
+                return
+            elapsed_s = max(0.0, now - self._capture_tick_started_ts)
+            if elapsed_s < warn_after_s:
+                return
+            if (
+                self._capture_tick_last_stall_log_ts > 0.0
+                and (now - self._capture_tick_last_stall_log_ts) < self._capture_tick_stall_log_interval_s
+            ):
+                return
+            self._capture_tick_last_stall_log_ts = now
+            thread_id = self._capture_tick_last_thread_id
+
+        logger.warning(
+            "Main-thread capture tick appears stalled for %.2f s (warn_after=%.2f s, thread_id=%s).",
+            elapsed_s,
+            warn_after_s,
+            thread_id if thread_id is not None else "unknown",
+        )
+        if self._capture_tick_stall_dump_stacks:
+            self._dump_python_thread_stacks()
+
+    @staticmethod
+    def _dump_python_thread_stacks() -> None:
+        try:
+            frames = sys._current_frames()
+        except Exception:
+            logger.exception("Failed collecting Python thread frames for capture-stall diagnostics.")
+            return
+        name_by_id = {thread.ident: thread.name for thread in threading.enumerate() if thread.ident is not None}
+        for thread_id, frame in frames.items():
+            try:
+                stack_text = "".join(traceback.format_stack(frame))
+            except Exception:
+                stack_text = "<stack unavailable>"
+            logger.warning(
+                "Capture-stall stack dump thread_id=%s name=%s\n%s",
+                thread_id,
+                name_by_id.get(thread_id, "unknown"),
+                stack_text,
+            )
+
     def _emit_status_logs(self, helper_status: Optional[Dict[str, Any]]) -> None:
         reachable = helper_status is not None
         webrtc_connected, control_connected = self._effective_connection_flags(helper_status)
+        viewport_source = "none"
+        viewport_last_error: Optional[str] = None
+        viewport_luma_avg: Optional[float] = None
+        viewport_nonblack_ratio: Optional[float] = None
+        viewport_black_streak: Optional[int] = None
+        viewport_frame_reused: Optional[bool] = None
+        native_enabled: Optional[bool] = None
+        native_available: Optional[bool] = None
+        renderdocument_fallback: Optional[bool] = None
+        native_last_rc: Optional[int] = None
+        native_last_error: Optional[str] = None
+        try:
+            viewport_snapshot = self.session.viewport_capture.snapshot()
+            viewport_source = str(viewport_snapshot.get("last_color_source", "none"))
+            err = viewport_snapshot.get("last_error")
+            viewport_last_error = None if err is None else str(err)
+            luma = viewport_snapshot.get("last_frame_luma_avg")
+            if luma is not None:
+                viewport_luma_avg = round(float(luma), 3)
+            ratio = viewport_snapshot.get("last_frame_nonblack_ratio")
+            if ratio is not None:
+                viewport_nonblack_ratio = round(float(ratio), 3)
+            streak = viewport_snapshot.get("black_frame_streak")
+            if streak is not None:
+                viewport_black_streak = int(streak)
+            reused = viewport_snapshot.get("last_frame_reused")
+            if reused is not None:
+                viewport_frame_reused = bool(reused)
+            if not viewport_black_streak and not viewport_frame_reused:
+                viewport_luma_avg = None
+                viewport_nonblack_ratio = None
+            native_snapshot = viewport_snapshot.get("native_boundary") or {}
+            if isinstance(native_snapshot, dict):
+                enabled = native_snapshot.get("enabled")
+                if enabled is not None:
+                    native_enabled = bool(enabled)
+                available = native_snapshot.get("available")
+                if available is not None:
+                    native_available = bool(available)
+                rc = native_snapshot.get("last_capture_rc")
+                native_last_rc = None if rc is None else int(rc)
+                err = native_snapshot.get("last_error")
+                native_last_error = None if err is None else str(err)
+            fallback = viewport_snapshot.get("renderdocument_fallback")
+            if fallback is not None:
+                renderdocument_fallback = bool(fallback)
+        except Exception:
+            viewport_source = "none"
+            viewport_last_error = None
+            viewport_luma_avg = None
+            viewport_nonblack_ratio = None
+            viewport_black_streak = None
+            viewport_frame_reused = None
+            native_enabled = None
+            native_available = None
+            renderdocument_fallback = None
+            native_last_rc = None
+            native_last_error = None
         payload = {
             "phase": self.session.status.phase.value,
             "helper_running": self.session.status.helper_running,
             "helper_reachable": reachable,
             "webrtc_connected": webrtc_connected,
             "control_connected": control_connected,
+            "capture_source": viewport_source,
+            "capture_last_error": viewport_last_error,
+            "capture_luma_avg": viewport_luma_avg,
+            "capture_nonblack_ratio": viewport_nonblack_ratio,
+            "capture_black_streak": viewport_black_streak,
+            "capture_frame_reused": viewport_frame_reused,
+            "native_enabled": native_enabled,
+            "native_available": native_available,
+            "renderdocument_fallback": renderdocument_fallback,
+            "native_last_rc": native_last_rc,
+            "native_last_error": native_last_error,
             "ready": None if self._ready_state is None else self._ready_state.ready,
             "recovering": bool(self._recovery_in_progress),
         }

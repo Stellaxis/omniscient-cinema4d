@@ -7,13 +7,18 @@ import json
 import logging
 import math
 import os
+import subprocess
 import struct
+import sys
+import tempfile
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .helper_process import DEFAULT_SHM_PATH
+from .native_boundary import NATIVE_CAPTURE_BLACK_FRAME, NATIVE_CAPTURE_ENOSYS, NativeCaptureBoundary
 from .shared_memory import SLOT_PAYLOAD_CAPACITY, SharedMemoryStats, SharedMemoryWriter
 
 
@@ -31,6 +36,30 @@ _TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 def _env_true(name: str, default: str = "0") -> bool:
     return str(os.environ.get(name, default)).strip().lower() in _TRUE_STRINGS
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(value):
+        return float(default)
+    return max(float(minimum), value)
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return int(default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return max(int(minimum), value)
 
 
 @dataclass
@@ -60,6 +89,9 @@ class ViewportCaptureStats:
     depth_frames_fallback: int = 0
     depth_frames_missing: int = 0
     depth_capture_errors: int = 0
+    native_frames_attempted: int = 0
+    native_frames_captured: int = 0
+    native_frames_failed: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -77,6 +109,9 @@ class ViewportCaptureStats:
             "depth_frames_fallback": int(self.depth_frames_fallback),
             "depth_frames_missing": int(self.depth_frames_missing),
             "depth_capture_errors": int(self.depth_capture_errors),
+            "native_frames_attempted": int(self.native_frames_attempted),
+            "native_frames_captured": int(self.native_frames_captured),
+            "native_frames_failed": int(self.native_frames_failed),
         }
 
 
@@ -95,15 +130,133 @@ class ViewportCapture:
         # RenderDocument with RENDERFLAGS_NODOCUMENTCLONE is only safe in restricted contexts.
         # Keep it disabled by default to avoid editor/main-thread crashes.
         self._unsafe_no_document_clone = _env_true("OMNISCIENT_C4D_RENDER_NODOCCLONE", "0")
-        self._force_preview_render = _env_true("OMNISCIENT_C4D_RENDER_PREVIEW", "1")
+        # Default to non-preview RenderDocument for stability on C4D 2026.
+        self._force_preview_render = _env_true("OMNISCIENT_C4D_RENDER_PREVIEW", "0")
+        self._preview_render_fallback = _env_true("OMNISCIENT_C4D_PREVIEW_FALLBACK", "1")
+        self._preview_render_disabled = False
+        # Deprecated BaseList2D.GetData() is noisy and can degrade capture-loop responsiveness.
+        self._legacy_getdata_fallback = False
         # BaseDraw access can be unstable during viewport transitions; keep optional.
         self._basedraw_introspection = _env_true("OMNISCIENT_C4D_BASEDRAW_INTROSPECTION", "0")
         self._depth_unavailable_logged = False
         self._depth_fallback_logged = False
         self._next_capture_deadline = 0.0
+        self._last_capture_duration_s = 0.0
+        # Keep fixed-FPS pacing as the default so stream cadence follows target_fps.
+        self._adaptive_capture_rate = _env_true("OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE", "0")
+        self._adaptive_min_interval_s = _env_float("OMNISCIENT_C4D_MIN_CAPTURE_INTERVAL", 0.0, minimum=0.0)
+        self._auto_downscale = _env_true("OMNISCIENT_C4D_AUTO_DOWNSCALE", "1")
+        self._auto_downscale_budget_s = _env_float("OMNISCIENT_C4D_CAPTURE_BUDGET_MS", 45.0, minimum=1.0) / 1000.0
+        self._auto_downscale_factor = _env_float("OMNISCIENT_C4D_AUTO_DOWNSCALE_FACTOR", 0.7, minimum=0.25)
+        self._auto_downscale_cooldown_s = _env_float("OMNISCIENT_C4D_AUTO_DOWNSCALE_COOLDOWN", 1.5, minimum=0.0)
+        self._auto_downscale_min_short_edge = int(
+            max(120.0, _env_float("OMNISCIENT_C4D_AUTO_DOWNSCALE_MIN_SHORT_EDGE", 180.0, minimum=120.0))
+        )
+        self._black_ratio_sample_step = _env_int("OMNISCIENT_C4D_BLACK_SAMPLE_STEP", 64, minimum=8)
+        self._black_luma_threshold = _env_float("OMNISCIENT_C4D_BLACK_LUMA_THRESHOLD", 0.001, minimum=0.0)
+        self._black_nonblack_ratio_threshold = _env_float(
+            "OMNISCIENT_C4D_BLACK_NONBLACK_RATIO_THRESHOLD",
+            0.0,
+            minimum=0.0,
+        )
+        # Treating all-black frames as hard failures can drop valid dark scenes.
+        # Keep pass-through behavior by default and provide strict rejection as opt-in.
+        self._reject_black_frames = _env_true("OMNISCIENT_C4D_REJECT_BLACK_FRAMES", "0")
+        self._reuse_last_good_on_black = _env_true("OMNISCIENT_C4D_REUSE_LAST_GOOD_ON_BLACK", "0")
+        self._last_auto_downscale_ts = 0.0
         self._last_error: Optional[str] = None
         self._stats = ViewportCaptureStats()
+        self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 120, minimum=1)
+        self._capture_heartbeat_last = 0
         self._shm_writer = SharedMemoryWriter(shared_memory_path)
+        raw_native_capture = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
+        self._native_capture_env_explicit = raw_native_capture is not None
+        self._native_boundary = NativeCaptureBoundary()
+        if not self._native_boundary.is_enabled() and not self._native_capture_env_explicit:
+            try:
+                bridge_present = bool(self._native_boundary.bridge_exists_on_disk())
+            except Exception:
+                bridge_present = False
+            if bridge_present:
+                logger.info(
+                    "Native bridge detected on disk but disabled. "
+                    "Set OMNISCIENT_C4D_NATIVE_CAPTURE=1 and "
+                    "OMNISCIENT_C4D_NATIVE_BRIDGE_LIB=<path> to enable BaseDraw::GetViewportImage capture."
+                )
+        renderdoc_default = "1"
+        if os.environ.get("OMNISCIENT_C4D_RENDERDOCUMENT_FALLBACK") is None and self._native_boundary.is_enabled():
+            # Native-enabled sessions should not silently drop to RenderDocument unless
+            # explicitly requested.
+            renderdoc_default = "0"
+        self._renderdocument_fallback = _env_true("OMNISCIENT_C4D_RENDERDOCUMENT_FALLBACK", renderdoc_default)
+        self._renderdocument_redraw_retry = _env_true("OMNISCIENT_C4D_RENDER_REDRAW_RETRY", "0")
+        # Experimental recovery path: enabling ctypes/native capture dynamically can crash
+        # on some C4D/host combinations. Keep this opt-in.
+        self._native_auto_enable_on_black = _env_true("OMNISCIENT_C4D_NATIVE_AUTO_ENABLE_ON_BLACK", "0")
+        self._native_auto_enable_black_streak = _env_int(
+            "OMNISCIENT_C4D_NATIVE_AUTO_ENABLE_BLACK_STREAK",
+            8,
+            minimum=1,
+        )
+        self._native_auto_enable_attempted = False
+        self._native_auto_enable_error = ""
+        self._native_capture_disabled = False
+        # Prefer active editor draw selection by default without forcing a fresh render pass.
+        self._native_capture_flags = _env_int("OMNISCIENT_C4D_NATIVE_CAPTURE_FLAGS", 2, minimum=0)
+        self._native_black_retry_redraw = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW", "0")
+        self._native_black_retry_cooldown_s = _env_float("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_COOLDOWN", 1.5, minimum=0.0)
+        self._native_force_redraw = _env_true("OMNISCIENT_C4D_NATIVE_FORCE_REDRAW", "0")
+        self._native_force_redraw_interval = _env_int("OMNISCIENT_C4D_NATIVE_FORCE_REDRAW_INTERVAL", 1, minimum=1)
+        self._native_call_slow_ms = _env_float("OMNISCIENT_C4D_NATIVE_CALL_SLOW_MS", 120.0, minimum=0.0)
+        self._native_call_slow_log_interval_s = _env_float(
+            "OMNISCIENT_C4D_NATIVE_CALL_SLOW_LOG_INTERVAL_S", 2.0, minimum=0.1
+        )
+        self._native_last_slow_log_ts = 0.0
+        self._native_force_redraw_counter = 0
+        self._native_black_skip_renderdoc = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_SKIP_RENDERDOC", "1")
+        self._native_disable_after_failures = _env_int("OMNISCIENT_C4D_NATIVE_DISABLE_AFTER_FAILURES", 0, minimum=0)
+        self._native_stale_redraw_streak = _env_int("OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK", 0, minimum=0)
+        self._native_stale_redraw_cooldown_s = _env_float(
+            "OMNISCIENT_C4D_NATIVE_STALE_REDRAW_COOLDOWN", 0.75, minimum=0.0
+        )
+        self._native_last_stale_redraw_ts = 0.0
+        self._native_stale_redraw_attempts = 0
+        self._native_stale_redraw_successes = 0
+        self._native_stale_redraw_nochange = 0
+        self._native_stale_redraw_unavailable = 0
+        self._stale_screen_capture_streak = _env_int("OMNISCIENT_C4D_STALE_SCREEN_CAPTURE_STREAK", 0, minimum=0)
+        # Keep screen capture opt-in only.
+        screen_capture_default = "0"
+        # Keep OS screen capture behind a second explicit opt-in to avoid accidental activation.
+        screen_capture_requested = _env_true("OMNISCIENT_C4D_SCREEN_CAPTURE_FALLBACK", screen_capture_default)
+        screen_capture_experimental = _env_true("OMNISCIENT_C4D_ENABLE_EXPERIMENTAL_SCREEN_CAPTURE", "0")
+        self._screen_capture_fallback = bool(screen_capture_requested and screen_capture_experimental)
+        self._screen_capture_timeout_s = (
+            _env_float("OMNISCIENT_C4D_SCREEN_CAPTURE_TIMEOUT_MS", 250.0, minimum=10.0) / 1000.0
+        )
+        if screen_capture_requested and not screen_capture_experimental:
+            logger.warning(
+                "OMNISCIENT_C4D_SCREEN_CAPTURE_FALLBACK is ignored unless "
+                "OMNISCIENT_C4D_ENABLE_EXPERIMENTAL_SCREEN_CAPTURE=1."
+            )
+        self._native_consecutive_failures = 0
+        self._native_disabled_reason = ""
+        self._native_last_black_retry_ts = 0.0
+        self._native_black_fallback_logged = False
+        self._native_size_error_logged = False
+        self._native_active_logged = False
+        self._native_last_failure_signature = ""
+        self._last_color_source = "none"
+        self._last_frame_luma_avg = 0.0
+        self._last_frame_nonblack_ratio = 0.0
+        self._black_frame_streak = 0
+        self._last_frame_reused = False
+        self._last_good_rgba: bytes = b""
+        self._last_good_width = 0
+        self._last_good_height = 0
+        self._last_rgba_top_down: bytes = b""
+        self._identical_frame_streak = 0
+        self._max_identical_frame_streak = 0
 
     @property
     def stats(self) -> ViewportCaptureStats:
@@ -184,18 +337,26 @@ class ViewportCapture:
 
             self._stats.frames_attempted += 1
 
+            requested_width = int(self._width)
+            requested_height = int(self._height)
             capture_started = time.perf_counter()
             frame = self._capture_frame()
-            self._stats.last_capture_ms = (time.perf_counter() - capture_started) * 1000.0
+            capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
+            self._last_capture_duration_s = capture_elapsed_s
+            self._stats.last_capture_ms = capture_elapsed_s * 1000.0
 
             if frame is None:
                 self._stats.frames_dropped += 1
                 self._stats.capture_errors += 1
                 return False
+            self._maybe_auto_downscale(capture_elapsed_s, now)
             self._stats.frames_captured += 1
 
             if frame.width != self._width or frame.height != self._height:
-                self.configure(frame.width, frame.height, None)
+                # Auto-downscale updates target dimensions after the frame was captured.
+                # Do not immediately upsize back to the just-captured frame dimensions.
+                if not (frame.width == requested_width and frame.height == requested_height):
+                    self.configure(frame.width, frame.height, None)
 
             meta_json = json.dumps(frame.metadata, separators=(",", ":")).encode("utf-8")
             write_started = time.perf_counter()
@@ -218,6 +379,7 @@ class ViewportCapture:
             self._stats.last_frame_width = frame.width
             self._stats.last_frame_height = frame.height
             self._last_error = None
+            self._maybe_log_capture_heartbeat()
             return True
 
     def read_frame(self) -> Optional[ViewportFrame]:
@@ -237,19 +399,72 @@ class ViewportCapture:
                 "depth_luma_fallback": bool(self._depth_luma_fallback),
                 "unsafe_no_document_clone": bool(self._unsafe_no_document_clone),
                 "force_preview_render": bool(self._force_preview_render),
+                "preview_render_fallback": bool(self._preview_render_fallback),
+                "preview_render_disabled": bool(self._preview_render_disabled),
+                "legacy_getdata_fallback": bool(self._legacy_getdata_fallback),
                 "basedraw_introspection": bool(self._basedraw_introspection),
+                "adaptive_capture_rate": bool(self._adaptive_capture_rate),
+                "adaptive_min_interval_s": float(self._adaptive_min_interval_s),
+                "auto_downscale": bool(self._auto_downscale),
+                "capture_budget_ms": float(self._auto_downscale_budget_s * 1000.0),
+                "auto_downscale_factor": float(self._auto_downscale_factor),
+                "auto_downscale_min_short_edge": int(self._auto_downscale_min_short_edge),
+                "renderdocument_fallback": bool(self._renderdocument_fallback),
+                "renderdocument_redraw_retry": bool(self._renderdocument_redraw_retry),
+                "native_auto_enable_on_black": bool(self._native_auto_enable_on_black),
+                "native_auto_enable_black_streak": int(self._native_auto_enable_black_streak),
+                "native_auto_enable_attempted": bool(self._native_auto_enable_attempted),
+                "native_auto_enable_error": str(self._native_auto_enable_error or ""),
                 "last_error": self._last_error,
                 "capture": self._stats.to_dict(),
+                "capture_heartbeat_interval": int(self._capture_heartbeat_interval),
                 "shared_memory": {
                     "frames_written": int(self._shm_writer.stats.frames_written),
                     "frames_dropped_busy": int(self._shm_writer.stats.frames_dropped_busy),
                     "frames_overwritten_ready": int(self._shm_writer.stats.frames_overwritten_ready),
                     "write_errors": int(self._shm_writer.stats.write_errors),
                 },
+                "native_boundary": self._native_boundary.snapshot(),
+                "native_capture_disabled": bool(self._native_capture_disabled),
+                "native_capture_flags": int(self._native_capture_flags),
+                "native_black_retry_redraw": bool(self._native_black_retry_redraw),
+                "native_black_retry_cooldown_s": float(self._native_black_retry_cooldown_s),
+                "native_force_redraw": bool(self._native_force_redraw),
+                "native_force_redraw_interval": int(self._native_force_redraw_interval),
+                "native_black_skip_renderdoc": bool(self._native_black_skip_renderdoc),
+                "native_disable_after_failures": int(self._native_disable_after_failures),
+                "native_stale_redraw_streak": int(self._native_stale_redraw_streak),
+                "native_stale_redraw_cooldown_s": float(self._native_stale_redraw_cooldown_s),
+                "native_stale_redraw_attempts": int(self._native_stale_redraw_attempts),
+                "native_stale_redraw_successes": int(self._native_stale_redraw_successes),
+                "native_stale_redraw_nochange": int(self._native_stale_redraw_nochange),
+                "native_stale_redraw_unavailable": int(self._native_stale_redraw_unavailable),
+                "stale_screen_capture_streak": int(self._stale_screen_capture_streak),
+                "screen_capture_fallback": bool(self._screen_capture_fallback),
+                "screen_capture_timeout_ms": float(self._screen_capture_timeout_s * 1000.0),
+                "native_consecutive_failures": int(self._native_consecutive_failures),
+                "native_disabled_reason": str(self._native_disabled_reason or ""),
+                "last_color_source": str(self._last_color_source),
+                "last_frame_luma_avg": float(self._last_frame_luma_avg),
+                "last_frame_nonblack_ratio": float(self._last_frame_nonblack_ratio),
+                "black_frame_streak": int(self._black_frame_streak),
+                "last_frame_reused": bool(self._last_frame_reused),
+                "identical_frame_streak": int(self._identical_frame_streak),
+                "max_identical_frame_streak": int(self._max_identical_frame_streak),
+                "reuse_last_good_on_black": bool(self._reuse_last_good_on_black),
+                "reject_black_frames": bool(self._reject_black_frames),
+                "black_luma_threshold": float(self._black_luma_threshold),
+                "black_nonblack_ratio_threshold": float(self._black_nonblack_ratio_threshold),
             }
 
     def _capture_due(self, now_monotonic: float) -> bool:
         interval = 1.0 / max(1.0, float(self._target_fps))
+        if self._adaptive_capture_rate:
+            interval = max(
+                interval,
+                float(self._adaptive_min_interval_s),
+                float(self._last_capture_duration_s) * 1.5,
+            )
         deadline = float(self._next_capture_deadline or 0.0)
         if deadline <= 0.0:
             self._next_capture_deadline = now_monotonic + interval
@@ -266,6 +481,59 @@ class ViewportCapture:
     def _record_error(self, message: str) -> None:
         self._last_error = message
         logger.warning("Viewport capture: %s", message)
+
+    def _maybe_auto_downscale(self, capture_elapsed_s: float, now_monotonic: float) -> None:
+        if not self._auto_downscale:
+            return
+        if capture_elapsed_s <= self._auto_downscale_budget_s:
+            return
+        if (
+            self._black_frame_streak > 0
+            and self._last_frame_nonblack_ratio <= float(self._black_nonblack_ratio_threshold)
+            and self._last_frame_luma_avg <= float(self._black_luma_threshold)
+        ):
+            # Black frames are typically source/path issues, not resolution pressure.
+            # Avoid shrinking output quality due to black-frame streaks.
+            return
+        if (now_monotonic - self._last_auto_downscale_ts) < self._auto_downscale_cooldown_s:
+            return
+
+        short_edge = min(int(self._width), int(self._height))
+        if short_edge <= self._auto_downscale_min_short_edge:
+            return
+
+        budget = max(1e-6, float(self._auto_downscale_budget_s))
+        dynamic_scale = math.sqrt(budget / max(capture_elapsed_s, budget))
+        if dynamic_scale > 0.90:
+            dynamic_scale = 0.90
+        dynamic_scale = max(0.20, min(0.95, dynamic_scale))
+
+        configured_scale = max(0.20, min(0.95, float(self._auto_downscale_factor)))
+        if dynamic_scale < configured_scale:
+            scale = dynamic_scale
+        else:
+            scale = configured_scale if capture_elapsed_s >= (budget * 1.5) else dynamic_scale
+
+        new_w, new_h = self._resolve_dimensions(
+            int(float(self._width) * scale),
+            int(float(self._height) * scale),
+            include_depth=self._depth_enabled,
+        )
+        if new_w >= self._width and new_h >= self._height:
+            return
+
+        logger.info(
+            "Viewport capture auto-downscale: %dx%d -> %dx%d (capture %.1fms > budget %.1fms)",
+            self._width,
+            self._height,
+            new_w,
+            new_h,
+            capture_elapsed_s * 1000.0,
+            self._auto_downscale_budget_s * 1000.0,
+        )
+        self._width = new_w
+        self._height = new_h
+        self._last_auto_downscale_ts = now_monotonic
 
     @staticmethod
     def _resolve_dimensions(width: int, height: int, include_depth: bool = False) -> Tuple[int, int]:
@@ -295,28 +563,134 @@ class ViewportCapture:
             self._record_error("c4d module unavailable")
             return None
 
-        try:
-            doc = c4d.documents.GetActiveDocument()
-        except Exception:
-            doc = None
-        if doc is None:
-            self._record_error("No active Cinema 4D document")
-            return None
-
         width, height = self._resolve_dimensions(
             self._width,
             self._height,
             include_depth=self._depth_enabled,
         )
-        rgba_top_down = self._capture_rgba_bitmap(c4d, doc, width, height)
+
+        doc = None
+        try:
+            doc = c4d.documents.GetActiveDocument()
+        except Exception:
+            doc = None
+
+        main_thread_no_draw = self._is_main_thread_and_no_draw_thread(c4d)
+        rgba_top_down = self._capture_rgba_native(width, height)
+        if rgba_top_down is not None:
+            self._last_color_source = "native"
+        if rgba_top_down is None and not main_thread_no_draw:
+            reused = self._build_reused_frame(
+                c4d_module=c4d,
+                doc=doc,
+                width=width,
+                height=height,
+                reason="main_thread_draw_guard",
+            )
+            if reused is not None:
+                return reused
+            self._record_error("capture skipped: not on main thread")
+            return None
+
+        if rgba_top_down is None and doc is None:
+            reused = self._build_reused_frame(
+                c4d_module=c4d,
+                doc=None,
+                width=width,
+                height=height,
+                reason="no_active_document",
+            )
+            if reused is not None:
+                return reused
+            self._record_error("No active Cinema 4D document")
+            return None
+
         if rgba_top_down is None:
+            rgba_top_down = self._capture_rgba_bitmap(c4d, doc, width, height, False)
+        if rgba_top_down is None:
+            reused = self._build_reused_frame(
+                c4d_module=c4d,
+                doc=doc,
+                width=width,
+                height=height,
+                reason="capture_failed",
+            )
+            if reused is not None:
+                return reused
             self._record_error("Viewport render capture failed")
             return None
         if len(rgba_top_down) != (width * height * 4):
             self._record_error("Unexpected pixel payload size")
             return None
+        rgba_top_down, identical_frame = self._maybe_refresh_stale_native_frame(rgba_top_down, width, height)
+        rgba_top_down, identical_frame = self._maybe_refresh_stale_screen_capture(
+            c4d, doc, rgba_top_down, width, height, identical_frame
+        )
 
-        rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+        luma_avg, nonblack_ratio = self._sample_rgba_signal(
+            rgba_top_down,
+            width=width,
+            height=height,
+            sample_step=max(1, int(self._black_ratio_sample_step)),
+        )
+        self._last_frame_luma_avg = float(luma_avg)
+        self._last_frame_nonblack_ratio = float(nonblack_ratio)
+        self._last_frame_reused = False
+
+        rgba_bottom_up: bytes
+        if self._looks_black_rgb(
+            rgba_top_down,
+            width=width,
+            height=height,
+            sampled_luma=luma_avg,
+            sampled_nonblack_ratio=nonblack_ratio,
+        ):
+            self._black_frame_streak += 1
+            self._maybe_enable_native_on_black()
+            if not self._reject_black_frames:
+                rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+                if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
+                    logger.info(
+                        "Viewport capture produced black frame and passed it through (%dx%d).",
+                        width,
+                        height,
+                    )
+            else:
+                if (
+                    self._reuse_last_good_on_black
+                    and self._last_good_rgba
+                    and self._last_good_width == width
+                    and self._last_good_height == height
+                ):
+                    rgba_bottom_up = self._last_good_rgba
+                    self._last_frame_reused = True
+                    if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
+                        logger.warning(
+                            "Viewport capture produced black frame; reusing last good frame (%dx%d).",
+                            width,
+                            height,
+                        )
+                else:
+                    self._record_error("Viewport render capture produced black frame")
+                    if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
+                        logger.warning(
+                            "Viewport capture produced black frame with no reusable frame cache (%dx%d).",
+                            width,
+                            height,
+                        )
+                    return None
+        else:
+            if self._black_frame_streak > 0:
+                logger.info(
+                    "Viewport capture recovered from black frames after %d frame(s).",
+                    self._black_frame_streak,
+                )
+            self._black_frame_streak = 0
+            rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+            self._last_good_rgba = rgba_bottom_up
+            self._last_good_width = width
+            self._last_good_height = height
+
         depth_bytes: Optional[bytes] = None
         depth_source = ""
 
@@ -376,6 +750,11 @@ class ViewportCapture:
         )
         metadata["depthEnabled"] = bool(self._depth_enabled)
         metadata["depthAvailable"] = bool(depth_bytes is not None)
+        metadata["colorLumaAvg"] = float(self._last_frame_luma_avg)
+        metadata["colorNonBlackRatio"] = float(self._last_frame_nonblack_ratio)
+        metadata["colorFrameReused"] = bool(self._last_frame_reused)
+        metadata["colorFrameIdentical"] = bool(identical_frame)
+        metadata["colorFrameIdenticalStreak"] = int(self._identical_frame_streak)
         if depth_source:
             metadata["depthSource"] = depth_source
 
@@ -385,6 +764,74 @@ class ViewportCapture:
             height=height,
             rgba_bytes=rgba_bottom_up,
             depth_bytes=depth_bytes,
+            metadata=metadata,
+            capture_time_ns=capture_time_ns,
+        )
+
+    def _build_reused_frame(
+        self,
+        *,
+        c4d_module: Any,
+        doc: Any,
+        width: int,
+        height: int,
+        reason: str,
+    ) -> Optional[ViewportFrame]:
+        if (
+            not self._last_good_rgba
+            or self._last_good_width != int(width)
+            or self._last_good_height != int(height)
+        ):
+            return None
+
+        capture_time_ns = int(time.time_ns())
+        self._frame_id += 1
+        self._last_frame_reused = True
+        self._identical_frame_streak += 1
+        if self._identical_frame_streak > self._max_identical_frame_streak:
+            self._max_identical_frame_streak = int(self._identical_frame_streak)
+
+        metadata = {
+            "frame_id": int(self._frame_id),
+            "width": int(width),
+            "height": int(height),
+            "viewMatrix": list(_IDENTITY_4X4_COL_MAJOR),
+            "projectionMatrix": list(_IDENTITY_4X4_COL_MAJOR),
+            "near": 0.1,
+            "far": 1000.0,
+            "isOrtho": False,
+            "isReverseZ": False,
+            "captureTimeNs": int(capture_time_ns),
+        }
+        if doc is not None:
+            try:
+                metadata = self._build_frame_metadata(
+                    c4d_module=c4d_module,
+                    doc=doc,
+                    frame_id=self._frame_id,
+                    width=width,
+                    height=height,
+                    capture_time_ns=capture_time_ns,
+                )
+            except Exception:
+                pass
+
+        metadata["depthEnabled"] = bool(self._depth_enabled)
+        metadata["depthAvailable"] = False
+        metadata["depthSource"] = "none"
+        metadata["colorLumaAvg"] = float(self._last_frame_luma_avg)
+        metadata["colorNonBlackRatio"] = float(self._last_frame_nonblack_ratio)
+        metadata["colorFrameReused"] = True
+        metadata["colorFrameIdentical"] = True
+        metadata["colorFrameIdenticalStreak"] = int(self._identical_frame_streak)
+        metadata["colorReuseReason"] = str(reason)
+
+        return ViewportFrame(
+            frame_id=self._frame_id,
+            width=width,
+            height=height,
+            rgba_bytes=self._last_good_rgba,
+            depth_bytes=None,
             metadata=metadata,
             capture_time_ns=capture_time_ns,
         )
@@ -554,57 +1001,758 @@ class ViewportCapture:
             idx += 4
         return depth_values.tobytes()
 
-    def _capture_rgba_bitmap(self, c4d_module: Any, doc: Any, width: int, height: int) -> Optional[bytes]:
-        bitmap = c4d_module.bitmaps.BaseBitmap()
-        init_result = bitmap.Init(int(width), int(height), 32)
-        if isinstance(init_result, tuple):
-            init_result = init_result[0]
-        ok_code = getattr(c4d_module, "IMAGERESULT_OK", None)
-        if ok_code is not None and init_result != ok_code:
+    def _capture_rgba_bitmap(
+        self,
+        c4d_module: Any,
+        doc: Any,
+        width: int,
+        height: int,
+        allow_native: bool = True,
+    ) -> Optional[bytes]:
+        if allow_native:
+            native_rgba = self._capture_rgba_native(width, height)
+            if native_rgba is not None:
+                self._last_color_source = "native"
+                return native_rgba
+        if self._native_boundary.is_enabled() and self._native_black_skip_renderdoc:
+            if self._native_boundary.last_capture_rc() == NATIVE_CAPTURE_BLACK_FRAME:
+                self._last_color_source = "native_black"
+                return None
+
+        renderdoc_allowed = bool(
+            self._renderdocument_fallback or not self._native_boundary.is_enabled()
+        )
+        render_fn = getattr(c4d_module.documents, "RenderDocument", None) if renderdoc_allowed else None
+        rgba: Optional[bytes] = None
+
+        if callable(render_fn):
+            def _render_once(force_preview_render: bool) -> Optional[bytes]:
+                bitmap = c4d_module.bitmaps.BaseBitmap()
+                init_result = bitmap.Init(int(width), int(height), 32)
+                if isinstance(init_result, tuple):
+                    init_result = init_result[0]
+                ok_code = getattr(c4d_module, "IMAGERESULT_OK", None)
+                if ok_code is not None and init_result != ok_code:
+                    return None
+
+                rd = doc.GetActiveRenderData()
+                if rd is None:
+                    return None
+                flags = self._build_render_flags(c4d_module, force_preview_render=force_preview_render)
+
+                render_data_variants = self._extract_render_data_variants(rd)
+                for render_data in render_data_variants:
+                    self._set_render_resolution(c4d_module, render_data, width, height, force_preview_render)
+                    render_result = None
+                    for args in (
+                        (doc, render_data, bitmap, flags, None),
+                        (doc, render_data, bitmap, flags),
+                    ):
+                        try:
+                            render_result = render_fn(*args)
+                            break
+                        except TypeError:
+                            continue
+                        except Exception:
+                            render_result = None
+                            break
+                    if render_result is None:
+                        continue
+                    if not self._render_result_ok(c4d_module, render_result):
+                        continue
+                    rendered_rgba = self._bitmap_to_rgba(c4d_module, bitmap, width, height)
+                    if rendered_rgba is not None:
+                        return rendered_rgba
+
+                # If instance-based render data failed and legacy fallback is not globally enabled,
+                # try one legacy GetData pass as a last resort for host/API compatibility.
+                if not self._legacy_getdata_fallback:
+                    legacy_get_data = getattr(rd, "GetData", None)
+                    if callable(legacy_get_data):
+                        try:
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                warnings.filterwarnings(
+                                    "ignore",
+                                    message=".*BaseList2D\\.GetData is deprecated.*",
+                                )
+                                legacy_data = legacy_get_data()
+                        except Exception:
+                            legacy_data = None
+                        if legacy_data is not None:
+                            self._set_render_resolution(c4d_module, legacy_data, width, height, force_preview_render)
+                            render_result = None
+                            for args in (
+                                (doc, legacy_data, bitmap, flags, None),
+                                (doc, legacy_data, bitmap, flags),
+                            ):
+                                try:
+                                    render_result = render_fn(*args)
+                                    break
+                                except TypeError:
+                                    continue
+                                except Exception:
+                                    render_result = None
+                                    break
+                            if render_result is not None and self._render_result_ok(c4d_module, render_result):
+                                rendered_rgba = self._bitmap_to_rgba(c4d_module, bitmap, width, height)
+                                if rendered_rgba is not None:
+                                    return rendered_rgba
+                return None
+
+            use_preview = bool(self._force_preview_render and not self._preview_render_disabled)
+            rgba = _render_once(use_preview)
+            if (
+                self._renderdocument_redraw_retry
+                and (rgba is None or self._looks_black_rgb(rgba, width=width, height=height))
+            ):
+                if self._force_main_view_redraw():
+                    retry = _render_once(use_preview)
+                    if retry is not None and not self._looks_black_rgb(retry, width=width, height=height):
+                        rgba = retry
+            if rgba is None:
+                if self._preview_render_fallback:
+                    fallback_preview = not use_preview
+                    rgba = _render_once(fallback_preview)
+                    if rgba is not None:
+                        self._last_color_source = "render_document"
+                        if use_preview:
+                            self._preview_render_disabled = True
+                            logger.warning(
+                                "Preview render failed; falling back to non-preview RenderDocument capture."
+                            )
+                        else:
+                            self._force_preview_render = True
+                            self._preview_render_disabled = False
+                            logger.warning(
+                                "Non-preview RenderDocument failed; promoting to preview RenderDocument capture."
+                            )
+            elif (
+                use_preview
+                and self._preview_render_fallback
+                and self._looks_black_rgb(rgba, width=width, height=height)
+            ):
+                # Retry preview once after a forced redraw before downgrading to non-preview.
+                if self._renderdocument_redraw_retry and self._force_main_view_redraw():
+                    preview_retry = _render_once(True)
+                    if preview_retry is not None and not self._looks_black_rgb(preview_retry, width=width, height=height):
+                        self._last_color_source = "render_document"
+                        return preview_retry
+
+                fallback = _render_once(False)
+                if fallback is not None and not self._looks_black_rgb(fallback, width=width, height=height):
+                    self._preview_render_disabled = True
+                    self._last_color_source = "render_document"
+                    logger.warning(
+                        "Preview render produced black frames; falling back to non-preview RenderDocument capture."
+                    )
+                    return fallback
+                if fallback is not None:
+                    rgba = fallback
+            elif (
+                (not use_preview)
+                and self._preview_render_fallback
+                and self._looks_black_rgb(rgba, width=width, height=height)
+            ):
+                # Non-preview can return black frames on some C4D builds even when preview works.
+                fallback = _render_once(True)
+                if fallback is not None and not self._looks_black_rgb(fallback, width=width, height=height):
+                    self._force_preview_render = True
+                    self._preview_render_disabled = False
+                    self._last_color_source = "render_document"
+                    logger.warning(
+                        "Non-preview RenderDocument produced black frames; promoting to preview RenderDocument capture."
+                    )
+                    return fallback
+                if fallback is not None:
+                    rgba = fallback
+
+        if rgba is None or self._looks_black_rgb(rgba, width=width, height=height):
+            screen_rgba = self._capture_rgba_screencapture(c4d_module, doc, width, height)
+            if screen_rgba is not None and not self._looks_black_rgb(screen_rgba, width=width, height=height):
+                self._last_color_source = "screen_capture"
+                return screen_rgba
+            if rgba is None:
+                return None
+
+        self._last_color_source = "render_document"
+        return rgba
+
+    def _capture_rgba_screencapture(self, c4d_module: Any, doc: Any, width: int, height: int) -> Optional[bytes]:
+        if not self._screen_capture_fallback:
+            return None
+        if sys.platform != "darwin":
             return None
 
-        rd = doc.GetActiveRenderData()
-        if rd is None:
-            return None
-        render_data = self._extract_render_data(rd)
-        self._set_render_resolution(c4d_module, render_data, width, height, self._force_preview_render)
-
-        flags = self._build_render_flags(c4d_module)
-
-        render_fn = getattr(c4d_module.documents, "RenderDocument", None)
-        if not callable(render_fn):
+        base_draw = None
+        try:
+            base_draw = doc.GetActiveBaseDraw() or doc.GetRenderBaseDraw()
+        except Exception:
+            base_draw = None
+        if base_draw is None:
             return None
 
-        render_result = None
-        for args in (
-            (doc, render_data, bitmap, flags, None),
-            (doc, render_data, bitmap, flags),
-        ):
+        get_frame_screen = getattr(base_draw, "GetFrameScreen", None)
+        if not callable(get_frame_screen):
+            return None
+
+        try:
+            frame = get_frame_screen()
+        except Exception:
+            return None
+        if not isinstance(frame, dict):
+            return None
+
+        try:
+            cl = float(frame.get("cl"))
+            ct = float(frame.get("ct"))
+            cr = float(frame.get("cr"))
+            cb = float(frame.get("cb"))
+        except Exception:
+            return None
+        if not all(math.isfinite(v) for v in (cl, ct, cr, cb)):
+            return None
+
+        scale = 1.0
+        for key in ("windowScale", "window_scale", "frameScale"):
+            raw_scale = frame.get(key)
+            if raw_scale is None:
+                continue
             try:
-                render_result = render_fn(*args)
+                parsed = float(raw_scale)
+            except Exception:
+                continue
+            if math.isfinite(parsed) and parsed > 0.0:
+                scale = parsed
                 break
+
+        x = int(round(min(cl, cr) * scale))
+        y = int(round(min(ct, cb) * scale))
+        w = int(round(abs(cr - cl) * scale))
+        h = int(round(abs(cb - ct) * scale))
+        if w < 2 or h < 2:
+            return None
+
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(prefix="omniscient_c4d_capture_", suffix=".png", delete=False) as tmp:
+                tmp_path = tmp.name
+
+            cmd = [
+                "/usr/sbin/screencapture",
+                "-x",
+                "-R{0},{1},{2},{3}".format(x, y, w, h),
+                tmp_path,
+            ]
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=self._screen_capture_timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0 or not os.path.exists(tmp_path):
+                return None
+
+            bitmap = c4d_module.bitmaps.BaseBitmap()
+            init_arg: Any = tmp_path
+            storage_module = getattr(c4d_module, "storage", None)
+            filename_cls = getattr(storage_module, "Filename", None) if storage_module is not None else None
+            if callable(filename_cls):
+                try:
+                    init_arg = filename_cls(tmp_path)
+                except Exception:
+                    init_arg = tmp_path
+            init_result = bitmap.Init(init_arg)
+            if isinstance(init_result, tuple):
+                init_result = init_result[0]
+            ok_code = getattr(c4d_module, "IMAGERESULT_OK", None)
+            if ok_code is not None and init_result != ok_code:
+                return None
+
+            src_w = int(getattr(bitmap, "GetBw", lambda: w)())
+            src_h = int(getattr(bitmap, "GetBh", lambda: h)())
+            if src_w < 2 or src_h < 2:
+                return None
+            rgba = self._bitmap_to_rgba(c4d_module, bitmap, src_w, src_h)
+            if rgba is None:
+                return None
+            if src_w != int(width) or src_h != int(height):
+                return self._resize_rgba_nearest(rgba, src_w, src_h, int(width), int(height))
+            return rgba
+        except Exception:
+            return None
+        finally:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _resize_rgba_nearest(
+        rgba: bytes,
+        src_w: int,
+        src_h: int,
+        dst_w: int,
+        dst_h: int,
+    ) -> bytes:
+        if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+            return rgba
+        if src_w == dst_w and src_h == dst_h:
+            return rgba
+
+        out = bytearray(dst_w * dst_h * 4)
+        x_ratio = float(src_w) / float(dst_w)
+        y_ratio = float(src_h) / float(dst_h)
+
+        for y in range(dst_h):
+            sy = min(src_h - 1, int(y * y_ratio))
+            for x in range(dst_w):
+                sx = min(src_w - 1, int(x * x_ratio))
+                src_idx = (sy * src_w + sx) * 4
+                dst_idx = (y * dst_w + x) * 4
+                out[dst_idx:dst_idx + 4] = rgba[src_idx:src_idx + 4]
+        return bytes(out)
+
+    def _extract_render_data_variants(self, render_data: Any) -> List[Any]:
+        variants: List[Any] = []
+
+        def _append_unique(value: Any) -> None:
+            if value is None:
+                return
+            for existing in variants:
+                if existing is value:
+                    return
+            variants.append(value)
+
+        for getter in ("GetDataInstance",):
+            fn = getattr(render_data, getter, None)
+            if not callable(fn):
+                continue
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=".*BaseList2D\\.GetData is deprecated.*",
+                    )
+                    result = fn()
+            except Exception:
+                continue
+            if result is None:
+                continue
+            _append_unique(result)
+            clone_fn = getattr(result, "GetClone", None)
+            if callable(clone_fn):
+                try:
+                    cloned = clone_fn()
+                except TypeError:
+                    try:
+                        cloned = clone_fn(0)
+                    except Exception:
+                        cloned = None
+                except Exception:
+                    cloned = None
+                _append_unique(cloned)
+
+        _append_unique(render_data)
+        return variants
+
+    def _extract_render_data(self, render_data: Any) -> Any:
+        variants = self._extract_render_data_variants(render_data)
+        if variants:
+            return variants[0]
+        return render_data
+
+    def _capture_rgba_native(self, width: int, height: int) -> Optional[bytes]:
+        if self._native_capture_disabled:
+            return None
+        if not self._native_boundary.is_enabled():
+            return None
+
+        if self._native_force_redraw and self._native_force_redraw_interval > 0:
+            self._native_force_redraw_counter += 1
+            if (self._native_force_redraw_counter % int(self._native_force_redraw_interval)) == 0:
+                self._force_main_view_redraw()
+
+        self._stats.native_frames_attempted += 1
+        flags = int(self._native_capture_flags)
+        last_rc: Optional[int] = None
+        last_err = ""
+        rgba = self._call_native_capture(width, height, flags)
+        if rgba is None:
+            last_rc = self._native_boundary.last_capture_rc()
+            last_err = self._native_boundary.last_error() or ""
+
+            now = time.monotonic()
+            should_retry = (
+                last_rc == NATIVE_CAPTURE_BLACK_FRAME
+                and self._native_black_retry_redraw
+                and (now - self._native_last_black_retry_ts) >= self._native_black_retry_cooldown_s
+            )
+            if should_retry:
+                self._native_last_black_retry_ts = now
+                if self._force_main_view_redraw():
+                    rgba = self._call_native_capture(width, height, int(self._native_capture_flags))
+                    if rgba is not None:
+                        last_rc = None
+                        last_err = ""
+                    else:
+                        last_rc = self._native_boundary.last_capture_rc()
+                        last_err = self._native_boundary.last_error() or ""
+
+        if rgba is None:
+            self._stats.native_frames_failed += 1
+            self._mark_native_failure(last_rc, last_err)
+            if last_rc == NATIVE_CAPTURE_ENOSYS:
+                self._native_capture_disabled = True
+                if self._renderdocument_fallback:
+                    logger.info("Native boundary capture is not implemented; using RenderDocument fallback.")
+                else:
+                    logger.info("Native boundary capture is not implemented; RenderDocument fallback is disabled.")
+                return None
+            signature = "{0}|{1}".format(last_rc, last_err)
+            if signature != self._native_last_failure_signature:
+                self._native_last_failure_signature = signature
+                if self._renderdocument_fallback:
+                    logger.warning(
+                        "Native boundary capture failed (rc=%s, err=%s); using RenderDocument fallback.",
+                        last_rc,
+                        last_err or "none",
+                    )
+                else:
+                    logger.warning(
+                        "Native boundary capture failed (rc=%s, err=%s); RenderDocument fallback is disabled.",
+                        last_rc,
+                        last_err or "none",
+                    )
+            return None
+
+        expected_len = int(width) * int(height) * 4
+        if len(rgba) < expected_len:
+            self._stats.native_frames_failed += 1
+            self._mark_native_failure(None, "native boundary returned unexpected payload size")
+            if not self._native_size_error_logged:
+                logger.warning(
+                    "Native boundary returned unexpected payload size: got %d bytes, expected %d.",
+                    len(rgba),
+                    expected_len,
+                )
+                self._native_size_error_logged = True
+            self._native_capture_disabled = True
+            return None
+        if len(rgba) > expected_len:
+            if not self._native_size_error_logged:
+                logger.warning(
+                    "Native boundary returned oversized payload: got %d bytes, expected %d; truncating frame.",
+                    len(rgba),
+                    expected_len,
+                )
+                self._native_size_error_logged = True
+            rgba = bytes(rgba[:expected_len])
+        if self._looks_all_zero_rgba(rgba):
+            self._stats.native_frames_failed += 1
+            self._mark_native_failure(None, "native boundary returned all-zero rgba frame")
+            return None
+        if self._looks_black_rgb(rgba, width=width, height=height):
+            self._stats.native_frames_failed += 1
+            self._mark_native_failure(NATIVE_CAPTURE_BLACK_FRAME, "native boundary produced black rgb frame")
+            if not self._native_black_fallback_logged:
+                if self._renderdocument_fallback:
+                    logger.warning("Native boundary produced black frames; using RenderDocument fallback.")
+                else:
+                    logger.warning("Native boundary produced black frames; RenderDocument fallback is disabled.")
+                self._native_black_fallback_logged = True
+            return None
+        self._stats.native_frames_captured += 1
+        self._mark_native_success()
+        if not self._native_active_logged:
+            self._native_active_logged = True
+            logger.info("Native boundary capture is active.")
+        return rgba
+
+    def _call_native_capture(self, width: int, height: int, flags: int) -> Optional[bytes]:
+        started = time.perf_counter()
+        rgba = self._native_boundary.capture_rgba(width, height, flags=flags)
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        threshold_ms = float(self._native_call_slow_ms)
+        if threshold_ms <= 0.0 or elapsed_ms < threshold_ms:
+            return rgba
+
+        now = time.monotonic()
+        if (now - self._native_last_slow_log_ts) < float(self._native_call_slow_log_interval_s):
+            return rgba
+        self._native_last_slow_log_ts = now
+        logger.warning(
+            "Native capture call was slow (%.1f ms, threshold=%.1f ms, size=%dx%d, flags=%d, rc=%s, err=%s).",
+            elapsed_ms,
+            threshold_ms,
+            int(width),
+            int(height),
+            int(flags),
+            self._native_boundary.last_capture_rc(),
+            self._native_boundary.last_error() or "none",
+        )
+        return rgba
+
+    def _maybe_refresh_stale_native_frame(self, rgba_top_down: bytes, width: int, height: int) -> Tuple[bytes, bool]:
+        identical_frame = False
+        if self._last_rgba_top_down and len(self._last_rgba_top_down) == len(rgba_top_down):
+            identical_frame = bool(rgba_top_down == self._last_rgba_top_down)
+        self._last_rgba_top_down = rgba_top_down
+
+        if identical_frame:
+            self._identical_frame_streak += 1
+            if self._identical_frame_streak > self._max_identical_frame_streak:
+                self._max_identical_frame_streak = int(self._identical_frame_streak)
+        else:
+            self._identical_frame_streak = 0
+
+        threshold = int(self._native_stale_redraw_streak)
+        if (
+            threshold <= 0
+            or not identical_frame
+            or self._identical_frame_streak < threshold
+            or not self._native_boundary.is_enabled()
+            or self._native_capture_disabled
+        ):
+            return rgba_top_down, identical_frame
+
+        now = time.monotonic()
+        if (now - self._native_last_stale_redraw_ts) < float(self._native_stale_redraw_cooldown_s):
+            return rgba_top_down, identical_frame
+
+        self._native_last_stale_redraw_ts = now
+        self._native_stale_redraw_attempts += 1
+        if not self._force_main_view_redraw():
+            self._native_stale_redraw_unavailable += 1
+            return rgba_top_down, identical_frame
+
+        refreshed = self._capture_rgba_native(width, height)
+        if refreshed is None or len(refreshed) != len(rgba_top_down):
+            self._native_stale_redraw_unavailable += 1
+            return rgba_top_down, identical_frame
+        if refreshed == rgba_top_down:
+            self._native_stale_redraw_nochange += 1
+            return rgba_top_down, identical_frame
+
+        self._last_rgba_top_down = refreshed
+        self._identical_frame_streak = 0
+        self._native_stale_redraw_successes += 1
+        logger.info(
+            "Viewport capture refreshed stale native frame after %d identical frame(s).",
+            threshold,
+        )
+        return refreshed, False
+
+    def _maybe_refresh_stale_screen_capture(
+        self,
+        c4d_module: Any,
+        doc: Any,
+        rgba_top_down: bytes,
+        width: int,
+        height: int,
+        identical_frame: bool,
+    ) -> Tuple[bytes, bool]:
+        threshold = int(self._stale_screen_capture_streak)
+        if threshold <= 0:
+            return rgba_top_down, identical_frame
+        if not identical_frame or self._identical_frame_streak < threshold:
+            return rgba_top_down, identical_frame
+
+        screen_rgba = self._capture_rgba_screencapture(c4d_module, doc, width, height)
+        if screen_rgba is None or len(screen_rgba) != len(rgba_top_down):
+            return rgba_top_down, identical_frame
+        if self._looks_black_rgb(screen_rgba, width=width, height=height):
+            return rgba_top_down, identical_frame
+        if screen_rgba == rgba_top_down:
+            return rgba_top_down, identical_frame
+
+        self._last_rgba_top_down = screen_rgba
+        self._identical_frame_streak = 0
+        self._last_color_source = "screen_capture"
+        logger.info(
+            "Viewport capture stale-frame fallback: switched to screen capture after %d identical frame(s).",
+            threshold,
+        )
+        return screen_rgba, False
+
+    def _maybe_log_capture_heartbeat(self) -> None:
+        interval = max(1, int(self._capture_heartbeat_interval))
+        written = int(self._stats.frames_written)
+        if written <= 0:
+            return
+        if (written - int(self._capture_heartbeat_last)) < interval:
+            return
+        self._capture_heartbeat_last = written
+        logger.info(
+            "Viewport capture heartbeat: frames=%d native=%d failed=%d capture_ms=%.1f write_ms=%.1f "
+            "shm_overwrite=%d shm_busy=%d identical_streak=%d stale_redraw[a=%d ok=%d same=%d miss=%d]",
+            written,
+            int(self._stats.native_frames_captured),
+            int(self._stats.native_frames_failed),
+            float(self._stats.last_capture_ms),
+            float(self._stats.last_write_ms),
+            int(self._shm_writer.stats.frames_overwritten_ready),
+            int(self._shm_writer.stats.frames_dropped_busy),
+            int(self._identical_frame_streak),
+            int(self._native_stale_redraw_attempts),
+            int(self._native_stale_redraw_successes),
+            int(self._native_stale_redraw_nochange),
+            int(self._native_stale_redraw_unavailable),
+        )
+
+    def _mark_native_failure(self, rc: Optional[int], err: str) -> None:
+        if rc == NATIVE_CAPTURE_BLACK_FRAME:
+            # Black-frame returns can be intermittent while a viewport is warming up.
+            # Keep native capture active and avoid pinning the session to RenderDocument.
+            self._native_consecutive_failures = 0
+            return
+        self._native_consecutive_failures += 1
+        threshold = int(self._native_disable_after_failures)
+        if threshold <= 0:
+            return
+        if self._native_capture_disabled:
+            return
+        if self._native_consecutive_failures < threshold:
+            return
+
+        reason = str(err or ("native capture failed with code {0}".format(rc) if rc is not None else "native capture failed"))
+        self._native_capture_disabled = True
+        self._native_disabled_reason = reason
+        logger.warning(
+            "Native boundary disabled for this session after %d consecutive failures (%s).",
+            self._native_consecutive_failures,
+            reason,
+        )
+
+    def _mark_native_success(self) -> None:
+        self._native_consecutive_failures = 0
+        self._native_disabled_reason = ""
+        self._native_last_failure_signature = ""
+
+    @staticmethod
+    def _create_enabled_native_boundary() -> NativeCaptureBoundary:
+        return NativeCaptureBoundary(enabled=True)
+
+    def _maybe_enable_native_on_black(self) -> None:
+        if not self._native_auto_enable_on_black:
+            return
+        if self._native_capture_env_explicit:
+            return
+        if self._native_auto_enable_attempted:
+            return
+        if self._native_boundary.is_enabled():
+            return
+        if self._black_frame_streak < int(self._native_auto_enable_black_streak):
+            return
+        self._native_auto_enable_attempted = True
+        self._native_auto_enable_error = ""
+        try:
+            candidate = self._create_enabled_native_boundary()
+        except Exception as exc:
+            self._native_auto_enable_error = "native boundary auto-enable failed: {0}".format(exc)
+            logger.warning("Viewport black-frame recovery: %s", self._native_auto_enable_error)
+            return
+
+        if candidate.is_available():
+            self._native_boundary = candidate
+            loaded = candidate.loaded_path() or "<unknown>"
+            logger.warning(
+                "Viewport black-frame recovery: auto-enabled native capture boundary (%s).",
+                loaded,
+            )
+            return
+
+        self._native_auto_enable_error = candidate.last_error() or "native boundary unavailable"
+        logger.warning(
+            "Viewport black-frame recovery: native auto-enable failed (%s).",
+            self._native_auto_enable_error,
+        )
+
+    @staticmethod
+    def _force_main_view_redraw() -> bool:
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return False
+        if not ViewportCapture._is_main_thread_and_no_draw_thread(c4d):
+            return False
+
+        draw_views = getattr(c4d, "DrawViews", None)
+        if not callable(draw_views):
+            return False
+
+        # Hint C4D that a redraw is required before forcing a synchronous draw.
+        event_add = getattr(c4d, "EventAdd", None)
+        if callable(event_add):
+            try:
+                event_force = getattr(c4d, "EVENT_FORCEREDRAW", None)
+                if event_force is None:
+                    event_add()
+                else:
+                    event_add(int(event_force))
+            except Exception:
+                pass
+
+        flags = int(getattr(c4d, "DRAWFLAGS_NO_THREAD", 0))
+        flags |= int(getattr(c4d, "DRAWFLAGS_NO_ANIMATION", 0))
+        flags |= int(getattr(c4d, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
+        flags |= int(getattr(c4d, "DRAWFLAGS_FORCEFULLREDRAW", 0))
+        flags_only_bd = int(getattr(c4d, "DRAWFLAGS_ONLY_BASEDRAW", 0))
+        active_bd = None
+        try:
+            docs_api = getattr(c4d, "documents", None)
+            get_active_doc = getattr(docs_api, "GetActiveDocument", None) if docs_api is not None else None
+            doc = get_active_doc() if callable(get_active_doc) else None
+            get_active_bd = getattr(doc, "GetActiveBaseDraw", None) if doc is not None else None
+            active_bd = get_active_bd() if callable(get_active_bd) else None
+        except Exception:
+            active_bd = None
+
+        if active_bd is not None:
+            scoped_flags = flags | flags_only_bd
+            for args in ((scoped_flags, active_bd), (scoped_flags,)):
+                try:
+                    result = draw_views(*args)
+                    if bool(result):
+                        return True
+                except TypeError:
+                    continue
+                except Exception:
+                    return False
+
+        for args in ((flags,), (flags, None)):
+            try:
+                result = draw_views(*args)
+                return bool(result)
             except TypeError:
                 continue
             except Exception:
-                return None
-        if not self._render_result_ok(c4d_module, render_result):
-            return None
-
-        return self._bitmap_to_rgba(c4d_module, bitmap, width, height)
+                return False
+        return False
 
     @staticmethod
-    def _extract_render_data(render_data: Any) -> Any:
-        # Prefer GetData() to avoid mutating live render settings in the editor.
-        for getter in ("GetData", "GetDataInstance"):
-            fn = getattr(render_data, getter, None)
-            if callable(fn):
-                try:
-                    result = fn()
-                    if result is not None:
-                        return result
-                except Exception:
-                    continue
-        return render_data
+    def _is_main_thread_and_no_draw_thread(c4d_module: Any) -> bool:
+        threading_module = getattr(c4d_module, "threading", None)
+        if threading_module is None:
+            return True
+
+        no_draw_check = getattr(threading_module, "GeIsMainThreadAndNoDrawThread", None)
+        if callable(no_draw_check):
+            try:
+                return bool(no_draw_check())
+            except Exception:
+                return False
+
+        main_check = getattr(threading_module, "GeIsMainThread", None)
+        if callable(main_check):
+            try:
+                return bool(main_check())
+            except Exception:
+                return False
+        return True
 
     @staticmethod
     def _set_render_resolution(
@@ -635,9 +1783,11 @@ class ViewportCapture:
             except Exception:
                 pass
 
-    def _build_render_flags(self, c4d_module: Any) -> int:
+    def _build_render_flags(self, c4d_module: Any, force_preview_render: Optional[bool] = None) -> int:
+        if force_preview_render is None:
+            force_preview_render = self._force_preview_render
         flags = int(getattr(c4d_module, "RENDERFLAGS_EXTERNAL", 0))
-        if self._force_preview_render:
+        if force_preview_render:
             flags |= int(getattr(c4d_module, "RENDERFLAGS_PREVIEWRENDER", 0))
         if self._unsafe_no_document_clone:
             flags |= int(getattr(c4d_module, "RENDERFLAGS_NODOCUMENTCLONE", 0))
@@ -668,17 +1818,58 @@ class ViewportCapture:
 
         if callable(get_pixel_cnt) and color_argb is not None:
             raw = bytearray(width * height * 4)
-            for args in (
-                (0, 0, width * height, raw, 4, color_argb, pixel_count_flags),
-                (0, 0, width, height, raw, color_argb, pixel_count_flags),
-                (0, 0, width, height, raw, 4, color_argb, pixel_count_flags),
-            ):
+            row_bytes = width * 4
+            row_buffer = bytearray(row_bytes)
+            ok = True
+            for y in range(height):
+                start = y * row_bytes
                 try:
-                    get_pixel_cnt(*args)
-                    return ViewportCapture._argb_to_rgba(raw)
+                    call_ok = get_pixel_cnt(0, y, width, row_buffer, 4, color_argb, pixel_count_flags)
                 except Exception:
-                    continue
+                    ok = False
+                    break
+                if call_ok is False:
+                    ok = False
+                    break
+                raw[start:start + row_bytes] = row_buffer
+            if ok:
+                rgba = ViewportCapture._argb_to_rgba(raw)
+                if not ViewportCapture._looks_all_zero_rgba(rgba):
+                    return rgba
 
+        if callable(get_pixel_cnt) and color_rgb is not None:
+            raw_rgb = bytearray(width * height * 3)
+            row_bytes = width * 3
+            row_buffer = bytearray(row_bytes)
+            ok = True
+            for y in range(height):
+                start = y * row_bytes
+                try:
+                    call_ok = get_pixel_cnt(0, y, width, row_buffer, 3, color_rgb, pixel_count_flags)
+                except Exception:
+                    ok = False
+                    break
+                if call_ok is False:
+                    ok = False
+                    break
+                raw_rgb[start:start + row_bytes] = row_buffer
+            if ok:
+                rgba = bytearray(width * height * 4)
+                src = 0
+                dst = 0
+                while src < len(raw_rgb):
+                    rgba[dst + 0] = raw_rgb[src + 0]
+                    rgba[dst + 1] = raw_rgb[src + 1]
+                    rgba[dst + 2] = raw_rgb[src + 2]
+                    rgba[dst + 3] = 0xFF
+                    src += 3
+                    dst += 4
+                candidate = bytes(rgba)
+                if not ViewportCapture._looks_all_zero_rgba(candidate):
+                    return candidate
+
+        # Keep this as a last resort: per-pixel access is significantly slower than
+        # bulk GetPixelCnt paths and can stall the C4D UI at stream resolutions.
         get_pixel = getattr(bitmap, "GetPixel", None)
         if callable(get_pixel):
             raw = bytearray(width * height * 4)
@@ -700,27 +1891,105 @@ class ViewportCapture:
                     raw[offset + 2] = b
                     raw[offset + 3] = 0xFF
                     offset += 4
-            return bytes(raw)
-
-        if callable(get_pixel_cnt) and color_rgb is not None:
-            raw_rgb = bytearray(width * height * 3)
-            try:
-                get_pixel_cnt(0, 0, width * height, raw_rgb, 3, color_rgb, pixel_count_flags)
-            except Exception:
-                return None
-            rgba = bytearray(width * height * 4)
-            src = 0
-            dst = 0
-            while src < len(raw_rgb):
-                rgba[dst + 0] = raw_rgb[src + 0]
-                rgba[dst + 1] = raw_rgb[src + 1]
-                rgba[dst + 2] = raw_rgb[src + 2]
-                rgba[dst + 3] = 0xFF
-                src += 3
-                dst += 4
-            return bytes(rgba)
+            candidate = bytes(raw)
+            if not ViewportCapture._looks_all_zero_rgba(candidate):
+                return candidate
 
         return None
+
+    @staticmethod
+    def _looks_all_zero_rgba(rgba: bytes) -> bool:
+        if not rgba:
+            return True
+        return not any(rgba)
+
+    @staticmethod
+    def _sample_rgba_signal(
+        rgba: bytes,
+        *,
+        width: int,
+        height: int,
+        sample_step: int = 64,
+    ) -> Tuple[float, float]:
+        if not rgba or width <= 0 or height <= 0:
+            return 0.0, 0.0
+
+        step = max(1, int(sample_step))
+        stride = max(1, int(width)) * 4
+        if stride <= 0:
+            return 0.0, 0.0
+        limit = len(rgba) - (len(rgba) % 4)
+        if limit <= 0:
+            return 0.0, 0.0
+
+        nonblack = 0
+        samples = 0
+        luma_sum = 0.0
+
+        y = 0
+        while y < int(height):
+            row_start = y * stride
+            if row_start >= limit:
+                break
+            x = 0
+            while x < int(width):
+                idx = row_start + (x * 4)
+                if idx + 2 >= limit:
+                    break
+                r = int(rgba[idx + 0])
+                g = int(rgba[idx + 1])
+                b = int(rgba[idx + 2])
+                if r or g or b:
+                    nonblack += 1
+                luma_sum += ((0.2126 * float(r)) + (0.7152 * float(g)) + (0.0722 * float(b))) / 255.0
+                samples += 1
+                x += step
+            y += step
+
+        if samples <= 0:
+            return 0.0, 0.0
+        return float(luma_sum / float(samples)), float(nonblack / float(samples))
+
+    def _looks_black_rgb(
+        self,
+        rgba: bytes,
+        *,
+        width: int,
+        height: int,
+        sampled_luma: Optional[float] = None,
+        sampled_nonblack_ratio: Optional[float] = None,
+    ) -> bool:
+        if not rgba:
+            return True
+        luma = float(sampled_luma) if sampled_luma is not None else None
+        nonblack_ratio = (
+            float(sampled_nonblack_ratio) if sampled_nonblack_ratio is not None else None
+        )
+        if luma is None or nonblack_ratio is None:
+            luma, nonblack_ratio = self._sample_rgba_signal(
+                rgba,
+                width=width,
+                height=height,
+                sample_step=max(8, int(self._black_ratio_sample_step)),
+            )
+        if nonblack_ratio > float(self._black_nonblack_ratio_threshold):
+            return False
+        if luma > float(self._black_luma_threshold):
+            return False
+        # Confirm via full scan only when sampled signal indicates a likely black frame.
+        return self._looks_all_black_rgb(rgba)
+
+    @staticmethod
+    def _looks_all_black_rgb(rgba: bytes) -> bool:
+        if not rgba:
+            return True
+        limit = len(rgba) - (len(rgba) % 4)
+        idx = 0
+        while idx < limit:
+            if rgba[idx + 0] or rgba[idx + 1] or rgba[idx + 2]:
+                return False
+            idx += 4
+        return True
 
     @staticmethod
     def _argb_to_rgba(raw_argb: bytearray) -> bytes:

@@ -90,6 +90,7 @@ class HelperProcess:
     def __init__(self, config: HelperProcessConfig):
         self.config = config
         self._proc: Optional[subprocess.Popen] = None
+        self._log_handle = None
         self._lock = Lock()
 
     @property
@@ -113,17 +114,42 @@ class HelperProcess:
             env.update(self.config.env_overrides)
 
             cmd = self.config.build_command()
+            stdout_target = subprocess.DEVNULL
+            stderr_target = subprocess.DEVNULL
+            if self._log_handle is not None:
+                try:
+                    self._log_handle.close()
+                except Exception:
+                    pass
+                self._log_handle = None
+            log_path = str(env.get("OMNISCIENT_C4D_HELPER_LOG_FILE", "")).strip()
+            if log_path:
+                try:
+                    parent = os.path.dirname(log_path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    self._log_handle = open(log_path, "ab")
+                    stdout_target = self._log_handle
+                    stderr_target = self._log_handle
+                except OSError:
+                    self._log_handle = None
             try:
                 self._proc = subprocess.Popen(
                     cmd,
                     cwd=self.config.cwd,
                     env=env,
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stdout=stdout_target,
+                    stderr=stderr_target,
                 )
             except OSError:
                 self._proc = None
+                if self._log_handle is not None:
+                    try:
+                        self._log_handle.close()
+                    except Exception:
+                        pass
+                    self._log_handle = None
                 return False
 
             return True
@@ -141,11 +167,23 @@ class HelperProcess:
     def stop(self, timeout_s: float = 2.0) -> bool:
         with self._lock:
             if self._proc is None:
+                if self._log_handle is not None:
+                    try:
+                        self._log_handle.close()
+                    except Exception:
+                        pass
+                    self._log_handle = None
                 return True
             proc = self._proc
 
             if proc.poll() is not None:
                 self._proc = None
+                if self._log_handle is not None:
+                    try:
+                        self._log_handle.close()
+                    except Exception:
+                        pass
+                    self._log_handle = None
                 return True
 
             proc.terminate()
@@ -162,6 +200,12 @@ class HelperProcess:
             except subprocess.TimeoutExpired:
                 pass
             self._proc = None
+            if self._log_handle is not None:
+                try:
+                    self._log_handle.close()
+                except Exception:
+                    pass
+                self._log_handle = None
             return True
 
     def restart(self, timeout_s: float = 2.0) -> bool:

@@ -7,7 +7,7 @@ import os
 import struct
 import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 
 SHM_MAGIC = b"OMNI"
@@ -140,9 +140,9 @@ class SharedMemoryWriter:
         frame_id: int,
         width: int,
         height: int,
-        metadata_json: bytes,
-        color_rgba: bytes,
-        depth_f32: Optional[bytes] = None,
+        metadata_json: Union[bytes, bytearray, memoryview],
+        color_rgba: Union[bytes, bytearray, memoryview],
+        depth_f32: Optional[Union[bytes, bytearray, memoryview]] = None,
     ) -> bool:
         with self._lock:
             if self._mmap is None and not self.open():

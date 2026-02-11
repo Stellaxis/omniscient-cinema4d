@@ -153,11 +153,9 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         # Keep the global dialog reference alive through close teardown.
         # Releasing the last Python ref inside this callback can race with
         # C4D's remaining close notifications on 2026 and crash in the Python bridge.
-        return True
 
     def Timer(self, msg):
         self.refresh_from_runtime()
-        return True
 
     def Command(self, id, msg):
         runtime = get_stream_runtime()

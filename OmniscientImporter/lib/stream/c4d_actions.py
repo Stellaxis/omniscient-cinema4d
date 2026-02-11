@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import os
 from math import atan
 from dataclasses import dataclass
 from queue import Empty, Queue
@@ -39,6 +40,10 @@ class MainThreadActionQueue:
             processed += 1
         return processed
 
+    def has_items(self) -> bool:
+        with self._lock:
+            return not self._queue.empty()
+
 
 class C4DActions:
     """Dispatcher for C4D scene actions coming from remote control."""
@@ -53,6 +58,28 @@ class C4DActions:
         self._timeline_playing = False
         self._timeline_recording = False
         self._current_focal_mm = 35.0
+        self._redraw_pending = False
+        self._redraw_lock = threading.Lock()
+        self._coalesced_lock = threading.Lock()
+        self._coalesced_payloads: Dict[str, Dict[str, Any]] = {}
+        self._coalesced_enqueued: Dict[str, bool] = {}
+        self._coalesce_camera_controls = str(
+            os.environ.get("OMNISCIENT_C4D_COALESCE_CAMERA_CONTROLS", "1")
+        ).strip().lower() in ("1", "true", "yes", "on")
+        # Repeated EventAdd calls during high-frequency camera control can trigger
+        # recursive redraw pressure in C4D's AppKit draw cycle. Keep redraw forcing
+        # opt-in; camera mutations are still applied on the main thread.
+        self._eventadd_redraw_enabled = str(
+            os.environ.get("OMNISCIENT_C4D_ACTION_EVENTADD", "0")
+        ).strip().lower() in ("1", "true", "yes", "on")
+        try:
+            redraw_hz = float(os.environ.get("OMNISCIENT_C4D_ACTION_REDRAW_HZ", "20.0"))
+        except (TypeError, ValueError):
+            redraw_hz = 20.0
+        if redraw_hz <= 0.0:
+            redraw_hz = 20.0
+        self._min_redraw_interval_s = 1.0 / redraw_hz
+        self._last_redraw_ts = 0.0
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)
@@ -168,6 +195,70 @@ class C4DActions:
         if self.state_callback:
             self.state_callback(msg_type, payload)
 
+    def _request_redraw(self) -> None:
+        with self._redraw_lock:
+            self._redraw_pending = True
+
+    def _submit_coalesced_action(
+        self,
+        key: str,
+        payload: Dict[str, Any],
+        apply_payload: Callable[[Dict[str, Any]], ActionResult],
+    ) -> None:
+        payload_copy = dict(payload or {})
+        with self._coalesced_lock:
+            self._coalesced_payloads[key] = payload_copy
+            if self._coalesced_enqueued.get(key, False):
+                return
+            self._coalesced_enqueued[key] = True
+
+        def _drain_latest() -> ActionResult:
+            with self._coalesced_lock:
+                latest_payload = dict(self._coalesced_payloads.pop(key, {}))
+                self._coalesced_enqueued[key] = False
+
+            result = apply_payload(latest_payload)
+
+            with self._coalesced_lock:
+                should_resubmit = (key in self._coalesced_payloads) and not self._coalesced_enqueued.get(key, False)
+                if should_resubmit:
+                    self._coalesced_enqueued[key] = True
+            if should_resubmit:
+                self.action_queue.submit(_drain_latest)
+            return result
+
+        self.action_queue.submit(_drain_latest)
+
+    def flush_redraw(self) -> bool:
+        """Issue at most one EventAdd call for all actions applied in this cycle."""
+        if not self._eventadd_redraw_enabled:
+            with self._redraw_lock:
+                self._redraw_pending = False
+            return False
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return False
+
+        now = time.monotonic()
+        should_redraw = False
+        with self._redraw_lock:
+            if not self._redraw_pending:
+                return False
+            if (now - self._last_redraw_ts) < self._min_redraw_interval_s:
+                return False
+            self._redraw_pending = False
+            self._last_redraw_ts = now
+            should_redraw = True
+
+        if not should_redraw:
+            return False
+        try:
+            c4d.EventAdd()
+            return True
+        except Exception:
+            return False
+
     @staticmethod
     def _doc_fps(doc: Any) -> int:
         try:
@@ -259,7 +350,7 @@ class C4DActions:
         self.action_queue.submit(_apply)
 
     def _handle_cam_motion(self, payload: Dict[str, Any]) -> ActionResult:
-        def _apply() -> ActionResult:
+        def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
                 import c4d  # type: ignore
             except Exception:
@@ -270,7 +361,7 @@ class C4DActions:
             if not cam:
                 return ActionResult(False, "No camera found")
 
-            view_matrix = payload.get("viewMatrix")
+            view_matrix = current_payload.get("viewMatrix")
             if isinstance(view_matrix, dict):
                 vm = self._matrix_from_simd_dict(view_matrix)
                 if vm is not None:
@@ -279,21 +370,24 @@ class C4DActions:
                     except Exception:
                         pass
 
-            dx, dy, dz = self._parse_vector3(payload.get("deltaTranslation"))
-            scale = self._safe_float(payload.get("scale", 1.0), 1.0)
+            dx, dy, dz = self._parse_vector3(current_payload.get("deltaTranslation"))
+            scale = self._safe_float(current_payload.get("scale", 1.0), 1.0)
             if any((dx, dy, dz)):
                 mg = cam.GetMg()
                 mg.off += c4d.Vector(dx * scale, dy * scale, dz * scale)
                 cam.SetMg(mg)
 
-            c4d.EventAdd()
+            self._request_redraw()
             return ActionResult(True, "Applied cam_motion")
 
-        self.action_queue.submit(_apply)
+        if self._coalesce_camera_controls:
+            self._submit_coalesced_action("cam_motion", payload, _apply_from_payload)
+        else:
+            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_motion")
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
-        def _apply() -> ActionResult:
+        def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
                 import c4d  # type: ignore
             except Exception:
@@ -304,13 +398,17 @@ class C4DActions:
             if not cam:
                 return ActionResult(False, "No camera found")
 
-            move_x, move_y, move_z = self._parse_vector3(payload.get("move"))
-            look = payload.get("look") if isinstance(payload.get("look"), (list, tuple)) else [0.0, 0.0]
+            move_x, move_y, move_z = self._parse_vector3(current_payload.get("move"))
+            look = (
+                current_payload.get("look")
+                if isinstance(current_payload.get("look"), (list, tuple))
+                else [0.0, 0.0]
+            )
             yaw = self._safe_float(look[0] if len(look) > 0 else 0.0)
             pitch = self._safe_float(look[1] if len(look) > 1 else 0.0)
-            move_speed = self._safe_float(payload.get("moveSpeed", 1.0), 1.0)
-            look_speed = self._safe_float(payload.get("lookSpeed", 1.0), 1.0)
-            dt = self._safe_float(payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
+            move_speed = self._safe_float(current_payload.get("moveSpeed", 1.0), 1.0)
+            look_speed = self._safe_float(current_payload.get("lookSpeed", 1.0), 1.0)
+            dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
             dt = max(0.0, min(dt, 0.25))
 
             mg = cam.GetMg()
@@ -326,14 +424,17 @@ class C4DActions:
             rot.x += pitch * look_speed * dt
             cam.SetAbsRot(rot)
 
-            c4d.EventAdd()
+            self._request_redraw()
             return ActionResult(True, "Applied cam_fps")
 
-        self.action_queue.submit(_apply)
+        if self._coalesce_camera_controls:
+            self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
+        else:
+            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_fps")
 
     def _handle_cam_pose(self, payload: Dict[str, Any]) -> ActionResult:
-        def _apply() -> ActionResult:
+        def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
                 import c4d  # type: ignore
             except Exception:
@@ -344,7 +445,7 @@ class C4DActions:
             if not cam:
                 return ActionResult(False, "No camera found")
 
-            view_matrix = payload.get("viewMatrix")
+            view_matrix = current_payload.get("viewMatrix")
             if not isinstance(view_matrix, dict):
                 return ActionResult(False, "cam_pose missing viewMatrix")
 
@@ -353,10 +454,13 @@ class C4DActions:
                 return ActionResult(False, "cam_pose viewMatrix malformed")
 
             cam.SetMg(~vm)
-            c4d.EventAdd()
+            self._request_redraw()
             return ActionResult(True, "Applied cam_pose")
 
-        self.action_queue.submit(_apply)
+        if self._coalesce_camera_controls:
+            self._submit_coalesced_action("cam_pose", payload, _apply_from_payload)
+        else:
+            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_pose")
 
     def _handle_timeline(self, payload: Dict[str, Any]) -> ActionResult:
@@ -404,7 +508,7 @@ class C4DActions:
                 self._timeline_playing = False
 
             if changed:
-                c4d.EventAdd()
+                self._request_redraw()
 
             self._emit_timeline_state_for_doc(doc)
             return ActionResult(True, "Applied timeline {0}".format(action or "noop"))
@@ -432,7 +536,7 @@ class C4DActions:
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_GOURAUD
             elif mode in ("wireframe", "lines"):
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_NOSHADING
-            c4d.EventAdd()
+            self._request_redraw()
             return ActionResult(True, "Applied viewport_mode")
 
         self.action_queue.submit(_apply)
@@ -466,7 +570,7 @@ class C4DActions:
                 cam[c4d.CAMERAOBJECT_FOV] = fov
             except Exception:
                 pass
-            c4d.EventAdd()
+            self._request_redraw()
 
             self._emit_state(
                 "focal_length",
