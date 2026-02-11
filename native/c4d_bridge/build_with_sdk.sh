@@ -10,9 +10,9 @@ BUILD_DIR="${SCRIPT_DIR}/_sdk_build_xcode"
 CUSTOM_PATHS_FILE="${BUILD_DIR}/custom_paths.txt"
 TARGET_NAME="omniscient_c4d_bridge"
 OUTPUT_XLIB="${BUILD_DIR}/bin/Release/plugins/${TARGET_NAME}/${TARGET_NAME}.xlib"
-DEST_DIR="${REPO_ROOT}/OmniscientImporter/native"
+DEST_DIR="${REPO_ROOT}/Omniscient/native"
 DEST_XLIB="${DEST_DIR}/${TARGET_NAME}.xlib"
-STAGED_PLUGIN_ROOT="${REPO_ROOT}/OmniscientImporter/native_plugin"
+STAGED_PLUGIN_ROOT="${REPO_ROOT}/Omniscient/native_plugin"
 STAGED_PLUGIN_DIR="${STAGED_PLUGIN_ROOT}/${TARGET_NAME}"
 
 if [[ ! -d "${SDK_ROOT}" ]]; then

@@ -51,7 +51,7 @@ Why:
 
 ## Proposed C4D Runtime Components
 
-Create a new package under `OmniscientImporter/lib/stream/`:
+Create a new package under `Omniscient/lib/stream/`:
 
 - `session_manager.py`
   - Owns stream lifecycle (start/stop/reconnect/retry state machine).
@@ -72,8 +72,8 @@ Create a new package under `OmniscientImporter/lib/stream/`:
   - Structured stream logs and health snapshots.
 
 Integration points:
-- Register stream commands/UI entry inside `OmniscientImporter/OmniscientImporter.pyp`.
-- Reuse existing scene/camera helpers where applicable from `OmniscientImporter/lib/`.
+- Register stream commands/UI entry inside `Omniscient/Omniscient.pyp`.
+- Reuse existing scene/camera helpers where applicable from `Omniscient/lib/`.
 
 ## Protocol Parity Targets
 

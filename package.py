@@ -4,7 +4,7 @@ import zipfile
 import re
 
 # Define the name of the plugin folder
-plugin_name = "OmniscientImporter"
+plugin_name = "Omniscient"
 
 # Define the root directory of the plugin
 plugin_dir = os.path.join(os.getcwd(), plugin_name)

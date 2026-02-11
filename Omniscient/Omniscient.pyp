@@ -11,7 +11,7 @@ parent_directory = os.path.dirname(current_path)
 lib_path = os.path.join(parent_directory, 'lib')
 sys.path.insert(0, lib_path)
 
-import OmniscientImporter as omniscient_importer
+import omniscient_importer
 from OmniscientSceneControl import OmniscientSceneControl
 from OmniscientMessage import OmniscientMessage
 from stream import qr_qrcodegen
@@ -404,7 +404,7 @@ def open_stream_panel():
     )
     _stream_panel_dialog.refresh_from_runtime()
 
-class OmniscientImporterPlugin(c4d.plugins.CommandData):
+class OmniscientPlugin(c4d.plugins.CommandData):
     def Execute(self, doc):
         omniscient_importer.main(doc)
         return True
@@ -449,7 +449,7 @@ def main():
             info=0,
             icon=icon_bitmap,
             help="Import files with the Omniscient Importer.",
-            dat=OmniscientImporterPlugin()):
+            dat=OmniscientPlugin()):
         raise RuntimeError("Failed to register Omniscient Importer plugin.")
 
     if not c4d.plugins.RegisterCommandPlugin(

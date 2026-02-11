@@ -46,11 +46,11 @@ C4D_SDK_ROOT=/path/to/Cinema_4D_CPP_SDK_2026_1_0 native/c4d_bridge/build_with_sd
 This uses the official SDK project-definition pipeline (`project/projectdefinition.txt`) with Xcode
 and installs:
 
-`OmniscientImporter/native/omniscient_c4d_bridge.xlib`
+`Omniscient/native/omniscient_c4d_bridge.xlib`
 
 It also stages a full plugin folder with required resources:
 
-`OmniscientImporter/native_plugin/omniscient_c4d_bridge`
+`Omniscient/native_plugin/omniscient_c4d_bridge`
 
 For Cinema 4D plugin-path loading, use the staged folder (contains `.xlib` and `res`), not only the standalone `.xlib`.
 

@@ -6,7 +6,7 @@ from unittest import mock
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-LIB_ROOT = os.path.join(REPO_ROOT, "OmniscientImporter", "lib")
+LIB_ROOT = os.path.join(REPO_ROOT, "Omniscient", "lib")
 if LIB_ROOT not in sys.path:
     sys.path.insert(0, LIB_ROOT)
 
