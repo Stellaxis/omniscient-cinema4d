@@ -33,16 +33,23 @@ class OmniscientMessage(c4d.plugins.MessageData):
             title = data_storage.title
             message = data_storage.message
             update_url = data_storage.update_url
-            
+
             dialog = CustomDialog(title, message, update_url)
             dialog.Open(dlgtype=c4d.DLG_TYPE_MODAL, defaultw=400, defaulth=100)
-            
+
             data_storage.clear_data()
         elif id == OMNISCIENT_STREAM_EVENT_ID:
             # Route queued stream actions onto the C4D main thread.
             runtime = get_stream_runtime()
             runtime.on_main_thread_event()
-            
+        elif id == c4d.EVMSG_ASYNCEDITORMOVE:
+            # Fires during viewport interaction (panning, orbiting, zooming).
+            # SpecialEventAdd events are blocked during macOS mouse tracking,
+            # so this is the only path that runs during active interaction.
+            runtime = get_stream_runtime()
+            if runtime.is_running():
+                runtime.on_main_thread_event()
+
         return True
 
 class CustomDialog(c4d.gui.GeDialog):

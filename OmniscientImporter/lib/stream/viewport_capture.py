@@ -18,7 +18,12 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .helper_process import DEFAULT_SHM_PATH
-from .native_boundary import NATIVE_CAPTURE_BLACK_FRAME, NATIVE_CAPTURE_ENOSYS, NativeCaptureBoundary
+from .native_boundary import (
+    NATIVE_CAPTURE_BLACK_FRAME,
+    NATIVE_CAPTURE_ENOSYS,
+    NATIVE_CAPTURE_NOT_READY,
+    NativeCaptureBoundary,
+)
 from .shared_memory import SLOT_PAYLOAD_CAPACITY, SharedMemoryStats, SharedMemoryWriter
 
 
@@ -246,6 +251,7 @@ class ViewportCapture:
         self._native_size_error_logged = False
         self._native_active_logged = False
         self._native_last_failure_signature = ""
+        self._worker_native_unavailable = False
         self._last_color_source = "none"
         self._last_frame_luma_avg = 0.0
         self._last_frame_nonblack_ratio = 0.0
@@ -313,6 +319,7 @@ class ViewportCapture:
             self._running = True
             self._next_capture_deadline = 0.0
             self._last_error = None
+            self._worker_native_unavailable = False
             self._depth_unavailable_logged = False
             self._depth_fallback_logged = False
             return True
@@ -367,6 +374,84 @@ class ViewportCapture:
                 metadata_json=meta_json,
                 color_rgba=frame.rgba_bytes,
                 depth_f32=frame.depth_bytes,
+            )
+            self._stats.last_write_ms = (time.perf_counter() - write_started) * 1000.0
+
+            if not ok:
+                self._stats.frames_dropped += 1
+                self._record_error("Shared-memory write failed")
+                return False
+
+            self._stats.frames_written += 1
+            self._stats.last_frame_width = frame.width
+            self._stats.last_frame_height = frame.height
+            self._last_error = None
+            self._maybe_log_capture_heartbeat()
+            return True
+
+    def supports_worker_native_capture(self) -> bool:
+        with self._lock:
+            return bool(
+                self._running
+                and self._native_boundary.is_enabled()
+                and not self._native_capture_disabled
+                and not self._renderdocument_fallback
+                and not self._worker_native_unavailable
+                and bool(self._last_good_rgba)
+            )
+
+    def capture_tick_native_cached_only(
+        self,
+        now_monotonic: Optional[float] = None,
+        force: bool = False,
+    ) -> Optional[bool]:
+        """Capture/write using native cached frames only; avoids all C4D API calls in Python."""
+        with self._lock:
+            if not self._running:
+                return None
+            if self._native_capture_disabled or (not self._native_boundary.is_enabled()) or self._renderdocument_fallback:
+                return None
+
+            now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+            if not force and not self._capture_due(now):
+                return None
+
+            self._stats.frames_attempted += 1
+
+            requested_width = int(self._width)
+            requested_height = int(self._height)
+            width, height = self._resolve_dimensions(
+                requested_width,
+                requested_height,
+                include_depth=False,
+            )
+
+            capture_started = time.perf_counter()
+            frame = self._capture_frame_native_cached_only(width, height)
+            capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
+            self._last_capture_duration_s = capture_elapsed_s
+            self._stats.last_capture_ms = capture_elapsed_s * 1000.0
+
+            if frame is None:
+                self._stats.frames_dropped += 1
+                self._stats.capture_errors += 1
+                return False
+            self._maybe_auto_downscale(capture_elapsed_s, now)
+            self._stats.frames_captured += 1
+
+            if frame.width != self._width or frame.height != self._height:
+                if not (frame.width == requested_width and frame.height == requested_height):
+                    self.configure(frame.width, frame.height, None)
+
+            meta_json = json.dumps(frame.metadata, separators=(",", ":")).encode("utf-8")
+            write_started = time.perf_counter()
+            ok = self._shm_writer.write_frame(
+                frame_id=frame.frame_id,
+                width=frame.width,
+                height=frame.height,
+                metadata_json=meta_json,
+                color_rgba=frame.rgba_bytes,
+                depth_f32=None,
             )
             self._stats.last_write_ms = (time.perf_counter() - write_started) * 1000.0
 
@@ -764,6 +849,113 @@ class ViewportCapture:
             height=height,
             rgba_bytes=rgba_bottom_up,
             depth_bytes=depth_bytes,
+            metadata=metadata,
+            capture_time_ns=capture_time_ns,
+        )
+
+    def _capture_frame_native_cached_only(self, width: int, height: int) -> Optional[ViewportFrame]:
+        rgba_top_down = self._capture_rgba_native(width, height)
+        if rgba_top_down is None:
+            if self._native_boundary.last_capture_rc() == NATIVE_CAPTURE_NOT_READY:
+                # Worker-thread cached capture is unavailable in this host session
+                # (typically no cache producer registered). Fall back to main-thread
+                # capture pump to avoid freezing on a reused first frame.
+                if not self._worker_native_unavailable:
+                    logger.info(
+                        "Worker native cached capture is unavailable (rc=-11); falling back to main-thread capture."
+                    )
+                self._worker_native_unavailable = True
+            return None
+
+        expected_len = int(width) * int(height) * 4
+        if len(rgba_top_down) != expected_len:
+            self._record_error("Unexpected native payload size in cached-only capture")
+            return None
+
+        identical_frame = False
+        if self._last_rgba_top_down and len(self._last_rgba_top_down) == len(rgba_top_down):
+            identical_frame = bool(rgba_top_down == self._last_rgba_top_down)
+        self._last_rgba_top_down = rgba_top_down
+        if identical_frame:
+            self._identical_frame_streak += 1
+            if self._identical_frame_streak > self._max_identical_frame_streak:
+                self._max_identical_frame_streak = int(self._identical_frame_streak)
+        else:
+            self._identical_frame_streak = 0
+
+        luma_avg, nonblack_ratio = self._sample_rgba_signal(
+            rgba_top_down,
+            width=width,
+            height=height,
+            sample_step=max(1, int(self._black_ratio_sample_step)),
+        )
+        self._last_frame_luma_avg = float(luma_avg)
+        self._last_frame_nonblack_ratio = float(nonblack_ratio)
+        self._last_frame_reused = False
+        self._last_color_source = "native"
+
+        if self._looks_black_rgb(
+            rgba_top_down,
+            width=width,
+            height=height,
+            sampled_luma=luma_avg,
+            sampled_nonblack_ratio=nonblack_ratio,
+        ):
+            self._black_frame_streak += 1
+            if (
+                self._reuse_last_good_on_black
+                and self._last_good_rgba
+                and self._last_good_width == width
+                and self._last_good_height == height
+            ):
+                self._last_frame_reused = True
+                return self._build_reused_frame(
+                    c4d_module=None,
+                    doc=None,
+                    width=width,
+                    height=height,
+                    reason="native_cached_only_black",
+                )
+            if self._reject_black_frames:
+                self._record_error("Native cached-only capture produced black frame")
+                return None
+
+        rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+        self._last_good_rgba = rgba_bottom_up
+        self._last_good_width = width
+        self._last_good_height = height
+        if self._black_frame_streak > 0:
+            self._black_frame_streak = 0
+
+        capture_time_ns = int(time.time_ns())
+        self._frame_id += 1
+        metadata = {
+            "frame_id": int(self._frame_id),
+            "width": int(width),
+            "height": int(height),
+            "viewMatrix": list(_IDENTITY_4X4_COL_MAJOR),
+            "projectionMatrix": list(_IDENTITY_4X4_COL_MAJOR),
+            "near": 0.1,
+            "far": 1000.0,
+            "isOrtho": False,
+            "isReverseZ": False,
+            "captureTimeNs": int(capture_time_ns),
+            "depthEnabled": False,
+            "depthAvailable": False,
+            "depthSource": "none",
+            "colorLumaAvg": float(self._last_frame_luma_avg),
+            "colorNonBlackRatio": float(self._last_frame_nonblack_ratio),
+            "colorFrameReused": bool(self._last_frame_reused),
+            "colorFrameIdentical": bool(identical_frame),
+            "colorFrameIdenticalStreak": int(self._identical_frame_streak),
+            "colorCaptureMode": "native_cached_only",
+        }
+        return ViewportFrame(
+            frame_id=self._frame_id,
+            width=width,
+            height=height,
+            rgba_bytes=rgba_bottom_up,
+            depth_bytes=None,
             metadata=metadata,
             capture_time_ns=capture_time_ns,
         )

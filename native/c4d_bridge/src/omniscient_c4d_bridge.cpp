@@ -18,10 +18,18 @@
 #include <mutex>
 #include <vector>
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
 
 namespace
 {
 using namespace cinema;
+
+#ifdef __APPLE__
+dispatch_source_t g_captureDispatchTimer = nullptr;
+#endif
 
 constexpr Int32 OMNISCIENT_NATIVE_BOUNDARY_PLUGIN_ID = 1063036;
 constexpr Int32 OMNISCIENT_NATIVE_BOUNDARY_SCENEHOOK_ID = 1063037;
@@ -49,6 +57,9 @@ std::atomic<bool> g_scenehookCaptureInProgress{false};
 std::atomic<Int32> g_scenehookCaptureIntervalMs{67};
 std::atomic<Int32> g_scenehookCaptureIdleMs{1000};
 std::atomic<uint64_t> g_scenehookLastCacheAttemptTickMs{0};
+std::atomic<uint64_t> g_lastDrawCallTickMs{0};
+std::atomic<Int32> g_drawThreadFreshCaptureIntervalMs{50};
+std::atomic<uint64_t> g_lastDrawThreadFreshCaptureTickMs{0};
 std::atomic<Int32> g_captureRequestWidth{0};
 std::atomic<Int32> g_captureRequestHeight{0};
 std::atomic<UInt32> g_captureRequestFlags{0u};
@@ -402,10 +413,10 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 	if (!g_scenehookExecuteCaptureEnabled.load())
 		return false;
-	// Never refresh the cache from draw-thread context. Pulling viewport pixels while
-	// the draw thread is active can re-enter C4D draw internals and deadlock/freeze.
-	if (!GeIsMainThreadAndNoDrawThread())
-		return false;
+	// Called from SceneHook::Execute which in C4D 2026 runs on expression threads
+	// before the draw phase. GetViewportImage is safe because Metal has no active
+	// render encoders yet — the viewport buffer contains the last committed frame.
+	// The g_scenehookCaptureInProgress atomic below prevents concurrent captures.
 	if (doc == nullptr || bd == nullptr)
 		return false;
 	if (bd->IsUvViewport())
@@ -486,6 +497,106 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 	return true;
 }
 
+#ifdef __APPLE__
+// GCD main-queue timer callback that fires on the main thread even during macOS mouse-tracking
+// (NSEventTrackingRunLoopMode). This is the only reliable capture path while panning/orbiting
+// because SpecialEventAdd events and CoreMessage callbacks are blocked in tracking mode.
+void CaptureTimerFired(void* context)
+{
+	(void)context;
+
+	if (!g_isReady.load())
+		return;
+	if (!g_scenehookDrawCaptureEnabled.load())
+		return;
+	if (!GeIsMainThreadAndNoDrawThread())
+		return;
+
+	// Guard: skip capture if a SceneHook::Draw occurred very recently.
+	// Metal may still have uncommitted command buffer encoders right after
+	// a draw cycle, and calling GetViewportImage in that window triggers
+	// "commit command buffer with uncommitted encoder" assertion failures.
+	const uint64_t nowMs = MonotonicMilliseconds();
+	const uint64_t lastDrawMs = g_lastDrawCallTickMs.load();
+	if (lastDrawMs > 0 && nowMs >= lastDrawMs && (nowMs - lastDrawMs) < 5)
+		return;
+
+	const uint64_t requestSerial = g_captureRequestSerial.load();
+	if (requestSerial == 0)
+		return;
+
+	const Int32 width = g_captureRequestWidth.load();
+	const Int32 height = g_captureRequestHeight.load();
+	if (width <= 0 || height <= 0)
+		return;
+
+	// Rate limiting.
+	const Int32 captureIntervalMs = g_scenehookCaptureIntervalMs.load();
+	const uint64_t lastAttemptMs = g_scenehookLastCacheAttemptTickMs.load();
+	if (
+		captureIntervalMs > 0
+		&& lastAttemptMs > 0
+		&& nowMs >= lastAttemptMs
+		&& (nowMs - lastAttemptMs) < static_cast<uint64_t>(captureIntervalMs))
+	{
+		return;
+	}
+	g_scenehookLastCacheAttemptTickMs.store(nowMs);
+
+	// Idle check — stop capturing if no recent requests from the worker thread.
+	const Int32 captureIdleMs = g_scenehookCaptureIdleMs.load();
+	const uint64_t lastRequestMs = g_captureRequestTickMs.load();
+	if (
+		captureIdleMs > 0
+		&& lastRequestMs > 0
+		&& nowMs >= lastRequestMs
+		&& (nowMs - lastRequestMs) > static_cast<uint64_t>(captureIdleMs))
+	{
+		return;
+	}
+
+	const UInt32 captureFlags = g_captureRequestFlags.load();
+
+	BaseDocument* doc = GetActiveDocument();
+	if (doc == nullptr)
+		return;
+
+	BaseDraw* baseDraw = ResolveActiveBaseDraw(doc, captureFlags);
+	if (baseDraw == nullptr)
+		return;
+
+	bool expected = false;
+	if (!g_scenehookCaptureInProgress.compare_exchange_strong(expected, true))
+		return;
+
+	const Int32 strideBytes = width * 4;
+	const size_t rgbaSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+	std::vector<uint8_t> rgba(rgbaSize, 0u);
+	if (rgba.empty())
+	{
+		g_scenehookCaptureInProgress.store(false);
+		return;
+	}
+
+	Bool hasColor = false;
+	if (!CaptureViewportImageRGBA(*baseDraw, width, height, rgba.data(), strideBytes, captureFlags, &hasColor))
+	{
+		g_scenehookCaptureInProgress.store(false);
+		return;
+	}
+	if (!hasColor)
+	{
+		g_scenehookCaptureInProgress.store(false);
+		return;
+	}
+
+	const uint64_t drawSerial = g_scenehookDrawSerial.load();
+	UpdateCachedCaptureFrame(width, height, strideBytes, rgba.data(), captureFlags, drawSerial);
+	g_scenehookCacheReuseCount.store(0u);
+	g_scenehookCaptureInProgress.store(false);
+}
+#endif
+
 class OmniscientNativeBoundaryCommand final : public CommandData
 {
 public:
@@ -517,10 +628,13 @@ public:
 		(void)bt;
 		(void)priority;
 		(void)flags;
+		// In C4D 2026, Execute runs on expression threads (not the main thread).
+		// GetViewportImage is safe here because the expression phase runs BEFORE
+		// the draw phase — Metal has no active render encoders at this point.
+		// The viewport buffer contains the last fully committed frame.
 		if (
 			g_scenehookDrawSyncEnabled.load()
 			&& g_scenehookExecuteCaptureEnabled.load()
-			&& GeIsMainThreadAndNoDrawThread()
 			&& doc != nullptr)
 		{
 			const UInt32 captureFlags = g_captureRequestFlags.load();
@@ -542,6 +656,9 @@ public:
 		(void)bh;
 		(void)bt;
 		(void)flags;
+		// Record the draw timestamp so the GCD capture timer can avoid calling
+		// GetViewportImage while Metal command buffers may still be uncommitted.
+		g_lastDrawCallTickMs.store(MonotonicMilliseconds());
 		if (g_scenehookDrawSyncEnabled.load())
 			(void)g_scenehookDrawSerial.fetch_add(1);
 		return SceneHookData::Draw(node, doc, bd, bh, bt, flags);
@@ -618,7 +735,10 @@ int32_t OmniscientNative_IsReady(void)
 {
 	if (!g_isReady.load())
 		return 0;
-	if (!GeIsMainThreadAndNoDrawThread())
+	if (!GeIsMainThread())
+		return 0;
+	const Bool allowDrawThreadFresh = g_allowDrawThreadFreshCapture.load();
+	if (!allowDrawThreadFresh && !GeIsMainThreadAndNoDrawThread())
 		return 0;
 	BaseDocument* doc = GetActiveDocument();
 	if (doc == nullptr)
@@ -686,14 +806,25 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		{
 			cachedFrameAvailable = true;
 			const Int32 maxReuses = g_scenehookCacheMaxReuses.load();
-			if (maxReuses <= 0)
+			// When we are on the main thread with no draw thread active, we are in the
+			// ideal context for a fresh GetViewportImage capture. Prefer direct capture
+			// over returning a potentially stale cache — the SceneHook Execute cache
+			// producer may not be running on the main thread (C4D 2026 expression threads)
+			// so the cache might never get refreshed.
+			const Bool preferFreshCapture = GeIsMainThreadAndNoDrawThread();
+			if (!preferFreshCapture)
 			{
-				g_scenehookCacheReuseCount.fetch_add(1);
-				return OMNISCIENT_NATIVE_CAPTURE_OK;
+				if (maxReuses <= 0)
+				{
+					g_scenehookCacheReuseCount.fetch_add(1);
+					return OMNISCIENT_NATIVE_CAPTURE_OK;
+				}
+				const uint32_t currentReuses = g_scenehookCacheReuseCount.fetch_add(1) + 1u;
+				if (currentReuses <= static_cast<uint32_t>(maxReuses))
+					return OMNISCIENT_NATIVE_CAPTURE_OK;
 			}
-			const uint32_t currentReuses = g_scenehookCacheReuseCount.fetch_add(1) + 1u;
-			if (currentReuses <= static_cast<uint32_t>(maxReuses))
-				return OMNISCIENT_NATIVE_CAPTURE_OK;
+			// On main thread: fall through to fresh direct capture below.
+			// The cached frame remains available as a fallback if direct capture fails.
 		}
 	}
 	// Fresh capture requires lifecycle readiness and a legal thread context.
@@ -713,11 +844,11 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		if (tryRelaxedCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NOT_READY);
 		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 	}
 	const Bool mainThreadNoDraw = GeIsMainThreadAndNoDrawThread();
-	if (!mainThreadNoDraw && !g_allowDrawThreadFreshCapture.load())
+	const Bool allowDrawThreadFresh = g_allowDrawThreadFreshCapture.load();
+	if (!mainThreadNoDraw && !allowDrawThreadFresh)
 	{
 		if (cachedFrameAvailable)
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
@@ -725,6 +856,26 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NOT_READY);
 		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+	}
+	if (!mainThreadNoDraw && allowDrawThreadFresh)
+	{
+		const Int32 minIntervalMs = g_drawThreadFreshCaptureIntervalMs.load();
+		if (minIntervalMs > 0)
+		{
+			const uint64_t nowMs = MonotonicMilliseconds();
+			const uint64_t lastCaptureMs = g_lastDrawThreadFreshCaptureTickMs.load();
+			if (
+				lastCaptureMs > 0
+				&& nowMs >= lastCaptureMs
+				&& (nowMs - lastCaptureMs) < static_cast<uint64_t>(minIntervalMs))
+			{
+				if (cachedFrameAvailable)
+					return OMNISCIENT_NATIVE_CAPTURE_OK;
+				if (tryRelaxedCacheCopy())
+					return OMNISCIENT_NATIVE_CAPTURE_OK;
+				return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+			}
+		}
 	}
 
 	BaseDocument* doc = GetActiveDocument();
@@ -766,6 +917,8 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		return OMNISCIENT_NATIVE_CAPTURE_BLACK_FRAME;
 	}
+	if (!mainThreadNoDraw && allowDrawThreadFresh)
+		g_lastDrawThreadFreshCaptureTickMs.store(MonotonicMilliseconds());
 	if (g_sceneHookRegistered.load())
 	{
 		UpdateCachedCaptureFrame(width, height, stride_bytes, dst_rgba, captureFlags, drawSerial);
@@ -784,31 +937,47 @@ cinema::Bool cinema::PluginStart()
 		ReadEnvBool("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CACHE", true));
 	g_scenehookDrawSyncEnabled.store(drawSyncEnabled);
 	const Bool drawCaptureRequested = ReadEnvBool("OMNISCIENT_C4D_NATIVE_SCENEHOOK_DRAW_CAPTURE", false);
-	// Draw-thread capture is intentionally disabled for stability.
-	g_scenehookDrawCaptureEnabled.store(false);
+	// On macOS, a CFRunLoop timer on kCFRunLoopCommonModes provides viewport capture
+	// during mouse-tracking (NSEventTrackingRunLoopMode) where SpecialEventAdd is blocked.
+	// The timer fires on the main thread between draw cycles, so GetViewportImage is safe.
+	g_scenehookDrawCaptureEnabled.store(drawCaptureRequested);
 	if (drawCaptureRequested)
 	{
-		GePrint(String("Omniscient native boundary: OMNISCIENT_C4D_NATIVE_SCENEHOOK_DRAW_CAPTURE=1 is ignored for stability; cache refresh runs in safe main-thread/no-draw context only."));
+		GePrint(String("Omniscient native boundary: continuous capture timer enabled."));
 	}
 	const Bool executeCaptureEnabled = ReadEnvBool(
 		"OMNISCIENT_C4D_NATIVE_SCENEHOOK_EXEC_CAPTURE",
-		false);
+		true);
 	g_scenehookExecuteCaptureEnabled.store(executeCaptureEnabled);
 	if (!executeCaptureEnabled)
 	{
 		GePrint(String("Omniscient native boundary: scenehook execute cache refresh is disabled (default stability mode)."));
 	}
 	g_allowDrawThreadFreshCapture.store(ReadEnvBool("OMNISCIENT_C4D_NATIVE_ALLOW_DRAW_THREAD_CAPTURE", false));
-	g_scenehookCacheMaxReuses.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_CACHE_MAX_REUSE", 8, 0));
+	g_drawThreadFreshCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_DRAW_THREAD_CAPTURE_INTERVAL_MS", 50, 0));
+	g_lastDrawThreadFreshCaptureTickMs.store(0);
+	if (g_allowDrawThreadFreshCapture.load())
+	{
+		GePrint(
+			String("Omniscient native boundary: draw-thread fresh capture is enabled (interval=")
+			+ String::IntToString(g_drawThreadFreshCaptureIntervalMs.load())
+			+ String(" ms)."));
+	}
+	else
+	{
+		GePrint(String("Omniscient native boundary: draw-thread fresh capture is disabled."));
+	}
+	g_scenehookCacheMaxReuses.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_CACHE_MAX_REUSE", 0, 0));
 	const Bool requireDrawSerialRequested = ReadEnvBool("OMNISCIENT_C4D_NATIVE_CACHE_REQUIRE_DRAW_SERIAL", false);
-	if (requireDrawSerialRequested && !executeCaptureEnabled)
+	const Bool cacheRefreshProducerEnabled = bool(executeCaptureEnabled);
+	if (requireDrawSerialRequested && !cacheRefreshProducerEnabled)
 	{
 		GePrint(String("Omniscient native boundary: OMNISCIENT_C4D_NATIVE_CACHE_REQUIRE_DRAW_SERIAL=1 is ignored while scenehook execute cache refresh is disabled."));
 	}
-	g_scenehookCacheRequireDrawSerial.store(requireDrawSerialRequested && executeCaptureEnabled);
+	g_scenehookCacheRequireDrawSerial.store(requireDrawSerialRequested && cacheRefreshProducerEnabled);
 	g_scenehookCacheReuseCount.store(0u);
 	g_scenehookCaptureInProgress.store(false);
-	g_scenehookCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_INTERVAL_MS", 67, 0));
+	g_scenehookCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_INTERVAL_MS", 33, 0));
 	g_scenehookCaptureIdleMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_IDLE_MS", 1000, 0));
 	g_scenehookLastCacheAttemptTickMs.store(0);
 	g_captureRequestWidth.store(0);
@@ -834,11 +1003,48 @@ cinema::Bool cinema::PluginStart()
 	}
 	GePrint(String("Omniscient native boundary: PluginStart completed and command registered."));
 	g_isReady.store(true);
+
+#ifdef __APPLE__
+	// Install a GCD timer on the main queue so it fires even during macOS
+	// mouse-tracking (NSEventTrackingRunLoopMode). This is the only way to
+	// capture viewport frames while the user is panning/orbiting, because
+	// SpecialEventAdd and CoreMessage callbacks are blocked in tracking mode.
+	if (drawCaptureRequested)
+	{
+		const uint64_t intervalNs = static_cast<uint64_t>(
+			std::max(8, static_cast<int>(g_scenehookCaptureIntervalMs.load()))) * 1000000ULL;
+		dispatch_source_t timer = dispatch_source_create(
+			DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+		if (timer != nullptr)
+		{
+			dispatch_source_set_timer(timer,
+				dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(intervalNs)),
+				intervalNs,
+				intervalNs / 10);
+			dispatch_source_set_event_handler_f(timer, CaptureTimerFired);
+			dispatch_resume(timer);
+			g_captureDispatchTimer = timer;
+			GePrint(
+				String("Omniscient native boundary: GCD main-queue capture timer installed (interval=")
+				+ String::IntToString(static_cast<Int32>(intervalNs / 1000000ULL))
+				+ String(" ms)."));
+		}
+	}
+#endif
+
 	return true;
 }
 
 void cinema::PluginEnd()
 {
+#ifdef __APPLE__
+	if (g_captureDispatchTimer != nullptr)
+	{
+		dispatch_source_cancel(g_captureDispatchTimer);
+		dispatch_release(g_captureDispatchTimer);
+		g_captureDispatchTimer = nullptr;
+	}
+#endif
 	g_isReady.store(false);
 	g_commandRegistered.store(false);
 	g_sceneHookRegistered.store(false);
@@ -848,6 +1054,8 @@ void cinema::PluginEnd()
 	g_scenehookDrawCaptureEnabled.store(false);
 	g_scenehookExecuteCaptureEnabled.store(false);
 	g_allowDrawThreadFreshCapture.store(false);
+	g_drawThreadFreshCaptureIntervalMs.store(50);
+	g_lastDrawThreadFreshCaptureTickMs.store(0);
 	g_scenehookCaptureInProgress.store(false);
 	g_scenehookLastCacheAttemptTickMs.store(0);
 	g_captureRequestWidth.store(0);

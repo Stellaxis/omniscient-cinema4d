@@ -67,10 +67,11 @@ class C4DActions:
             os.environ.get("OMNISCIENT_C4D_COALESCE_CAMERA_CONTROLS", "1")
         ).strip().lower() in ("1", "true", "yes", "on")
         # Repeated EventAdd calls during high-frequency camera control can trigger
-        # recursive redraw pressure in C4D's AppKit draw cycle. Keep redraw forcing
-        # opt-in; camera mutations are still applied on the main thread.
+        # recursive redraw pressure in C4D's AppKit draw cycle, so keep a strict
+        # throttle. Redraw forcing is enabled by default to keep viewport streaming
+        # responsive while interaction loops are active.
         self._eventadd_redraw_enabled = str(
-            os.environ.get("OMNISCIENT_C4D_ACTION_EVENTADD", "0")
+            os.environ.get("OMNISCIENT_C4D_ACTION_EVENTADD", "1")
         ).strip().lower() in ("1", "true", "yes", "on")
         try:
             redraw_hz = float(os.environ.get("OMNISCIENT_C4D_ACTION_REDRAW_HZ", "20.0"))
@@ -199,6 +200,9 @@ class C4DActions:
         with self._redraw_lock:
             self._redraw_pending = True
 
+    def request_redraw(self) -> None:
+        self._request_redraw()
+
     def _submit_coalesced_action(
         self,
         key: str,
@@ -254,7 +258,11 @@ class C4DActions:
         if not should_redraw:
             return False
         try:
-            c4d.EventAdd()
+            force_redraw = getattr(c4d, "EVENT_FORCEREDRAW", None)
+            if force_redraw is None:
+                c4d.EventAdd()
+            else:
+                c4d.EventAdd(int(force_redraw))
             return True
         except Exception:
             return False

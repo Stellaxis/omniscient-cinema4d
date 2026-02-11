@@ -209,6 +209,32 @@ class StreamSessionManager:
         self._sync_viewport_diagnostics()
         return bool(result)
 
+    def supports_worker_native_capture(self) -> bool:
+        try:
+            return bool(self.viewport_capture.supports_worker_native_capture())
+        except Exception:
+            return False
+
+    def capture_tick_native_cached_only(self) -> bool:
+        if self.status.phase != SessionPhase.RUNNING:
+            return False
+        if not self.config.viewport_enabled:
+            return False
+
+        result = self.viewport_capture.capture_tick_native_cached_only()
+        if result is None:
+            return False
+
+        if result:
+            self.diagnostics.increment("viewport_frames_written")
+        else:
+            self.diagnostics.increment("viewport_frames_dropped")
+            err = self.viewport_capture.last_error()
+            if err:
+                self.diagnostics.record("warning", "viewport", err)
+        self._sync_viewport_diagnostics()
+        return bool(result)
+
     def get_snapshot(self) -> StreamStatusSnapshot:
         diagnostic_snapshot = self.diagnostics.snapshot()
         return StreamStatusSnapshot(

@@ -213,6 +213,14 @@ class StreamRuntime:
             1,
             self._safe_int(os.environ.get("OMNISCIENT_C4D_MAINTHREAD_ACTION_DRAIN_MAX", "8"), 8),
         )
+        self._continuous_redraw_enabled = (
+            str(os.environ.get("OMNISCIENT_C4D_CONTINUOUS_REDRAW", "1")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        self._direct_native_capture_pump = (
+            str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "1")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
         self._capture_watchdog_lock = threading.Lock()
         self._capture_tick_in_progress = False
         self._capture_tick_started_ts = 0.0
@@ -940,7 +948,38 @@ class StreamRuntime:
 
                 self._monitor_capture_tick_stall()
                 self._recover_stale_main_thread_event()
-                self._post_main_thread_event()
+                if self._use_worker_native_capture():
+                    if self._continuous_redraw_enabled:
+                        self.actions.request_redraw()
+                    # Keep main-thread events flowing so redraw requests and action
+                    # drains are not starved while worker-thread cached capture runs.
+                    self._post_main_thread_event()
+                    capture_started = time.monotonic()
+                    with self._capture_watchdog_lock:
+                        self._capture_tick_in_progress = True
+                        self._capture_tick_started_ts = capture_started
+                        self._capture_tick_last_stall_log_ts = 0.0
+                        self._capture_tick_last_thread_id = threading.get_ident()
+                    try:
+                        self.session.capture_tick_native_cached_only()
+                    finally:
+                        capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
+                        with self._capture_watchdog_lock:
+                            self._capture_tick_in_progress = False
+                            self._capture_tick_started_ts = 0.0
+                            self._capture_tick_last_stall_log_ts = 0.0
+                            self._capture_tick_last_thread_id = None
+                        if (
+                            self._capture_tick_slow_warn_s > 0.0
+                            and capture_elapsed_s >= self._capture_tick_slow_warn_s
+                        ):
+                            logger.warning(
+                                "Worker capture tick was slow (%.1f ms, threshold=%.1f ms).",
+                                capture_elapsed_s * 1000.0,
+                                self._capture_tick_slow_warn_s * 1000.0,
+                            )
+                else:
+                    self._post_main_thread_event()
                 next_deadline += interval
                 if next_deadline <= now:
                     missed = int((now - next_deadline) / interval) + 1
@@ -1413,7 +1452,9 @@ class StreamRuntime:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
 
             try:
-                if self._should_pump_capture():
+                should_pump_capture = self._should_pump_capture()
+                should_capture_on_main = should_pump_capture and (not self._use_worker_native_capture())
+                if should_capture_on_main:
                     capture_started = time.monotonic()
                     with self._capture_watchdog_lock:
                         self._capture_tick_in_progress = True
@@ -1438,6 +1479,8 @@ class StreamRuntime:
                                 capture_elapsed_s * 1000.0,
                                 self._capture_tick_slow_warn_s * 1000.0,
                             )
+                if should_capture_on_main and self._continuous_redraw_enabled:
+                    self.actions.request_redraw()
             except Exception:
                 logger.exception("Stream capture tick failed on main thread")
 
@@ -1495,7 +1538,7 @@ class StreamRuntime:
             thread_id = self._capture_tick_last_thread_id
 
         logger.warning(
-            "Main-thread capture tick appears stalled for %.2f s (warn_after=%.2f s, thread_id=%s).",
+            "Capture tick appears stalled for %.2f s (warn_after=%.2f s, thread_id=%s).",
             elapsed_s,
             warn_after_s,
             thread_id if thread_id is not None else "unknown",
@@ -1522,6 +1565,14 @@ class StreamRuntime:
                 name_by_id.get(thread_id, "unknown"),
                 stack_text,
             )
+
+    def _use_worker_native_capture(self) -> bool:
+        if not self._direct_native_capture_pump:
+            return False
+        try:
+            return bool(self.session.supports_worker_native_capture())
+        except Exception:
+            return False
 
     def _emit_status_logs(self, helper_status: Optional[Dict[str, Any]]) -> None:
         reachable = helper_status is not None
