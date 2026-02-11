@@ -114,9 +114,10 @@ class NativeCaptureBoundary:
         ).strip()
         if enabled is None:
             raw_enabled = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
-            # Native capture stays opt-in by default to avoid loading host-specific
-            # C4D bridge modules through ctypes unintentionally.
-            self._enabled = str(raw_enabled).strip().lower() in _TRUE_STRINGS if raw_enabled is not None else False
+            # Native capture is enabled by default. The bridge is resolved via
+            # RTLD_NOLOAD (safe — only finds already-loaded .xlib modules) so
+            # there is no risk of accidentally loading an incompatible library.
+            self._enabled = str(raw_enabled).strip().lower() not in ("0", "false", "no", "off") if raw_enabled is not None else True
         else:
             self._enabled = bool(enabled)
         self._cdll_loader = cdll_loader or ctypes.CDLL
@@ -576,7 +577,43 @@ class NativeCaptureBoundary:
             if candidate not in paths:
                 paths.append(candidate)
 
+        # Probe the C4D preferences plugins directory.  C4D loads the .xlib
+        # from this location, and RTLD_NOLOAD matches by the real path that
+        # dlopen() originally used.  Without the exact installed path the
+        # RTLD_NOLOAD lookup will fail even though the binary is identical.
+        prefs_plugins_dir = self._detect_prefs_plugins_dir()
+        if prefs_plugins_dir:
+            bridge_subdir = os.path.join(prefs_plugins_dir, "omniscient_c4d_bridge")
+            for candidate in (
+                os.path.join(bridge_subdir, "omniscient_c4d_bridge.xlib"),
+                os.path.join(bridge_subdir, "omniscient_c4d_bridge.xdl64"),
+                os.path.join(bridge_subdir, "omniscient_c4d_bridge.xso64"),
+            ):
+                if candidate not in paths:
+                    paths.append(candidate)
+
         return paths
+
+    @staticmethod
+    def _detect_prefs_plugins_dir() -> str:
+        """Return the C4D preferences plugins directory, or empty string."""
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return ""
+        storage_api = getattr(c4d, "storage", None)
+        if storage_api is None:
+            return ""
+        get_startup_write_path = getattr(storage_api, "GeGetStartupWritePath", None)
+        if not callable(get_startup_write_path):
+            return ""
+        try:
+            startup_write_path = str(get_startup_write_path() or "").strip()
+        except Exception:
+            return ""
+        if not startup_write_path:
+            return ""
+        return os.path.join(startup_write_path, "plugins")
 
     @staticmethod
     def _query_plugin_registration() -> Optional[bool]:

@@ -151,7 +151,7 @@ class ViewportCapture:
         self._adaptive_capture_rate = _env_true("OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE", "0")
         self._adaptive_min_interval_s = _env_float("OMNISCIENT_C4D_MIN_CAPTURE_INTERVAL", 0.0, minimum=0.0)
         self._auto_downscale = _env_true("OMNISCIENT_C4D_AUTO_DOWNSCALE", "1")
-        self._auto_downscale_budget_s = _env_float("OMNISCIENT_C4D_CAPTURE_BUDGET_MS", 45.0, minimum=1.0) / 1000.0
+        self._auto_downscale_budget_s = _env_float("OMNISCIENT_C4D_CAPTURE_BUDGET_MS", 100.0, minimum=1.0) / 1000.0
         self._auto_downscale_factor = _env_float("OMNISCIENT_C4D_AUTO_DOWNSCALE_FACTOR", 0.7, minimum=0.25)
         self._auto_downscale_cooldown_s = _env_float("OMNISCIENT_C4D_AUTO_DOWNSCALE_COOLDOWN", 1.5, minimum=0.0)
         self._auto_downscale_min_short_edge = int(
@@ -171,7 +171,7 @@ class ViewportCapture:
         self._last_auto_downscale_ts = 0.0
         self._last_error: Optional[str] = None
         self._stats = ViewportCaptureStats()
-        self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 120, minimum=1)
+        self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 30, minimum=1)
         self._capture_heartbeat_last = 0
         self._shm_writer = SharedMemoryWriter(shared_memory_path)
         raw_native_capture = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")

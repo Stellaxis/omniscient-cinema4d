@@ -229,7 +229,7 @@ class StreamRuntime:
         self._last_main_event_handled_ts = 0.0
         self._max_stream_short_edge = max(
             0,
-            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAX_SHORT_EDGE", "360"), 360),
+            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAX_SHORT_EDGE", "1280"), 1280),
         )
         try:
             interval = float(os.environ.get("OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL", "0.25"))

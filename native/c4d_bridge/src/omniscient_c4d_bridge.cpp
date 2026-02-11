@@ -977,7 +977,7 @@ cinema::Bool cinema::PluginStart()
 	g_scenehookCacheRequireDrawSerial.store(requireDrawSerialRequested && cacheRefreshProducerEnabled);
 	g_scenehookCacheReuseCount.store(0u);
 	g_scenehookCaptureInProgress.store(false);
-	g_scenehookCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_INTERVAL_MS", 33, 0));
+	g_scenehookCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_INTERVAL_MS", 16, 0));
 	g_scenehookCaptureIdleMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CAPTURE_IDLE_MS", 1000, 0));
 	g_scenehookLastCacheAttemptTickMs.store(0);
 	g_captureRequestWidth.store(0);
