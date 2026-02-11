@@ -23,8 +23,6 @@ PLUGIN_ID = 1063004
 OMNISCIENT_SCENE_CONTROL_TAG_ID = 1063027;
 OMNI_FILE_LOADER_ID = 1063022
 OMNISCIENT_MESSAGE_ID = 1063029
-OMNISCIENT_STREAM_COMMAND_ID = 1063032
-OMNISCIENT_STREAM_PAUSE_COMMAND_ID = 1063033
 OMNISCIENT_STREAM_PANEL_COMMAND_ID = 1063034
 
 
@@ -421,72 +419,6 @@ class OmniFileLoader(c4d.plugins.SceneLoaderData):
         return c4d.FILEERROR_NONE
 
 
-class OmniscientStreamCommand(c4d.plugins.CommandData):
-    def Execute(self, doc):
-        runtime = get_stream_runtime()
-        if runtime.is_running():
-            ok = runtime.stop_stream()
-            if ok:
-                open_stream_panel()
-            else:
-                c4d.gui.MessageDialog("Omniscient stream stop reported an error. Check the console logs.")
-            return True
-
-        session_id = os.environ.get("OMNISCIENT_SESSION_ID")
-        if not session_id:
-            session_id = "c4d-{0}".format(int(time.time()))
-            os.environ["OMNISCIENT_SESSION_ID"] = session_id
-
-        signaling_url = os.environ.get("OMNISCIENT_SIGNALING_URL")
-        ok = runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
-        if ok:
-            open_stream_panel()
-        else:
-            snapshot = runtime.get_diagnostics_snapshot()
-            session = snapshot.get("session", {})
-            diagnostics = snapshot.get("diagnostics", {})
-            last_error = (
-                session.get("last_error")
-                or diagnostics.get("last_error")
-                or "Unknown startup error (check C4D console)."
-            )
-            helper_executable = runtime.helper_process.config.executable_path
-            signaling_hint = signaling_url or runtime.session.config.signaling_url or "(default)"
-
-            c4d.gui.MessageDialog(
-                "Failed to start Omniscient stream.\n\n"
-                "Error: {0}\n"
-                "Helper executable: {1}\n"
-                "Signaling URL: {2}\n\n"
-                "Set OMNISCIENT_HELPER_BIN or OMNISCIENT_HELPER_DIR if auto-discovery is unavailable.".format(
-                    last_error,
-                    helper_executable,
-                    signaling_hint,
-                )
-            )
-        return True
-
-
-class OmniscientStreamPauseCommand(c4d.plugins.CommandData):
-    def Execute(self, doc):
-        runtime = get_stream_runtime()
-        if not runtime.is_running():
-            c4d.gui.MessageDialog("Omniscient stream is not running.")
-            return True
-
-        if runtime.session.status.phase == SessionPhase.PAUSED:
-            ok = runtime.resume_stream()
-            c4d.gui.MessageDialog(
-                "Omniscient stream resumed." if ok else "Failed to resume Omniscient stream."
-            )
-        else:
-            ok = runtime.pause_stream()
-            c4d.gui.MessageDialog(
-                "Omniscient stream paused." if ok else "Failed to pause Omniscient stream."
-            )
-        return True
-
-
 class OmniscientStreamPanelCommand(c4d.plugins.CommandData):
     def Execute(self, doc):
         open_stream_panel()
@@ -519,25 +451,6 @@ def main():
             help="Import files with the Omniscient Importer.",
             dat=OmniscientImporterPlugin()):
         raise RuntimeError("Failed to register Omniscient Importer plugin.")
-
-    # Register stream start/stop command
-    if not c4d.plugins.RegisterCommandPlugin(
-            id=OMNISCIENT_STREAM_COMMAND_ID,
-            str="Omniscient Stream Toggle",
-            info=0,
-            icon=icon_bitmap,
-            help="Start/stop Omniscient iOS remote streaming.",
-            dat=OmniscientStreamCommand()):
-        print("Failed to register Omniscient Stream Toggle command plugin.")
-
-    if not c4d.plugins.RegisterCommandPlugin(
-            id=OMNISCIENT_STREAM_PAUSE_COMMAND_ID,
-            str="Omniscient Stream Pause/Resume",
-            info=0,
-            icon=icon_bitmap,
-            help="Pause or resume Omniscient iOS remote streaming.",
-            dat=OmniscientStreamPauseCommand()):
-        print("Failed to register Omniscient Stream Pause/Resume command plugin.")
 
     if not c4d.plugins.RegisterCommandPlugin(
             id=OMNISCIENT_STREAM_PANEL_COMMAND_ID,
