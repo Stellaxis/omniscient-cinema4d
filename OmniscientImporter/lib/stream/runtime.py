@@ -360,6 +360,7 @@ class StreamRuntime:
         )
         for msg_type in handled_types:
             self.router.register_handler(msg_type, self._dispatch_action)
+        self.router.register_handler("goodbye", self._handle_goodbye)
 
     def _dispatch_action(self, payload: Dict[str, Any]) -> None:
         msg_type = str(payload.get("type", "")).strip()
@@ -379,6 +380,14 @@ class StreamRuntime:
             response = self.helper_control.request_keyframe(timeout_s=1.0)
             if not response or not response.success:
                 self.diagnostics.increment("keyframe_request_failures")
+
+    def _handle_goodbye(self, payload: Dict[str, Any]) -> None:
+        """iOS navigated away or disconnected.  Immediately restart the
+        session (keeping pairing/signaling alive) so the QR code becomes
+        active again without waiting for WebRTC timeout detection."""
+        logger.info("Received goodbye from iOS; triggering immediate session recovery")
+        self.diagnostics.record("info", "runtime", "iOS goodbye received")
+        self._request_session_recovery("ios_goodbye", immediate=True)
 
     def _apply_stream_config(self, payload: Dict[str, Any]) -> None:
         current = self.session.config
