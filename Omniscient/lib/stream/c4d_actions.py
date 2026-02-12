@@ -52,6 +52,13 @@ class MainThreadActionQueue:
         with self._lock:
             return not self._queue.empty()
 
+    def size(self) -> int:
+        with self._lock:
+            try:
+                return int(self._queue.qsize())
+            except Exception:
+                return 0
+
 
 class C4DActions:
     """Dispatcher for C4D scene actions coming from remote control."""

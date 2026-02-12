@@ -155,6 +155,14 @@ class StreamRuntime:
         self._last_timeline_snapshot_ts = 0.0
         self._last_latency_report_ts = 0.0
         self._last_latency_log_ts = 0.0
+        self._last_native_perf_log_ts = 0.0
+        self._last_native_perf_copy_bytes = 0
+        self._last_mainthread_perf_log_ts = 0.0
+        self._last_mainthread_actions_applied = 0
+        self._last_mainthread_backlog_reposts = 0
+        self._last_mainthread_event_posts = 0
+        self._last_mainthread_event_handles = 0
+        self._stale_main_event_consecutive = 0
         self._last_control_udp_rx_ts = 0.0
         self._clock_sync_samples_ms: Deque[float] = deque(maxlen=120)
 
@@ -191,6 +199,12 @@ class StreamRuntime:
         self._latency_report_interval_s = self._env_float(
             "OMNISCIENT_C4D_LATENCY_REPORT_INTERVAL", 2.0, min_value=0.2
         )
+        self._native_perf_log_interval_s = self._env_float(
+            "OMNISCIENT_C4D_NATIVE_PERF_LOG_INTERVAL", 5.0, min_value=0.5
+        )
+        self._mainthread_perf_log_interval_s = self._env_float(
+            "OMNISCIENT_C4D_MAINTHREAD_PERF_LOG_INTERVAL", 5.0, min_value=0.5
+        )
         self._capture_tick_slow_warn_s = self._env_float(
             "OMNISCIENT_C4D_CAPTURE_TICK_SLOW_WARN_S", 0.35, min_value=0.0
         )
@@ -211,12 +225,41 @@ class StreamRuntime:
         )
         self._main_thread_action_drain_max = max(
             1,
-            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAINTHREAD_ACTION_DRAIN_MAX", "8"), 8),
+            self._safe_int(os.environ.get("OMNISCIENT_C4D_MAINTHREAD_ACTION_DRAIN_MAX", "16"), 16),
         )
         self._continuous_redraw_enabled = (
             str(os.environ.get("OMNISCIENT_C4D_CONTINUOUS_REDRAW", "1")).strip().lower()
             in ("1", "true", "yes", "on")
         )
+        self._debug_perf_logs_enabled = (
+            str(os.environ.get("OMNISCIENT_C4D_DEBUG_PERF_LOGS", "0")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        # Performance profile toggle:
+        # - "ab"/"ab60": enforce high-FPS floor for controlled perf A/B runs.
+        # - "production"/"prod": allow graceful degradation defaults.
+        perf_profile = str(os.environ.get("OMNISCIENT_C4D_PERF_PROFILE", "production")).strip().lower()
+        if perf_profile in ("production", "prod"):
+            self._perf_profile = "production"
+            profile_floor_default = 30
+            profile_adaptive_capture_default = True
+        else:
+            self._perf_profile = "ab"
+            profile_floor_default = 60
+            profile_adaptive_capture_default = False
+
+        # Allow explicit override while providing profile-appropriate defaults.
+        self._target_fps_floor = max(
+            1,
+            self._safe_int(
+                os.environ.get("OMNISCIENT_C4D_TARGET_FPS_FLOOR", str(profile_floor_default)),
+                profile_floor_default,
+            ),
+        )
+        if "OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE" not in os.environ:
+            os.environ["OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE"] = (
+                "1" if profile_adaptive_capture_default else "0"
+            )
         self._direct_native_capture_pump = (
             str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "1")).strip().lower()
             in ("1", "true", "yes", "on")
@@ -298,6 +341,7 @@ class StreamRuntime:
                 self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30")))
             except (TypeError, ValueError):
                 self.session.config.target_fps = 30
+        self.session.config.target_fps = max(int(self._target_fps_floor), int(self.session.config.target_fps))
         self.actions.set_target_fps(self.session.config.target_fps)
 
         if "OMNISCIENT_C4D_VIEWPORT_ENABLED" in os.environ:
@@ -397,7 +441,11 @@ class StreamRuntime:
         aspect = self._parse_aspect_ratio(payload.get("aspectRatio", payload.get("aspect_ratio")))
         fps_value = payload.get("fps", payload.get("target_fps", payload.get("targetFps")))
         if fps_value is not None:
-            cfg.target_fps = max(1, min(self._safe_int(fps_value, cfg.target_fps), 120))
+            cfg.target_fps = max(
+                int(self._target_fps_floor),
+                min(self._safe_int(fps_value, cfg.target_fps), 120),
+            )
+        cfg.target_fps = max(int(self._target_fps_floor), int(cfg.target_fps))
 
         telemetry_toggle = self._parse_bool(
             payload.get("latency_telemetry_enabled", payload.get("latencyTelemetryEnabled"))
@@ -748,6 +796,13 @@ class StreamRuntime:
             self._next_recovery_allowed_ts = 0.0
             self._last_recovery_reason = ""
             self._reset_health_tracking()
+            self._last_native_perf_log_ts = 0.0
+            self._last_native_perf_copy_bytes = 0
+            self._last_mainthread_perf_log_ts = time.monotonic()
+            self._last_mainthread_actions_applied = self.diagnostics.get_counter("main_thread_actions_applied")
+            self._last_mainthread_backlog_reposts = self.diagnostics.get_counter("main_thread_backlog_reposts")
+            self._last_mainthread_event_posts = self.diagnostics.get_counter("main_thread_event_posts")
+            self._last_mainthread_event_handles = self.diagnostics.get_counter("main_thread_event_handles")
             self._post_main_thread_event()
 
             self.diagnostics.record("info", "runtime", "Stream runtime started")
@@ -1066,6 +1121,7 @@ class StreamRuntime:
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
         self._webrtc_connected_once = False
+        self._stale_main_event_consecutive = 0
         self._last_reconnect_request_ts = 0.0
         self._last_control_udp_rx_ts = 0.0
         self._clock_sync_samples_ms.clear()
@@ -1456,6 +1512,7 @@ class StreamRuntime:
             import c4d  # type: ignore
 
             c4d.SpecialEventAdd(OMNISCIENT_STREAM_EVENT_ID)
+            self.diagnostics.increment("main_thread_event_posts")
         except Exception:
             with self._event_state_lock:
                 self._event_state.clear_pending()
@@ -1467,11 +1524,15 @@ class StreamRuntime:
         if not should_handle:
             return
 
+        self.diagnostics.increment("main_thread_event_handles")
         try:
             self._last_main_event_handled_ts = now
             applied = self.actions.action_queue.drain(max_items=int(self._main_thread_action_drain_max))
             if applied:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
+            if self.actions.action_queue.has_items():
+                self.diagnostics.increment("main_thread_backlog_reposts")
+                self._post_main_thread_event()
 
             try:
                 if self.actions.flush_redraw():
@@ -1531,12 +1592,28 @@ class StreamRuntime:
                 self._event_state.clear_pending()
                 should_repost = True
         if not should_repost:
+            self._stale_main_event_consecutive = 0
             return
+        self._stale_main_event_consecutive = int(self._stale_main_event_consecutive) + 1
+        queue_depth = 0
+        try:
+            queue_depth = int(self.actions.action_queue.size())
+        except Exception:
+            queue_depth = 0
+        event_posts = int(self.diagnostics.get_counter("main_thread_event_posts"))
+        event_handles = int(self.diagnostics.get_counter("main_thread_event_handles"))
         self.diagnostics.increment("main_thread_event_stale_reposts")
-        logger.warning(
-            "Main-thread event watchdog: reposting stale event after %.2fs pending.",
-            pending_age,
-        )
+        if self._stale_main_event_consecutive >= 2:
+            logger.warning(
+                "Main-thread event watchdog: reposting stale event after %.2fs pending "
+                "(queue_depth=%d posts=%d handles=%d delta=%d consecutive=%d).",
+                pending_age,
+                queue_depth,
+                event_posts,
+                event_handles,
+                max(0, event_posts - event_handles),
+                int(self._stale_main_event_consecutive),
+            )
         self._post_main_thread_event()
 
     def _monitor_capture_tick_stall(self) -> None:
@@ -1610,6 +1687,7 @@ class StreamRuntime:
         renderdocument_fallback: Optional[bool] = None
         native_last_rc: Optional[int] = None
         native_last_error: Optional[str] = None
+        native_perf_counters: Optional[Dict[str, Any]] = None
         try:
             viewport_snapshot = self.session.viewport_capture.snapshot()
             viewport_source = str(viewport_snapshot.get("last_color_source", "none"))
@@ -1642,6 +1720,9 @@ class StreamRuntime:
                 native_last_rc = None if rc is None else int(rc)
                 err = native_snapshot.get("last_error")
                 native_last_error = None if err is None else str(err)
+                perf = native_snapshot.get("perf_counters")
+                if isinstance(perf, dict):
+                    native_perf_counters = perf
             fallback = viewport_snapshot.get("renderdocument_fallback")
             if fallback is not None:
                 renderdocument_fallback = bool(fallback)
@@ -1657,6 +1738,143 @@ class StreamRuntime:
             renderdocument_fallback = None
             native_last_rc = None
             native_last_error = None
+            native_perf_counters = None
+
+        if isinstance(native_perf_counters, dict):
+            def _metric_int(key: str) -> int:
+                try:
+                    return int(native_perf_counters.get(key, 0) or 0)
+                except Exception:
+                    return 0
+
+            cache_copy_attempts = _metric_int("cache_copy_attempts")
+            cache_copy_hits = _metric_int("cache_copy_hits")
+            cache_copy_misses = _metric_int("cache_copy_misses")
+            cache_copy_bytes = _metric_int("cache_copy_bytes")
+            cache_copy_ns_total = _metric_int("cache_copy_ns_total")
+            cache_presence_checks = _metric_int("cache_presence_checks")
+            cache_presence_hits = _metric_int("cache_presence_hits")
+            cache_publish_updates = _metric_int("cache_publish_updates")
+            cache_publish_bytes = _metric_int("cache_publish_bytes")
+            cache_mutex_lock_acquires = _metric_int("cache_mutex_lock_acquires")
+            cache_mutex_wait_ns_total = _metric_int("cache_mutex_wait_ns_total")
+            cache_mutex_hold_ns_total = _metric_int("cache_mutex_hold_ns_total")
+
+            self.diagnostics.set_counter("native_cache_copy_attempts", cache_copy_attempts)
+            self.diagnostics.set_counter("native_cache_copy_hits", cache_copy_hits)
+            self.diagnostics.set_counter("native_cache_copy_misses", cache_copy_misses)
+            self.diagnostics.set_counter("native_cache_copy_bytes", cache_copy_bytes)
+            self.diagnostics.set_counter("native_cache_presence_checks", cache_presence_checks)
+            self.diagnostics.set_counter("native_cache_presence_hits", cache_presence_hits)
+            self.diagnostics.set_counter("native_cache_publish_updates", cache_publish_updates)
+            self.diagnostics.set_counter("native_cache_publish_bytes", cache_publish_bytes)
+            self.diagnostics.set_counter("native_cache_mutex_lock_acquires", cache_mutex_lock_acquires)
+
+            copy_ms_avg = (
+                (float(cache_copy_ns_total) / 1_000_000.0) / float(cache_copy_hits)
+                if cache_copy_hits > 0
+                else 0.0
+            )
+            copy_hit_rate = (
+                float(cache_copy_hits) / float(cache_copy_attempts)
+                if cache_copy_attempts > 0
+                else 0.0
+            )
+            presence_hit_rate = (
+                float(cache_presence_hits) / float(cache_presence_checks)
+                if cache_presence_checks > 0
+                else 0.0
+            )
+            mutex_wait_us_avg = (
+                (float(cache_mutex_wait_ns_total) / 1000.0) / float(cache_mutex_lock_acquires)
+                if cache_mutex_lock_acquires > 0
+                else 0.0
+            )
+            mutex_hold_us_avg = (
+                (float(cache_mutex_hold_ns_total) / 1000.0) / float(cache_mutex_lock_acquires)
+                if cache_mutex_lock_acquires > 0
+                else 0.0
+            )
+
+            self.diagnostics.set_gauge("native_cache_copy_ms_avg", copy_ms_avg)
+            self.diagnostics.set_gauge("native_cache_copy_hit_rate", copy_hit_rate)
+            self.diagnostics.set_gauge("native_cache_presence_hit_rate", presence_hit_rate)
+            self.diagnostics.set_gauge("native_cache_mutex_wait_us_avg", mutex_wait_us_avg)
+            self.diagnostics.set_gauge("native_cache_mutex_hold_us_avg", mutex_hold_us_avg)
+
+            now = time.monotonic()
+            if (
+                (now - self._last_native_perf_log_ts) >= self._native_perf_log_interval_s
+                and (cache_copy_attempts > 0 or cache_presence_checks > 0 or cache_publish_updates > 0)
+            ):
+                elapsed_s = (
+                    max(0.0, now - self._last_native_perf_log_ts)
+                    if self._last_native_perf_log_ts > 0.0
+                    else 0.0
+                )
+                delta_bytes = int(cache_copy_bytes) - int(self._last_native_perf_copy_bytes)
+                if delta_bytes < 0:
+                    delta_bytes = 0
+                copy_mb_s = (
+                    (float(delta_bytes) / 1_000_000.0) / elapsed_s
+                    if elapsed_s > 1e-6
+                    else 0.0
+                )
+                self._last_native_perf_log_ts = now
+                self._last_native_perf_copy_bytes = int(cache_copy_bytes)
+                if self._debug_perf_logs_enabled:
+                    logger.info(
+                        "Omniscient native cache: copy a/h/m=%d/%d/%d hit=%.2f avg=%.3fms "
+                        "bw=%.1fMB/s presence h/c=%d/%d (%.2f) publish=%d mutex wait/hold=%.1f/%.1fus",
+                        cache_copy_attempts,
+                        cache_copy_hits,
+                        cache_copy_misses,
+                        copy_hit_rate,
+                        copy_ms_avg,
+                        copy_mb_s,
+                        cache_presence_hits,
+                        cache_presence_checks,
+                        presence_hit_rate,
+                        cache_publish_updates,
+                        mutex_wait_us_avg,
+                        mutex_hold_us_avg,
+                    )
+
+        now_mainthread = time.monotonic()
+        if (now_mainthread - self._last_mainthread_perf_log_ts) >= self._mainthread_perf_log_interval_s:
+            current_actions = self.diagnostics.get_counter("main_thread_actions_applied")
+            current_reposts = self.diagnostics.get_counter("main_thread_backlog_reposts")
+            current_event_posts = self.diagnostics.get_counter("main_thread_event_posts")
+            current_event_handles = self.diagnostics.get_counter("main_thread_event_handles")
+            delta_actions = max(0, int(current_actions) - int(self._last_mainthread_actions_applied))
+            delta_reposts = max(0, int(current_reposts) - int(self._last_mainthread_backlog_reposts))
+            delta_posts = max(0, int(current_event_posts) - int(self._last_mainthread_event_posts))
+            delta_handles = max(0, int(current_event_handles) - int(self._last_mainthread_event_handles))
+            elapsed_s = max(1e-6, now_mainthread - self._last_mainthread_perf_log_ts)
+            actions_per_s = float(delta_actions) / elapsed_s
+            reposts_per_s = float(delta_reposts) / elapsed_s
+            posts_per_s = float(delta_posts) / elapsed_s
+            handles_per_s = float(delta_handles) / elapsed_s
+            self._last_mainthread_perf_log_ts = now_mainthread
+            self._last_mainthread_actions_applied = int(current_actions)
+            self._last_mainthread_backlog_reposts = int(current_reposts)
+            self._last_mainthread_event_posts = int(current_event_posts)
+            self._last_mainthread_event_handles = int(current_event_handles)
+            if self._debug_perf_logs_enabled:
+                logger.info(
+                    "Omniscient main-thread: actions +%d (%.1f/s) backlog_reposts +%d (%.2f/s) "
+                    "events p/h=+%d/+%d (%.2f/%.2f/s) delta=%d drain_max=%d",
+                    delta_actions,
+                    actions_per_s,
+                    delta_reposts,
+                    reposts_per_s,
+                    delta_posts,
+                    delta_handles,
+                    posts_per_s,
+                    handles_per_s,
+                    max(0, delta_posts - delta_handles),
+                    int(self._main_thread_action_drain_max),
+                )
         payload = {
             "phase": self.session.status.phase.value,
             "helper_running": self.session.status.helper_running,
