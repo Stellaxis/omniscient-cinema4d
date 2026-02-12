@@ -1473,6 +1473,12 @@ class StreamRuntime:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
 
             try:
+                if self.actions.flush_redraw():
+                    self.diagnostics.increment("main_thread_event_add_calls")
+            except Exception:
+                logger.exception("Flushing redraw request failed on main thread")
+
+            try:
                 should_pump_capture = self._should_pump_capture()
                 should_capture_on_main = should_pump_capture and (not self._use_worker_native_capture())
                 if should_capture_on_main:
@@ -1504,12 +1510,6 @@ class StreamRuntime:
                     self.actions.request_redraw()
             except Exception:
                 logger.exception("Stream capture tick failed on main thread")
-
-            try:
-                if self.actions.flush_redraw():
-                    self.diagnostics.increment("main_thread_event_add_calls")
-            except Exception:
-                logger.exception("Flushing redraw request failed on main thread")
 
             self._refresh_status_ui()
         finally:
