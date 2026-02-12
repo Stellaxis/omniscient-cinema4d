@@ -653,6 +653,11 @@ class C4DActions:
                 dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
             else:
                 dt = now_mono - self._last_cam_fps_ts
+                # Large gap means disconnect/reconnect (or long pause).
+                # Reset orbit state so it re-reads the current camera
+                # position — the user may have moved the camera in C4D.
+                if dt > 1.0:
+                    self._reset_orbit_state()
             self._last_cam_fps_ts = now_mono
             dt = max(0.0, min(dt, 0.1))
             # viewportInputMode is sticky: if the client sends it once on
