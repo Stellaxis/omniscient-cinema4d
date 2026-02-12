@@ -535,7 +535,7 @@ class C4DActions:
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
                     self._ar_cam_pos = new_off
-                    self._reset_orbit_state()
+                    self._invalidate_orbit()
                     self._request_redraw()
                     return ActionResult(True, "Applied cam_motion (additive yaw)")
 
@@ -545,7 +545,7 @@ class C4DActions:
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
-            self._reset_orbit_state()
+            self._invalidate_orbit()
             self._request_redraw()
             return ActionResult(True, "Applied cam_motion (simple)")
 
@@ -701,12 +701,15 @@ class C4DActions:
             fallback_dist = self._orbit_default_target_distance
         _set_pivot(pos + forward * fallback_dist, "fallback")
 
-    def _reset_orbit_state(self) -> None:
-        """Clear orbit state so it re-initializes on next touch cam_fps."""
+    def _invalidate_orbit(self) -> None:
+        """Invalidate orbit state so it re-initializes on next touch/joystick."""
         self._orbit_pivot = None
         self._orbit_distance = self._orbit_default_target_distance
         self._orbit_rot = None
-        # Also reset AR state so it re-captures the base pose on reconnect.
+
+    def _reset_orbit_state(self) -> None:
+        """Clear orbit AND AR state (used on reconnect / mode switch)."""
+        self._invalidate_orbit()
         self._ar_base_yaw = None
         self._ar_cam_pos = None
         self._ar_last_origin_id = None
