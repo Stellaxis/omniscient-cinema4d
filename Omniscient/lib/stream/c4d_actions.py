@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable, Dict, Optional, Tuple
 
+try:
+    import c4d  # type: ignore
+except ImportError:
+    c4d = None  # type: ignore[assignment]
+
 _log = logging.getLogger("stream.c4d_actions")
 
 
@@ -107,6 +112,11 @@ class C4DActions:
         # Local dt tracking (like Blender) — more accurate than remote dt
         # because coalescing can merge multiple messages into one apply.
         self._last_cam_fps_ts = 0.0
+        # Per-frame lookup caches — avoid repeated scene queries at 30-60 Hz.
+        self._cached_camera: Optional[Any] = None
+        self._cached_camera_ts = 0.0
+        self._cached_units_value = 100.0
+        self._cached_units_ts = 0.0
         # AR camera (cam_pose) state — matches Blender's camera_pose_state.
         self._ar_base_yaw = None       # C4D camera heading when AR started
         self._ar_cam_pos = None        # Tracked position (stale mg.off workaround)
@@ -168,9 +178,7 @@ class C4DActions:
 
     @staticmethod
     def _matrix_from_simd_dict(matrix_payload: Dict[str, Any]) -> Optional[Any]:
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             return None
 
         c0 = C4DActions._extract_col(matrix_payload, "col0")
@@ -190,16 +198,19 @@ class C4DActions:
     @staticmethod
     def _active_doc():
         try:
-            import c4d  # type: ignore
             return c4d.documents.GetActiveDocument()
         except Exception:
             return None
 
-    @staticmethod
-    def _doc_units_per_meter(doc) -> float:
-        """Return document-units-per-meter so movement matches Blender's 1 unit = 1 m."""
+    def _doc_units_per_meter(self, doc) -> float:
+        """Return document-units-per-meter so movement matches Blender's 1 unit = 1 m.
+
+        Cached for 5 s — document unit settings rarely change mid-session.
+        """
+        now = time.monotonic()
+        if (now - self._cached_units_ts) < 5.0:
+            return self._cached_units_value
         try:
-            import c4d  # type: ignore
             if doc is None:
                 return 100.0
             us = doc[c4d.DOCUMENT_DOCUNIT]
@@ -215,14 +226,14 @@ class C4DActions:
                 c4d.DOCUMENT_UNIT_NM: 1e-9,
             }
             meters_per_unit = scale * _base.get(unit, 0.01)
-            if meters_per_unit > 0:
-                return 1.0 / meters_per_unit
-            return 100.0
+            result = (1.0 / meters_per_unit) if meters_per_unit > 0 else 100.0
+            self._cached_units_value = result
+            self._cached_units_ts = now
+            return result
         except Exception:
             return 100.0
 
-    @staticmethod
-    def _find_camera(doc) -> Optional[Any]:
+    def _find_camera(self, doc) -> Optional[Any]:
         """Return the camera that actually drives the active viewport.
 
         Uses ``BaseDraw.HasCameraLink()`` to distinguish between the
@@ -230,15 +241,26 @@ class C4DActions:
         itself resolves which camera object controls the viewport.
         Falls back to named Omniscient cameras or a scene walk only if
         the viewport query fails.
+
+        Cached for 0.25 s — the active camera almost never changes during
+        streaming, and the full fallback path walks the scene tree.
         """
         if doc is None:
             return None
-        try:
-            import c4d  # type: ignore
-        except Exception:
-            return None
+
+        now = time.monotonic()
+        cached = self._cached_camera
+        if cached is not None and (now - self._cached_camera_ts) < 0.25:
+            # Quick liveness check — C4D objects can become invalid.
+            try:
+                is_alive = getattr(cached, "IsAlive", None)
+                if is_alive is None or is_alive():
+                    return cached
+            except Exception:
+                pass
 
         # 1. Ask the viewport which camera is currently active.
+        result = None
         bd = doc.GetActiveBaseDraw()
         if bd is not None:
             try:
@@ -246,40 +268,48 @@ class C4DActions:
                 if callable(has_link) and has_link():
                     scene_cam = bd.GetSceneCamera(doc)
                     if scene_cam:
-                        return scene_cam
-                # No scene camera linked → use the editor camera.
-                editor_cam = bd.GetEditorCamera()
-                if editor_cam:
-                    return editor_cam
+                        result = scene_cam
+                if result is None:
+                    # No scene camera linked → use the editor camera.
+                    editor_cam = bd.GetEditorCamera()
+                    if editor_cam:
+                        result = editor_cam
             except Exception:
                 pass
 
         # 2. Fallback: named Omniscient cameras.
-        preferred_names = ("Camera_Omni", "OmniscientCamera", "Omniscient Camera")
-        for name in preferred_names:
-            obj = doc.SearchObject(name)
-            if obj and obj.CheckType(c4d.Ocamera):
-                return obj
+        if result is None:
+            preferred_names = ("Camera_Omni", "OmniscientCamera", "Omniscient Camera")
+            for name in preferred_names:
+                obj = doc.SearchObject(name)
+                if obj and obj.CheckType(c4d.Ocamera):
+                    result = obj
+                    break
 
         # 3. Fallback: any scene camera on the render BaseDraw.
-        rbd = doc.GetRenderBaseDraw()
-        if rbd is not None:
-            scene_cam = rbd.GetSceneCamera(doc)
-            if scene_cam and scene_cam.CheckType(c4d.Ocamera):
-                return scene_cam
+        if result is None:
+            rbd = doc.GetRenderBaseDraw()
+            if rbd is not None:
+                scene_cam = rbd.GetSceneCamera(doc)
+                if scene_cam and scene_cam.CheckType(c4d.Ocamera):
+                    result = scene_cam
 
         # 4. Last resort: walk the scene for any camera object.
-        def walk(node):
-            while node:
-                if node.CheckType(c4d.Ocamera):
-                    return node
-                child = walk(node.GetDown())
-                if child:
-                    return child
-                node = node.GetNext()
-            return None
+        if result is None:
+            def walk(node):
+                while node:
+                    if node.CheckType(c4d.Ocamera):
+                        return node
+                    child = walk(node.GetDown())
+                    if child:
+                        return child
+                    node = node.GetNext()
+                return None
+            result = walk(doc.GetFirstObject())
 
-        return walk(doc.GetFirstObject())
+        self._cached_camera = result
+        self._cached_camera_ts = now
+        return result
 
     def _emit_state(self, msg_type: str, payload: Dict[str, Any]) -> None:
         if self.state_callback:
@@ -353,9 +383,7 @@ class C4DActions:
             with self._redraw_lock:
                 self._redraw_pending = False
             return False
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             with self._redraw_lock:
                 self._redraw_pending = False
             return False
@@ -402,9 +430,7 @@ class C4DActions:
             return 0, 0
 
     def _set_document_frame(self, doc: Any, frame: int, fps: int) -> int:
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             return int(frame)
 
         start, end = self._timeline_bounds(doc, fps)
@@ -427,9 +453,7 @@ class C4DActions:
 
     @staticmethod
     def _set_timeline_playback(doc: Any, playing: bool, forward: bool = True) -> bool:
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             return False
 
         run_animation = getattr(c4d.documents, "RunAnimation", None)
@@ -482,9 +506,7 @@ class C4DActions:
         - Per-message deltaTranslation in world space
         """
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
-            try:
-                import c4d  # type: ignore
-            except Exception:
+            if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
@@ -640,9 +662,7 @@ class C4DActions:
         authoritative viewport orientation when available, falling back to
         the camera object's own ``GetMg()``.
         """
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             return
 
         # Prefer BaseView.GetMg() — always reflects the actual viewport
@@ -788,9 +808,7 @@ class C4DActions:
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
-            try:
-                import c4d  # type: ignore
-            except Exception:
+            if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
@@ -1100,9 +1118,7 @@ class C4DActions:
 
         Applies ``C @ M @ C`` where ``C = diag(1, 1, -1)`` (negate Z).
         """
-        try:
-            import c4d  # type: ignore
-        except Exception:
+        if c4d is None:
             return m
         r = c4d.Matrix()
         r.v1 = c4d.Vector(m.v1.x, m.v1.y, -m.v1.z)
@@ -1114,9 +1130,7 @@ class C4DActions:
         action = str(payload.get("action", "")).strip().lower()
 
         def _apply() -> ActionResult:
-            try:
-                import c4d  # type: ignore
-            except Exception:
+            if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
@@ -1165,9 +1179,7 @@ class C4DActions:
 
     def _handle_viewport_mode(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply() -> ActionResult:
-            try:
-                import c4d  # type: ignore
-            except Exception:
+            if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
@@ -1201,9 +1213,7 @@ class C4DActions:
         self._current_focal_mm = mm
 
         def _apply() -> ActionResult:
-            try:
-                import c4d  # type: ignore
-            except Exception:
+            if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
