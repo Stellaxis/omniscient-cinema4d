@@ -46,7 +46,7 @@ class DefaultPolicyTests(unittest.TestCase):
         try:
             runtime = StreamRuntime()
             capture = ViewportCapture()
-            self.assertEqual(runtime._max_stream_short_edge, 360)
+            self.assertEqual(runtime._max_stream_short_edge, 1280)
             self.assertTrue(capture._auto_downscale)
             self.assertAlmostEqual(capture._auto_downscale_factor, 0.7)
             self.assertEqual(capture._auto_downscale_min_short_edge, 180)
@@ -65,7 +65,7 @@ class DefaultPolicyTests(unittest.TestCase):
         with open(readme_path, "r", encoding="utf-8") as handle:
             content = handle.read()
 
-        self.assertIn("`OMNISCIENT_C4D_MAX_SHORT_EDGE`: cap requested stream size by short edge (default `360`", content)
+        self.assertIn("`OMNISCIENT_C4D_MAX_SHORT_EDGE`: cap requested stream size by short edge (default `1280`", content)
         self.assertIn("`OMNISCIENT_C4D_AUTO_DOWNSCALE`: `1` by default.", content)
         self.assertIn("`OMNISCIENT_C4D_AUTO_DOWNSCALE_FACTOR`: multiplicative downscale step (default `0.7`).", content)
         self.assertIn(
@@ -214,11 +214,14 @@ class ViewportRenderFlagTests(unittest.TestCase):
     def test_render_document_falls_back_when_preview_call_fails(self):
         key_preview = "OMNISCIENT_C4D_RENDER_PREVIEW"
         key_fallback = "OMNISCIENT_C4D_PREVIEW_FALLBACK"
+        key_native = "OMNISCIENT_C4D_NATIVE_CAPTURE"
         old_preview = os.environ.get(key_preview)
         old_fallback = os.environ.get(key_fallback)
+        old_native = os.environ.get(key_native)
         try:
             os.environ[key_preview] = "1"
             os.environ[key_fallback] = "1"
+            os.environ[key_native] = "0"
             capture = ViewportCapture()
 
             class _RenderData:
@@ -276,15 +279,22 @@ class ViewportRenderFlagTests(unittest.TestCase):
                 os.environ.pop(key_fallback, None)
             else:
                 os.environ[key_fallback] = old_fallback
+            if old_native is None:
+                os.environ.pop(key_native, None)
+            else:
+                os.environ[key_native] = old_native
 
     def test_render_document_promotes_to_preview_when_non_preview_is_black(self):
         key_preview = "OMNISCIENT_C4D_RENDER_PREVIEW"
         key_fallback = "OMNISCIENT_C4D_PREVIEW_FALLBACK"
+        key_native = "OMNISCIENT_C4D_NATIVE_CAPTURE"
         old_preview = os.environ.get(key_preview)
         old_fallback = os.environ.get(key_fallback)
+        old_native = os.environ.get(key_native)
         try:
             os.environ[key_preview] = "0"
             os.environ[key_fallback] = "1"
+            os.environ[key_native] = "0"
             capture = ViewportCapture()
 
             class _RenderData:
@@ -348,6 +358,10 @@ class ViewportRenderFlagTests(unittest.TestCase):
                 os.environ.pop(key_fallback, None)
             else:
                 os.environ[key_fallback] = old_fallback
+            if old_native is None:
+                os.environ.pop(key_native, None)
+            else:
+                os.environ[key_native] = old_native
 
     def test_render_data_prefers_getdatainstance_without_legacy_fallback(self):
         key = "OMNISCIENT_C4D_RENDERDATA_GETDATA_LEGACY"

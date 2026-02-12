@@ -16,7 +16,7 @@ from stream.viewport_capture import ViewportCapture
 
 
 class NativeBoundaryTests(unittest.TestCase):
-    def test_native_boundary_default_is_disabled_even_when_library_exists(self):
+    def test_native_boundary_default_is_enabled_when_env_var_unset(self):
         key = "OMNISCIENT_C4D_NATIVE_CAPTURE"
         original = os.environ.get(key)
         original_probe = NativeCaptureBoundary._bridge_exists_on_disk
@@ -24,7 +24,7 @@ class NativeBoundaryTests(unittest.TestCase):
             os.environ.pop(key, None)
             NativeCaptureBoundary._bridge_exists_on_disk = lambda self: True
             boundary = NativeCaptureBoundary()
-            self.assertFalse(boundary.is_enabled())
+            self.assertTrue(boundary.is_enabled())
         finally:
             NativeCaptureBoundary._bridge_exists_on_disk = original_probe
             if original is None:

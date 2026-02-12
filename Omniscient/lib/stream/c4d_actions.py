@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 import os
-from math import atan
+from math import atan, exp as _exp, tan as _tan
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -81,6 +81,16 @@ class C4DActions:
             redraw_hz = 20.0
         self._min_redraw_interval_s = 1.0 / redraw_hz
         self._last_redraw_ts = 0.0
+
+        # Orbit-around-pivot state for touch camera control.
+        # Lazy-initialized on first touch cam_fps from camera's current pose.
+        self._orbit_pivot = None        # c4d.Vector or None
+        self._orbit_distance = 5.0
+        self._orbit_default_target_distance = 5.0
+        self._orbit_pan_distance_floor = 0.5
+        self._orbit_dolly_distance_floor = 0.5
+        self._orbit_dolly_gain = 1.0
+        self._orbit_min_distance = 0.05
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)
@@ -242,6 +252,8 @@ class C4DActions:
         try:
             import c4d  # type: ignore
         except Exception:
+            with self._redraw_lock:
+                self._redraw_pending = False
             return False
 
         now = time.monotonic()
@@ -394,6 +406,87 @@ class C4DActions:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_motion")
 
+    # ------------------------------------------------------------------
+    # Orbit-around-pivot helpers
+    # ------------------------------------------------------------------
+
+    def _init_orbit_state(self, cam) -> None:
+        """Determine orbit pivot from scene context (target, selection, or nearest object)."""
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return
+        mg = cam.GetMg()
+        pos = c4d.Vector(mg.off)
+        forward = (-mg.v3).GetNormalized()
+
+        # 1. Target camera: use target object position as pivot.
+        try:
+            target_tag = cam.GetTag(c4d.Ttargetexpression)
+            if target_tag:
+                target_obj = target_tag[c4d.TARGETEXPRESSIONTAG_LINK]
+                if target_obj:
+                    self._orbit_pivot = c4d.Vector(target_obj.GetMg().off)
+                    self._orbit_distance = max(
+                        self._orbit_min_distance,
+                        (pos - self._orbit_pivot).GetLength(),
+                    )
+                    return
+        except Exception:
+            pass
+
+        doc = None
+        try:
+            doc = cam.GetDocument() or c4d.documents.GetActiveDocument()
+        except Exception:
+            pass
+
+        # 2. Active/selected object: orbit around it.
+        if doc:
+            try:
+                active = doc.GetActiveObject()
+                if active and active != cam:
+                    self._orbit_pivot = c4d.Vector(active.GetMg().off)
+                    self._orbit_distance = max(
+                        self._orbit_min_distance,
+                        (pos - self._orbit_pivot).GetLength(),
+                    )
+                    return
+            except Exception:
+                pass
+
+        # 3. Nearest scene object: find the closest non-camera object.
+        if doc:
+            try:
+                obj = doc.GetFirstObject()
+                best_pivot = None
+                best_dist = float('inf')
+                checked = 0
+                while obj and checked < 50:
+                    if obj != cam:
+                        op = obj.GetMg().off
+                        d = (pos - op).GetLength()
+                        if d > 0.1 and d < best_dist:
+                            best_dist = d
+                            best_pivot = c4d.Vector(op)
+                    obj = obj.GetNext()
+                    checked += 1
+                if best_pivot is not None:
+                    self._orbit_pivot = best_pivot
+                    self._orbit_distance = best_dist
+                    return
+            except Exception:
+                pass
+
+        # 4. Fallback: place pivot along camera forward.
+        self._orbit_pivot = pos + forward * self._orbit_default_target_distance
+        self._orbit_distance = self._orbit_default_target_distance
+
+    def _reset_orbit_state(self) -> None:
+        """Clear orbit state so it re-initializes on next touch cam_fps."""
+        self._orbit_pivot = None
+        self._orbit_distance = self._orbit_default_target_distance
+
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
@@ -414,23 +507,132 @@ class C4DActions:
             )
             yaw = self._safe_float(look[0] if len(look) > 0 else 0.0)
             pitch = self._safe_float(look[1] if len(look) > 1 else 0.0)
-            move_speed = self._safe_float(current_payload.get("moveSpeed", 1.0), 1.0)
-            look_speed = self._safe_float(current_payload.get("lookSpeed", 1.0), 1.0)
+            move_speed = self._safe_float(current_payload.get("moveSpeed") or 2.0, 2.0)
+            look_speed = self._safe_float(current_payload.get("lookSpeed") or 2.0, 2.0)
             dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
             dt = max(0.0, min(dt, 0.25))
+            viewport_input_mode = str(
+                current_payload.get("viewportInputMode") or ""
+            ).strip().lower()
+            is_touch = (viewport_input_mode == "touch")
 
             mg = cam.GetMg()
-            forward = -mg.v3.GetNormalized()
-            right = mg.v1.GetNormalized()
-            up = mg.v2.GetNormalized()
-            delta = (right * move_x) + (up * move_y) + (forward * move_z)
-            mg.off += delta * (move_speed * dt)
-            cam.SetMg(mg)
 
-            rot = cam.GetAbsRot()
-            rot.y += yaw * look_speed * dt
-            rot.x += pitch * look_speed * dt
-            cam.SetAbsRot(rot)
+            if is_touch:
+                # ── Touch mode: orbit around pivot ──────────────────
+                if self._orbit_pivot is None:
+                    self._init_orbit_state(cam)
+
+                pivot = c4d.Vector(self._orbit_pivot)
+                pos = c4d.Vector(mg.off)
+                rel = pos - pivot
+
+                yaw_angle = yaw * look_speed * dt
+                pitch_angle = pitch * look_speed * dt
+
+                # Yaw gain compensation for steep pitch (matches Blender)
+                if abs(yaw_angle) > 1e-9:
+                    rel_n = rel.GetNormalized()
+                    horiz = (rel_n.x * rel_n.x + rel_n.z * rel_n.z) ** 0.5
+                    yaw_gain = 1.0 / max(0.6, min(1.0, horiz))
+                    yaw_angle *= yaw_gain
+
+                # Orbit: rotate offset vector around pivot
+                if abs(yaw_angle) > 1e-6:
+                    yaw_rot = c4d.utils.RotAxisToMatrix(
+                        c4d.Vector(0, 1, 0), yaw_angle
+                    )
+                    rel = yaw_rot * rel
+
+                if abs(pitch_angle) > 1e-6:
+                    # Derive pitch axis from post-yaw look direction
+                    rel_n = rel.GetNormalized()
+                    right_axis = (c4d.Vector(0, 1, 0) % rel_n).GetNormalized()
+                    if right_axis.GetLengthSquared() < 1e-6:
+                        right_axis = c4d.Vector(1, 0, 0)
+                    pitch_rot = c4d.utils.RotAxisToMatrix(
+                        right_axis, pitch_angle
+                    )
+                    rel = pitch_rot * rel
+
+                # Build look-at axes from camera-to-pivot direction.
+                # v3 = direction from pivot to camera; camera looks along -v3.
+                rel_dir = rel.GetNormalized()
+                up_ref = c4d.Vector(0, 1, 0)
+                v1 = (up_ref % rel_dir).GetNormalized()
+                if v1.GetLengthSquared() < 1e-6:
+                    v1 = (c4d.Vector(0, 0, 1) % rel_dir).GetNormalized()
+                v2 = (rel_dir % v1).GetNormalized()
+
+                nav_scale = move_speed * dt
+                distance = max(self._orbit_min_distance, rel.GetLength())
+
+                # FOV-aware pan gain (matches Blender's projection-based scaling)
+                try:
+                    fov_h = float(cam[c4d.CAMERAOBJECT_FOV] or 0)
+                except Exception:
+                    fov_h = 0.0
+                if fov_h > 0.01:
+                    p00 = 1.0 / _tan(fov_h / 2.0)
+                else:
+                    p00 = 2.0  # typical for default 36mm camera
+                pan_distance = max(distance, self._orbit_pan_distance_floor)
+                pan_gain = (2.0 * pan_distance / p00) if p00 > 1e-6 else (2.0 * pan_distance)
+                pivot = (
+                    pivot
+                    + (-v1 * move_x * nav_scale * pan_gain)
+                    + (v2 * move_z * nav_scale * pan_gain)
+                )
+
+                # Exponential dolly
+                rel_len = rel.GetLength()
+                if rel_len < 1e-6:
+                    rel = rel_dir * max(
+                        self._orbit_min_distance, self._orbit_distance
+                    )
+                    rel_len = rel.GetLength()
+                if abs(move_y) > 1e-9:
+                    dolly_boost = 1.0
+                    if rel_len < self._orbit_dolly_distance_floor:
+                        dolly_boost = min(
+                            4.0,
+                            self._orbit_dolly_distance_floor / max(rel_len, 1e-6),
+                        )
+                    zoom_factor = _exp(
+                        move_y * nav_scale * self._orbit_dolly_gain * dolly_boost
+                    )
+                    target_dist = max(self._orbit_min_distance, rel_len * zoom_factor)
+                    rel = rel_dir * target_dist
+
+                # Write back camera with fresh look-at matrix
+                new_mg = c4d.Matrix()
+                new_mg.v1 = v1
+                new_mg.v2 = v2
+                new_mg.v3 = rel_dir
+                new_mg.off = pivot + rel
+                cam.SetMg(new_mg)
+
+                self._orbit_pivot = pivot
+                self._orbit_distance = rel.GetLength()
+
+            else:
+                # ── Joystick / default: FPS-style translation ───────
+                forward = (-mg.v3).GetNormalized()
+                right = mg.v1.GetNormalized()
+                up = mg.v2.GetNormalized()
+                delta = (right * move_x) + (up * move_y) + (forward * move_z)
+                translate = delta * (move_speed * dt)
+                mg.off = mg.off + translate
+                cam.SetMg(mg)
+
+                rot = cam.GetAbsRot()
+                rot.y += yaw * look_speed * dt
+                rot.x += pitch * look_speed * dt
+                cam.SetAbsRot(rot)
+
+                # Drag orbit pivot along so switching to touch doesn't snap
+                if self._orbit_pivot is not None:
+                    self._orbit_pivot = self._orbit_pivot + translate
 
             self._request_redraw()
             return ActionResult(True, "Applied cam_fps")
@@ -462,6 +664,7 @@ class C4DActions:
                 return ActionResult(False, "cam_pose viewMatrix malformed")
 
             cam.SetMg(~vm)
+            self._reset_orbit_state()
             self._request_redraw()
             return ActionResult(True, "Applied cam_pose")
 

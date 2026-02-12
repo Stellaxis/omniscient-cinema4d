@@ -68,7 +68,7 @@ Optional environment variables:
 - `OMNISCIENT_C4D_RENDER_REDRAW_RETRY`: `0` by default. Set `1` to allow a redraw-and-retry pass for RenderDocument capture.
 - `OMNISCIENT_C4D_RENDER_NODOCCLONE`: `0` by default. Set `1` only in known-safe contexts.
 - `OMNISCIENT_C4D_BASEDRAW_INTROSPECTION`: `0` by default. Set `1` to enable BaseDraw-derived camera/depth metadata probes.
-- `OMNISCIENT_C4D_NATIVE_CAPTURE`: `0` by default (native boundary is opt-in). Set `1` to enable.
+- `OMNISCIENT_C4D_NATIVE_CAPTURE`: `1` by default (auto-discovers via RTLD_NOLOAD). Set `0` to disable.
 - `OMNISCIENT_C4D_NATIVE_BRIDGE_LIB`: explicit path to native boundary library (dylib/so/dll/xlib/xdl64/xso64). For SDK builds this is typically `Omniscient/native/omniscient_c4d_bridge.xlib`. When set, only this path is tried.
 - `OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION`: strict host guard for ctypes loading when using `.xlib/.xdl64/.xso64`. Native refuses to load those module types unless this is set and matches `c4d.GetC4DVersion()`.
 - `OMNISCIENT_C4D_NATIVE_STRICT_READY`: `0` by default. Set `1` to hard-stop native capture when `OmniscientNative_IsReady()` reports not-ready.
@@ -84,7 +84,7 @@ Optional environment variables:
 - `OMNISCIENT_C4D_SCREEN_CAPTURE_TIMEOUT_MS`: timeout for each macOS screen-grab call (default `250` ms).
 - `OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE`: `1` by default. Auto-throttles capture when RenderDocument is slow.
 - `OMNISCIENT_C4D_MIN_CAPTURE_INTERVAL`: minimum capture interval in seconds for adaptive mode (default `0.12`).
-- `OMNISCIENT_C4D_MAX_SHORT_EDGE`: cap requested stream size by short edge (default `360`, set `0` to disable).
+- `OMNISCIENT_C4D_MAX_SHORT_EDGE`: cap requested stream size by short edge (default `1280`, set `0` to disable).
 - `OMNISCIENT_C4D_AUTO_DOWNSCALE`: `1` by default. Dynamically reduces capture size when capture cost exceeds budget.
 - `OMNISCIENT_C4D_CAPTURE_BUDGET_MS`: per-frame capture budget before auto-downscale kicks in (default `220`).
 - `OMNISCIENT_C4D_AUTO_DOWNSCALE_FACTOR`: multiplicative downscale step (default `0.7`).
