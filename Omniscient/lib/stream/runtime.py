@@ -349,7 +349,6 @@ class StreamRuntime:
         handled_types = (
             "cam_motion",
             "cam_fps",
-            "cam_pose",
             "timeline",
             "viewport_mode",
             "config",
