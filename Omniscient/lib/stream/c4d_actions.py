@@ -99,6 +99,9 @@ class C4DActions:
         # Sticky viewport input mode — coalescing can drop fields from
         # payloads that only include viewportInputMode on gesture begin.
         self._last_viewport_input_mode = ""
+        # Local dt tracking (like Blender) — more accurate than remote dt
+        # because coalescing can merge multiple messages into one apply.
+        self._last_cam_fps_ts = 0.0
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)
@@ -128,11 +131,11 @@ class C4DActions:
 
     @staticmethod
     def _parse_vector3(value: Any) -> Tuple[float, float, float]:
-        if isinstance(value, (list, tuple)) and len(value) >= 3:
+        if isinstance(value, (list, tuple)):
             return (
-                C4DActions._safe_float(value[0]),
-                C4DActions._safe_float(value[1]),
-                C4DActions._safe_float(value[2]),
+                C4DActions._safe_float(value[0]) if len(value) > 0 else 0.0,
+                C4DActions._safe_float(value[1]) if len(value) > 1 else 0.0,
+                C4DActions._safe_float(value[2]) if len(value) > 2 else 0.0,
             )
         return (0.0, 0.0, 0.0)
 
@@ -176,6 +179,32 @@ class C4DActions:
             return c4d.documents.GetActiveDocument()
         except Exception:
             return None
+
+    @staticmethod
+    def _doc_units_per_meter(doc) -> float:
+        """Return document-units-per-meter so movement matches Blender's 1 unit = 1 m."""
+        try:
+            import c4d  # type: ignore
+            if doc is None:
+                return 100.0
+            us = doc[c4d.DOCUMENT_DOCUNIT]
+            if us is None:
+                return 100.0
+            scale, unit = us.GetUnitScale()
+            _base = {
+                c4d.DOCUMENT_UNIT_KM: 1000.0,
+                c4d.DOCUMENT_UNIT_M: 1.0,
+                c4d.DOCUMENT_UNIT_CM: 0.01,
+                c4d.DOCUMENT_UNIT_MM: 0.001,
+                c4d.DOCUMENT_UNIT_UM: 1e-6,
+                c4d.DOCUMENT_UNIT_NM: 1e-9,
+            }
+            meters_per_unit = scale * _base.get(unit, 0.01)
+            if meters_per_unit > 0:
+                return 1.0 / meters_per_unit
+            return 100.0
+        except Exception:
+            return 100.0
 
     @staticmethod
     def _find_camera(doc) -> Optional[Any]:
@@ -616,8 +645,16 @@ class C4DActions:
             pitch = self._safe_float(look[1] if len(look) > 1 else 0.0)
             move_speed = self._safe_float(current_payload.get("moveSpeed") or 2.0, 2.0)
             look_speed = self._safe_float(current_payload.get("lookSpeed") or 2.0, 2.0)
-            dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
-            dt = max(0.0, min(dt, 0.25))
+            # Local dt (like Blender): use wall-clock time since last apply
+            # instead of remote per-message dt.  With coalescing, multiple
+            # messages merge into one apply, so the remote dt is too small.
+            now_mono = time.monotonic()
+            if self._last_cam_fps_ts <= 0.0:
+                dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
+            else:
+                dt = now_mono - self._last_cam_fps_ts
+            self._last_cam_fps_ts = now_mono
+            dt = max(0.0, min(dt, 0.1))
             # viewportInputMode is sticky: if the client sends it once on
             # gesture begin but omits it in subsequent delta updates, the
             # coalescer may replace the payload and lose the field.  Keep
@@ -628,8 +665,6 @@ class C4DActions:
                 self._last_viewport_input_mode = vim_raw.strip().lower()
             viewport_input_mode = self._last_viewport_input_mode
             is_touch = (viewport_input_mode == "touch")
-
-            mg = cam.GetMg()
 
             if is_touch:
                 # ── Touch mode: orbit around pivot ──────────────────
@@ -642,8 +677,13 @@ class C4DActions:
 
                 rot = self._orbit_rot  # tracked rotation matrix
                 pivot = c4d.Vector(self._orbit_pivot)
-                pos = c4d.Vector(mg.off)
-                rel = pos - pivot
+                # Derive rel from tracked state (same as joystick path)
+                # instead of reading cam.GetMg().off which can be stale
+                # after SetMg() — especially after joystick translation.
+                stored_dist = max(
+                    self._orbit_min_distance, self._orbit_distance
+                )
+                rel = (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist
 
                 yaw_angle = yaw * look_speed * dt
                 pitch_angle = pitch * look_speed * dt
@@ -804,23 +844,100 @@ class C4DActions:
                 self._orbit_frame_count += 1
 
             else:
-                # ── Joystick / default: FPS-style translation ───────
-                forward = mg.v3.GetNormalized()  # C4D camera forward is +Z
-                right = mg.v1.GetNormalized()
-                up = mg.v2.GetNormalized()
-                delta = (right * move_x) + (forward * move_y) + (up * move_z)
-                translate = delta * (move_speed * dt)
-                mg.off = mg.off + translate
-                cam.SetMg(mg)
+                # ── Joystick mode: orbit look + FPS translation ─────
+                # Orbit rotation for look (same as touch), plus direct
+                # translation that moves camera and pivot together.
+                #
+                # Unlike touch, we derive rel from the TRACKED orbit
+                # state (rot + distance) instead of reading mg.off.
+                # cam.SetMg() on the editor camera may not persist
+                # between ticks, so re-reading mg.off gives a stale
+                # position that corrupts the pivot-camera relationship
+                # when large translations are involved.
+                if self._orbit_pivot is None:
+                    self._init_orbit_state(cam)
 
-                rot = cam.GetAbsRot()
-                rot.y += yaw * look_speed * dt
-                rot.x += pitch * look_speed * dt
-                cam.SetAbsRot(rot)
+                rot = self._orbit_rot
+                pivot = c4d.Vector(self._orbit_pivot)
+                stored_dist = max(
+                    self._orbit_min_distance, self._orbit_distance
+                )
+                # rel from tracked state: camera is behind pivot along
+                # the opposite of the rotation's forward axis.
+                rel = (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist
 
-                # Drag orbit pivot along so switching to touch doesn't snap
-                if self._orbit_pivot is not None:
-                    self._orbit_pivot = self._orbit_pivot + translate
+                # Orbit rotation from look joystick
+                # (no yaw gain compensation — that is touch-only in Blender)
+                yaw_angle = yaw * look_speed * dt
+                pitch_angle = pitch * look_speed * dt
+
+                if abs(yaw_angle) > 1e-6:
+                    yaw_rm = c4d.utils.RotAxisToMatrix(
+                        c4d.Vector(0, 1, 0), yaw_angle
+                    )
+                    rot.v1 = yaw_rm.MulV(rot.v1)
+                    rot.v2 = yaw_rm.MulV(rot.v2)
+                    rot.v3 = yaw_rm.MulV(rot.v3)
+                    rel = yaw_rm.MulV(rel)
+
+                if abs(pitch_angle) > 1e-6:
+                    right_axis = rot.v1.GetNormalized()
+                    pitch_rm = c4d.utils.RotAxisToMatrix(
+                        right_axis, pitch_angle
+                    )
+                    rot.v1 = pitch_rm.MulV(rot.v1)
+                    rot.v2 = pitch_rm.MulV(rot.v2)
+                    rot.v3 = pitch_rm.MulV(rot.v3)
+                    rel = pitch_rm.MulV(rel)
+
+                # Re-orthogonalize
+                v3 = rot.v3.GetNormalized()
+                v1 = (rot.v2 % v3).GetNormalized()
+                if v1.GetLengthSquared() < 1e-6:
+                    v1 = c4d.Vector(1, 0, 0)
+                v2 = (v3 % v1).GetNormalized()
+                rot.v1 = v1
+                rot.v2 = v2
+                rot.v3 = v3
+
+                # FPS translation: move camera and pivot together.
+                # Axis mapping matches Blender: mx=right, my=forward, mz=up.
+                # Forward = -rel direction = camera look direction (toward
+                # pivot). Since rel = -rot.v3 * dist, -rel = rot.v3 * dist.
+                # Scale by doc-units-per-meter so speed matches Blender.
+                right_w = c4d.Vector(rot.v1)
+                up_w = c4d.Vector(rot.v2)
+                forward_w = (-rel).GetNormalized()
+                unit_scale = self._doc_units_per_meter(doc)
+                nav_scale = move_speed * dt * unit_scale
+                translate = (
+                    (right_w * move_x)
+                    + (forward_w * move_y)
+                    + (up_w * move_z)
+                ) * nav_scale
+                pivot = pivot + translate
+
+                # Write camera using tracked rotation
+                new_mg = c4d.Matrix()
+                new_mg.v1 = rot.v1
+                new_mg.v2 = rot.v2
+                new_mg.v3 = rot.v3
+                new_mg.off = pivot + rel
+                cam.SetMg(new_mg)
+
+                try:
+                    draw_views = getattr(c4d, "DrawViews", None)
+                    if callable(draw_views):
+                        dv_flags = int(getattr(c4d, "DRAWFLAGS_NO_THREAD", 0))
+                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_NO_ANIMATION", 0))
+                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
+                        draw_views(dv_flags)
+                except Exception:
+                    pass
+
+                self._orbit_rot = rot
+                self._orbit_pivot = pivot
+                self._orbit_distance = rel.GetLength()
 
             self._request_redraw()
             return ActionResult(True, "Applied cam_fps")
