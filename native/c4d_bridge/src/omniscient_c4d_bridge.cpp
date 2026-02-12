@@ -369,6 +369,11 @@ Bool TryCopyCachedCaptureFrame(
 		return false;
 
 	const Int32 copyStride = width * 4;
+	if (strideBytes == copyStride)
+	{
+		std::memcpy(dstRgba, g_captureCacheRgba.data(), expectedSize);
+		return true;
+	}
 	for (Int32 y = 0; y < height; ++y)
 	{
 		const uint8_t* src = g_captureCacheRgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(copyStride));
@@ -376,6 +381,29 @@ Bool TryCopyCachedCaptureFrame(
 		std::memcpy(dst, src, static_cast<size_t>(copyStride));
 	}
 	return true;
+}
+
+Bool HasCachedCaptureFrame(
+	Int32 width,
+	Int32 height,
+	UInt32 flags,
+	uint64_t drawSerial,
+	Bool requireMatchingDrawSerial)
+{
+	if (!g_scenehookDrawSyncEnabled.load())
+		return false;
+	if (width <= 0 || height <= 0)
+		return false;
+
+	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	if (g_captureCacheWidth != width || g_captureCacheHeight != height)
+		return false;
+	if (g_captureCacheFlags != flags)
+		return false;
+	if (requireMatchingDrawSerial && g_captureCacheDrawSerial != drawSerial)
+		return false;
+	const size_t expectedSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+	return g_captureCacheRgba.size() == expectedSize;
 }
 
 void UpdateCachedCaptureFrame(
@@ -405,6 +433,29 @@ void UpdateCachedCaptureFrame(
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
 	g_captureCacheRgba.swap(rgba);
+}
+
+void UpdateCachedCaptureFrameOwned(
+	Int32 width,
+	Int32 height,
+	UInt32 flags,
+	uint64_t drawSerial,
+	std::vector<uint8_t>&& ownedRgba)
+{
+	if (!g_scenehookDrawSyncEnabled.load())
+		return;
+	if (width <= 0 || height <= 0)
+		return;
+	const size_t expectedSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+	if (ownedRgba.size() != expectedSize)
+		return;
+
+	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	g_captureCacheWidth = width;
+	g_captureCacheHeight = height;
+	g_captureCacheFlags = flags;
+	g_captureCacheDrawSerial = drawSerial;
+	g_captureCacheRgba = std::move(ownedRgba);
 }
 
 Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t drawSerial)
@@ -490,7 +541,7 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 	}
 
-	UpdateCachedCaptureFrame(width, height, strideBytes, rgba.data(), captureFlags, drawSerial);
+	UpdateCachedCaptureFrameOwned(width, height, captureFlags, drawSerial, std::move(rgba));
 	g_scenehookCacheReuseCount.store(0u);
 	g_drawCapturedRequestSerial.store(requestSerial);
 	g_scenehookCaptureInProgress.store(false);
@@ -591,7 +642,7 @@ void CaptureTimerFired(void* context)
 	}
 
 	const uint64_t drawSerial = g_scenehookDrawSerial.load();
-	UpdateCachedCaptureFrame(width, height, strideBytes, rgba.data(), captureFlags, drawSerial);
+	UpdateCachedCaptureFrameOwned(width, height, captureFlags, drawSerial, std::move(rgba));
 	g_scenehookCacheReuseCount.store(0u);
 	g_scenehookCaptureInProgress.store(false);
 }
@@ -766,11 +817,24 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	RecordCaptureRequest(width, height, captureFlags);
 	const uint64_t drawSerial = g_scenehookDrawSerial.load();
 	const Bool requireMatchingDrawSerial = g_scenehookCacheRequireDrawSerial.load();
-	const auto tryRelaxedCacheCopy = [&]() -> Bool
+	const Bool preferFreshCapture = GeIsMainThreadAndNoDrawThread();
+	const auto tryAnyCacheCopy = [&]() -> Bool
 	{
-		if (requireMatchingDrawSerial)
-			return false;
 		if (!g_sceneHookRegistered.load())
+			return false;
+		if (TryCopyCachedCaptureFrame(
+			width,
+			height,
+			stride_bytes,
+			dst_rgba,
+			dst_size_bytes,
+			captureFlags,
+			drawSerial,
+			true))
+		{
+			return true;
+		}
+		if (requireMatchingDrawSerial)
 			return false;
 		return TryCopyCachedCaptureFrame(
 			width,
@@ -785,23 +849,25 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	Bool cachedFrameAvailable = false;
 	if (g_sceneHookRegistered.load())
 	{
-		const Bool cacheHit = TryCopyCachedCaptureFrame(
-			width,
-			height,
-			stride_bytes,
-			dst_rgba,
-			dst_size_bytes,
-			captureFlags,
-			drawSerial,
-			true) || (!requireMatchingDrawSerial && TryCopyCachedCaptureFrame(
+		Bool cacheHit = false;
+		if (preferFreshCapture)
+		{
+			cacheHit = HasCachedCaptureFrame(
 				width,
 				height,
-				stride_bytes,
-				dst_rgba,
-				dst_size_bytes,
 				captureFlags,
 				drawSerial,
-				false));
+				true) || (!requireMatchingDrawSerial && HasCachedCaptureFrame(
+					width,
+					height,
+					captureFlags,
+					drawSerial,
+					false));
+		}
+		else
+		{
+			cacheHit = tryAnyCacheCopy();
+		}
 		if (cacheHit)
 		{
 			cachedFrameAvailable = true;
@@ -811,7 +877,6 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 			// over returning a potentially stale cache — the SceneHook Execute cache
 			// producer may not be running on the main thread (C4D 2026 expression threads)
 			// so the cache might never get refreshed.
-			const Bool preferFreshCapture = GeIsMainThreadAndNoDrawThread();
 			if (!preferFreshCapture)
 			{
 				if (maxReuses <= 0)
@@ -831,18 +896,14 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	// Cached-frame copies above are safe and can run even while drawing.
 	if (!g_isReady.load())
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NOT_READY);
 		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 	}
 	if (!GeIsMainThread())
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 	}
@@ -850,9 +911,7 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	const Bool allowDrawThreadFresh = g_allowDrawThreadFreshCapture.load();
 	if (!mainThreadNoDraw && !allowDrawThreadFresh)
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NOT_READY);
 		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
@@ -869,9 +928,7 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 				&& nowMs >= lastCaptureMs
 				&& (nowMs - lastCaptureMs) < static_cast<uint64_t>(minIntervalMs))
 			{
-				if (cachedFrameAvailable)
-					return OMNISCIENT_NATIVE_CAPTURE_OK;
-				if (tryRelaxedCacheCopy())
+				if (cachedFrameAvailable && tryAnyCacheCopy())
 					return OMNISCIENT_NATIVE_CAPTURE_OK;
 				return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 			}
@@ -881,9 +938,7 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	BaseDocument* doc = GetActiveDocument();
 	if (doc == nullptr)
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NO_DOCUMENT);
 		return OMNISCIENT_NATIVE_CAPTURE_NO_DOCUMENT;
@@ -892,9 +947,7 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	BaseDraw* baseDraw = ResolveActiveBaseDraw(doc, captureFlags);
 	if (baseDraw == nullptr)
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		LogCaptureContextMissingOnce(OMNISCIENT_NATIVE_CAPTURE_NO_BASEDRAW);
 		return OMNISCIENT_NATIVE_CAPTURE_NO_BASEDRAW;
@@ -903,17 +956,13 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	Bool hasColor = false;
 	if (!CaptureViewportImageRGBA(*baseDraw, width, height, dst_rgba, stride_bytes, captureFlags, &hasColor))
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		return OMNISCIENT_NATIVE_CAPTURE_NO_IMAGE_REF;
 	}
 	if (!hasColor)
 	{
-		if (cachedFrameAvailable)
-			return OMNISCIENT_NATIVE_CAPTURE_OK;
-		if (tryRelaxedCacheCopy())
+		if (cachedFrameAvailable && tryAnyCacheCopy())
 			return OMNISCIENT_NATIVE_CAPTURE_OK;
 		return OMNISCIENT_NATIVE_CAPTURE_BLACK_FRAME;
 	}
