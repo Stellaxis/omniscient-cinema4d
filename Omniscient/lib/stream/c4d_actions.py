@@ -102,6 +102,10 @@ class C4DActions:
         # Local dt tracking (like Blender) — more accurate than remote dt
         # because coalescing can merge multiple messages into one apply.
         self._last_cam_fps_ts = 0.0
+        # AR camera (cam_pose) state — matches Blender's camera_pose_state.
+        self._ar_base_yaw = None       # C4D camera heading when AR started
+        self._ar_cam_pos = None        # Tracked position (stale mg.off workaround)
+        self._ar_last_origin_id = None # Detect AR session restarts
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)
@@ -434,6 +438,13 @@ class C4DActions:
         self.action_queue.submit(_apply)
 
     def _handle_cam_motion(self, payload: Dict[str, Any]) -> ActionResult:
+        """AR camera from iOS.  Matches Blender's cam_motion pipeline:
+
+        - Coordinate conversion iOS (right-handed) → C4D (left-handed)
+        - Additive yaw (base camera heading + AR yaw delta)
+        - Absolute pitch/roll from AR
+        - Per-message deltaTranslation in world space
+        """
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
                 import c4d  # type: ignore
@@ -446,28 +457,101 @@ class C4DActions:
                 return ActionResult(False, "No camera found")
 
             view_matrix = current_payload.get("viewMatrix")
-            if isinstance(view_matrix, dict):
-                vm = self._matrix_from_simd_dict(view_matrix)
-                if vm is not None:
+            initial_view_matrix = current_payload.get("initialViewMatrix")
+            delta_translation = current_payload.get("deltaTranslation")
+            origin_id = current_payload.get("originId")
+
+            if not isinstance(view_matrix, dict):
+                return ActionResult(False, "cam_motion missing viewMatrix")
+
+            vm = self._matrix_from_simd_dict(view_matrix)
+            if vm is None:
+                return ActionResult(False, "cam_motion viewMatrix malformed")
+
+            # Current AR rotation in C4D space
+            current_rot = self._ios_rot_to_c4d(~vm)
+            current_hpb = c4d.utils.MatrixToHPB(current_rot)
+
+            # ── Additive-yaw mode (needs initialViewMatrix) ──────
+            if isinstance(initial_view_matrix, dict):
+                ivm = self._matrix_from_simd_dict(initial_view_matrix)
+                if ivm is not None:
+                    initial_rot = self._ios_rot_to_c4d(~ivm)
+                    initial_hpb = c4d.utils.MatrixToHPB(initial_rot)
+
+                    # Detect AR session restarts via originId
                     try:
-                        cam.SetMg(~vm)
+                        oid = int(origin_id) if origin_id is not None else None
                     except Exception:
-                        pass
+                        oid = None
+                    origin_changed = (
+                        oid is not None and oid != self._ar_last_origin_id
+                    )
+                    if oid is not None:
+                        self._ar_last_origin_id = oid
 
-            dx, dy, dz = self._parse_vector3(current_payload.get("deltaTranslation"))
-            scale = self._safe_float(current_payload.get("scale", 1.0), 1.0)
-            if any((dx, dy, dz)):
-                mg = cam.GetMg()
-                mg.off += c4d.Vector(dx * scale, dy * scale, dz * scale)
-                cam.SetMg(mg)
+                    # Capture base pose on first frame or origin change
+                    if self._ar_base_yaw is None or origin_changed:
+                        mg = cam.GetMg()
+                        base_hpb = c4d.utils.MatrixToHPB(mg)
+                        self._ar_base_yaw = base_hpb.x  # heading
+                        self._ar_cam_pos = c4d.Vector(mg.off)
 
+                    # Heading: base + delta.  Pitch/Bank: absolute from AR.
+                    yaw_delta = current_hpb.x - initial_hpb.x
+                    final_hpb = c4d.Vector(
+                        self._ar_base_yaw + yaw_delta,  # heading (additive)
+                        current_hpb.y,                    # pitch (absolute)
+                        current_hpb.z,                    # bank (absolute)
+                    )
+                    final_rot = c4d.utils.HPBToMatrix(final_hpb)
+
+                    # ── Delta translation ────────────────────────
+                    new_off = c4d.Vector(self._ar_cam_pos)
+                    if isinstance(delta_translation, (list, tuple)) and len(delta_translation) >= 2:
+                        dx = self._safe_float(delta_translation[0])
+                        dy = self._safe_float(delta_translation[1])
+                        dz = (
+                            self._safe_float(delta_translation[2])
+                            if len(delta_translation) > 2
+                            else 0.0
+                        )
+                        # iOS → C4D position: negate Z for handedness
+                        delta = c4d.Vector(dx, dy, -dz)
+                        # Scale AR metres to document units
+                        delta = delta * self._doc_units_per_meter(doc)
+                        # Rotate by base yaw so movement aligns with C4D world
+                        # (AR already reflects physical rotation — like Blender)
+                        yaw_rot = c4d.utils.RotAxisToMatrix(
+                            c4d.Vector(0, 1, 0), self._ar_base_yaw
+                        )
+                        delta = yaw_rot.MulV(delta)
+                        new_off = new_off + delta
+
+                    new_mg = c4d.Matrix()
+                    new_mg.v1 = final_rot.v1
+                    new_mg.v2 = final_rot.v2
+                    new_mg.v3 = final_rot.v3
+                    new_mg.off = new_off
+                    cam.SetMg(new_mg)
+                    self._ar_cam_pos = new_off
+                    self._reset_orbit_state()
+                    self._request_redraw()
+                    return ActionResult(True, "Applied cam_motion (additive yaw)")
+
+            # ── Fallback: simple mode (viewMatrix only) ──────────
+            # Coordinate-converted world matrix — at least fixes inversions.
+            c4d_world = self._ios_rot_to_c4d(~vm)
+            world = ~vm
+            c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
+            cam.SetMg(c4d_world)
+            self._reset_orbit_state()
             self._request_redraw()
-            return ActionResult(True, "Applied cam_motion")
+            return ActionResult(True, "Applied cam_motion (simple)")
 
-        if self._coalesce_camera_controls:
-            self._submit_coalesced_action("cam_motion", payload, _apply_from_payload)
-        else:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+        # Do NOT coalesce cam_motion: deltaTranslation is a per-message
+        # increment that would be lost if the coalescer drops payloads.
+        self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_motion")
 
     # ------------------------------------------------------------------
@@ -622,6 +706,10 @@ class C4DActions:
         self._orbit_pivot = None
         self._orbit_distance = self._orbit_default_target_distance
         self._orbit_rot = None
+        # Also reset AR state so it re-captures the base pose on reconnect.
+        self._ar_base_yaw = None
+        self._ar_cam_pos = None
+        self._ar_last_origin_id = None
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
@@ -953,6 +1041,25 @@ class C4DActions:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_fps")
 
+    @staticmethod
+    def _ios_rot_to_c4d(m):
+        """Convert an iOS-space rotation matrix to C4D coordinate space.
+
+        iOS ARKit: right-handed (X-right, Y-up, -Z forward)
+        C4D:       left-handed  (X-right, Y-up, +Z forward)
+
+        Applies ``C @ M @ C`` where ``C = diag(1, 1, -1)`` (negate Z).
+        """
+        try:
+            import c4d  # type: ignore
+        except Exception:
+            return m
+        r = c4d.Matrix()
+        r.v1 = c4d.Vector(m.v1.x, m.v1.y, -m.v1.z)
+        r.v2 = c4d.Vector(m.v2.x, m.v2.y, -m.v2.z)
+        r.v3 = c4d.Vector(-m.v3.x, -m.v3.y, m.v3.z)
+        return r
+
     def _handle_cam_pose(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
             try:
@@ -966,6 +1073,10 @@ class C4DActions:
                 return ActionResult(False, "No camera found")
 
             view_matrix = current_payload.get("viewMatrix")
+            initial_view_matrix = current_payload.get("initialViewMatrix")
+            delta_translation = current_payload.get("deltaTranslation")
+            origin_id = current_payload.get("originId")
+
             if not isinstance(view_matrix, dict):
                 return ActionResult(False, "cam_pose missing viewMatrix")
 
@@ -973,15 +1084,90 @@ class C4DActions:
             if vm is None:
                 return ActionResult(False, "cam_pose viewMatrix malformed")
 
-            cam.SetMg(~vm)
+            # Current AR rotation in C4D space
+            current_rot = self._ios_rot_to_c4d(~vm)
+            current_hpb = c4d.utils.MatrixToHPB(current_rot)
+
+            # ── Additive-yaw mode (needs initialViewMatrix) ──────
+            if isinstance(initial_view_matrix, dict):
+                ivm = self._matrix_from_simd_dict(initial_view_matrix)
+                if ivm is not None:
+                    initial_rot = self._ios_rot_to_c4d(~ivm)
+                    initial_hpb = c4d.utils.MatrixToHPB(initial_rot)
+
+                    # Detect AR session restarts via originId
+                    try:
+                        oid = int(origin_id) if origin_id is not None else None
+                    except Exception:
+                        oid = None
+                    origin_changed = (
+                        oid is not None and oid != self._ar_last_origin_id
+                    )
+                    if oid is not None:
+                        self._ar_last_origin_id = oid
+
+                    # Capture base pose on first frame or origin change
+                    if self._ar_base_yaw is None or origin_changed:
+                        mg = cam.GetMg()
+                        base_hpb = c4d.utils.MatrixToHPB(mg)
+                        self._ar_base_yaw = base_hpb.x  # heading
+                        self._ar_cam_pos = c4d.Vector(mg.off)
+
+                    # Heading: base + delta.  Pitch/Bank: absolute from AR.
+                    yaw_delta = current_hpb.x - initial_hpb.x
+                    final_hpb = c4d.Vector(
+                        self._ar_base_yaw + yaw_delta,  # heading (additive)
+                        current_hpb.y,                    # pitch (absolute)
+                        current_hpb.z,                    # bank (absolute)
+                    )
+                    final_rot = c4d.utils.HPBToMatrix(final_hpb)
+
+                    # ── Delta translation ────────────────────────
+                    new_off = c4d.Vector(self._ar_cam_pos)
+                    if isinstance(delta_translation, (list, tuple)) and len(delta_translation) >= 2:
+                        dx = self._safe_float(delta_translation[0])
+                        dy = self._safe_float(delta_translation[1])
+                        dz = (
+                            self._safe_float(delta_translation[2])
+                            if len(delta_translation) > 2
+                            else 0.0
+                        )
+                        # iOS → C4D position: negate Z for handedness
+                        delta = c4d.Vector(dx, dy, -dz)
+                        # Scale AR metres to document units
+                        delta = delta * self._doc_units_per_meter(doc)
+                        # Rotate by base yaw so movement aligns with C4D world
+                        # (AR already reflects physical rotation — like Blender)
+                        yaw_rot = c4d.utils.RotAxisToMatrix(
+                            c4d.Vector(0, 1, 0), self._ar_base_yaw
+                        )
+                        delta = yaw_rot.MulV(delta)
+                        new_off = new_off + delta
+
+                    new_mg = c4d.Matrix()
+                    new_mg.v1 = final_rot.v1
+                    new_mg.v2 = final_rot.v2
+                    new_mg.v3 = final_rot.v3
+                    new_mg.off = new_off
+                    cam.SetMg(new_mg)
+                    self._ar_cam_pos = new_off
+                    self._reset_orbit_state()
+                    self._request_redraw()
+                    return ActionResult(True, "Applied cam_pose (additive yaw)")
+
+            # ── Fallback: simple mode (viewMatrix only) ──────────
+            # Coordinate-converted world matrix — at least fixes inversions.
+            c4d_world = self._ios_rot_to_c4d(~vm)
+            world = ~vm
+            c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
+            cam.SetMg(c4d_world)
             self._reset_orbit_state()
             self._request_redraw()
-            return ActionResult(True, "Applied cam_pose")
+            return ActionResult(True, "Applied cam_pose (simple)")
 
-        if self._coalesce_camera_controls:
-            self._submit_coalesced_action("cam_pose", payload, _apply_from_payload)
-        else:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+        # Do NOT coalesce cam_pose: deltaTranslation is a per-message
+        # increment that would be lost if the coalescer drops payloads.
+        self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_pose")
 
     def _handle_timeline(self, payload: Dict[str, Any]) -> ActionResult:
