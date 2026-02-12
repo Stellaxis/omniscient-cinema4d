@@ -72,6 +72,70 @@ Int32 g_captureCacheWidth = 0;
 Int32 g_captureCacheHeight = 0;
 UInt32 g_captureCacheFlags = 0;
 uint64_t g_captureCacheDrawSerial = 0;
+std::atomic<uint64_t> g_perfCacheCopyAttempts{0};
+std::atomic<uint64_t> g_perfCacheCopyHits{0};
+std::atomic<uint64_t> g_perfCacheCopyMisses{0};
+std::atomic<uint64_t> g_perfCacheCopyBytes{0};
+std::atomic<uint64_t> g_perfCacheCopyNsTotal{0};
+std::atomic<uint64_t> g_perfCachePresenceChecks{0};
+std::atomic<uint64_t> g_perfCachePresenceHits{0};
+std::atomic<uint64_t> g_perfCachePublishUpdates{0};
+std::atomic<uint64_t> g_perfCachePublishBytes{0};
+std::atomic<uint64_t> g_perfCacheMutexLockAcquires{0};
+std::atomic<uint64_t> g_perfCacheMutexWaitNsTotal{0};
+std::atomic<uint64_t> g_perfCacheMutexHoldNsTotal{0};
+
+uint64_t MonotonicNanoseconds()
+{
+	const auto now = std::chrono::steady_clock::now();
+	const auto nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch());
+	return static_cast<uint64_t>(nowNs.count());
+}
+
+class TimedCacheMutexLock
+{
+public:
+	explicit TimedCacheMutexLock(std::mutex& mutex)
+	: _lock(mutex, std::defer_lock)
+	{
+		const uint64_t waitStartNs = MonotonicNanoseconds();
+		_lock.lock();
+		const uint64_t waitEndNs = MonotonicNanoseconds();
+		const uint64_t waitNs = waitEndNs >= waitStartNs ? (waitEndNs - waitStartNs) : 0u;
+		g_perfCacheMutexWaitNsTotal.fetch_add(waitNs);
+		g_perfCacheMutexLockAcquires.fetch_add(1u);
+		_holdStartNs = waitEndNs;
+	}
+
+	~TimedCacheMutexLock()
+	{
+		if (!_lock.owns_lock())
+			return;
+		const uint64_t holdEndNs = MonotonicNanoseconds();
+		const uint64_t holdNs = holdEndNs >= _holdStartNs ? (holdEndNs - _holdStartNs) : 0u;
+		g_perfCacheMutexHoldNsTotal.fetch_add(holdNs);
+	}
+
+private:
+	std::unique_lock<std::mutex> _lock;
+	uint64_t _holdStartNs = 0u;
+};
+
+void ResetPerfCounters()
+{
+	g_perfCacheCopyAttempts.store(0u);
+	g_perfCacheCopyHits.store(0u);
+	g_perfCacheCopyMisses.store(0u);
+	g_perfCacheCopyBytes.store(0u);
+	g_perfCacheCopyNsTotal.store(0u);
+	g_perfCachePresenceChecks.store(0u);
+	g_perfCachePresenceHits.store(0u);
+	g_perfCachePublishUpdates.store(0u);
+	g_perfCachePublishBytes.store(0u);
+	g_perfCacheMutexLockAcquires.store(0u);
+	g_perfCacheMutexWaitNsTotal.store(0u);
+	g_perfCacheMutexHoldNsTotal.store(0u);
+}
 
 Bool ReadEnvBool(const char* key, Bool fallback)
 {
@@ -408,22 +472,40 @@ Bool TryCopyCachedCaptureFrame(
 		return false;
 	if (dstSizeBytes < (strideBytes * height))
 		return false;
+	g_perfCacheCopyAttempts.fetch_add(1u);
 
-	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	TimedCacheMutexLock guard(g_captureCacheMutex);
 	if (g_captureCacheWidth != width || g_captureCacheHeight != height)
+	{
+		g_perfCacheCopyMisses.fetch_add(1u);
 		return false;
+	}
 	if (g_captureCacheFlags != flags)
+	{
+		g_perfCacheCopyMisses.fetch_add(1u);
 		return false;
+	}
 	if (requireMatchingDrawSerial && g_captureCacheDrawSerial != drawSerial)
+	{
+		g_perfCacheCopyMisses.fetch_add(1u);
 		return false;
+	}
 	const size_t expectedSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	if (g_captureCacheRgba.size() != expectedSize)
+	{
+		g_perfCacheCopyMisses.fetch_add(1u);
 		return false;
+	}
 
 	const Int32 copyStride = width * 4;
+	const uint64_t copyStartNs = MonotonicNanoseconds();
 	if (strideBytes == copyStride)
 	{
 		std::memcpy(dstRgba, g_captureCacheRgba.data(), expectedSize);
+		const uint64_t copyEndNs = MonotonicNanoseconds();
+		g_perfCacheCopyNsTotal.fetch_add(copyEndNs >= copyStartNs ? (copyEndNs - copyStartNs) : 0u);
+		g_perfCacheCopyBytes.fetch_add(static_cast<uint64_t>(expectedSize));
+		g_perfCacheCopyHits.fetch_add(1u);
 		return true;
 	}
 	for (Int32 y = 0; y < height; ++y)
@@ -432,6 +514,10 @@ Bool TryCopyCachedCaptureFrame(
 		uint8_t* dst = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(strideBytes));
 		std::memcpy(dst, src, static_cast<size_t>(copyStride));
 	}
+	const uint64_t copyEndNs = MonotonicNanoseconds();
+	g_perfCacheCopyNsTotal.fetch_add(copyEndNs >= copyStartNs ? (copyEndNs - copyStartNs) : 0u);
+	g_perfCacheCopyBytes.fetch_add(static_cast<uint64_t>(expectedSize));
+	g_perfCacheCopyHits.fetch_add(1u);
 	return true;
 }
 
@@ -446,8 +532,9 @@ Bool HasCachedCaptureFrame(
 		return false;
 	if (width <= 0 || height <= 0)
 		return false;
+	g_perfCachePresenceChecks.fetch_add(1u);
 
-	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	TimedCacheMutexLock guard(g_captureCacheMutex);
 	if (g_captureCacheWidth != width || g_captureCacheHeight != height)
 		return false;
 	if (g_captureCacheFlags != flags)
@@ -455,7 +542,10 @@ Bool HasCachedCaptureFrame(
 	if (requireMatchingDrawSerial && g_captureCacheDrawSerial != drawSerial)
 		return false;
 	const size_t expectedSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	return g_captureCacheRgba.size() == expectedSize;
+	const Bool hit = (g_captureCacheRgba.size() == expectedSize);
+	if (hit)
+		g_perfCachePresenceHits.fetch_add(1u);
+	return hit;
 }
 
 void UpdateCachedCaptureFrame(
@@ -479,12 +569,14 @@ void UpdateCachedCaptureFrame(
 		uint8_t* dst = rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(copyStride));
 		std::memcpy(dst, src, static_cast<size_t>(copyStride));
 	}
-	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	TimedCacheMutexLock guard(g_captureCacheMutex);
 	g_captureCacheWidth = width;
 	g_captureCacheHeight = height;
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
 	g_captureCacheRgba.swap(rgba);
+	g_perfCachePublishUpdates.fetch_add(1u);
+	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
 }
 
 void UpdateCachedCaptureFrameOwned(
@@ -502,12 +594,14 @@ void UpdateCachedCaptureFrameOwned(
 	if (ownedRgba.size() != expectedSize)
 		return;
 
-	std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+	TimedCacheMutexLock guard(g_captureCacheMutex);
 	g_captureCacheWidth = width;
 	g_captureCacheHeight = height;
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
 	g_captureCacheRgba = std::move(ownedRgba);
+	g_perfCachePublishUpdates.fetch_add(1u);
+	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
 }
 
 Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t drawSerial)
@@ -852,6 +946,60 @@ int32_t OmniscientNative_IsReady(void)
 	return 1;
 }
 
+int32_t OmniscientNative_GetPerfCounter(int32_t counter_id, uint64_t* out_value)
+{
+	if (out_value == nullptr)
+		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+
+	switch (counter_id)
+	{
+		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_ATTEMPTS:
+			*out_value = g_perfCacheCopyAttempts.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_HITS:
+			*out_value = g_perfCacheCopyHits.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_MISSES:
+			*out_value = g_perfCacheCopyMisses.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_BYTES:
+			*out_value = g_perfCacheCopyBytes.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_NS_TOTAL:
+			*out_value = g_perfCacheCopyNsTotal.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_PRESENCE_CHECKS:
+			*out_value = g_perfCachePresenceChecks.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_PRESENCE_HITS:
+			*out_value = g_perfCachePresenceHits.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_PUBLISH_UPDATES:
+			*out_value = g_perfCachePublishUpdates.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_PUBLISH_BYTES:
+			*out_value = g_perfCachePublishBytes.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_LOCK_ACQUIRES:
+			*out_value = g_perfCacheMutexLockAcquires.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_WAIT_NS_TOTAL:
+			*out_value = g_perfCacheMutexWaitNsTotal.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		case OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_HOLD_NS_TOTAL:
+			*out_value = g_perfCacheMutexHoldNsTotal.load();
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		default:
+			return OMNISCIENT_NATIVE_CAPTURE_NOT_IMPLEMENTED;
+	}
+}
+
+int32_t OmniscientNative_ResetPerfCounters(void)
+{
+	ResetPerfCounters();
+	return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
 int32_t OmniscientNative_CaptureViewportRGBA(
 	int32_t width,
 	int32_t height,
@@ -1087,6 +1235,7 @@ cinema::Bool cinema::PluginStart()
 	g_captureRequestTickMs.store(0);
 	g_captureRequestSerial.store(0);
 	g_drawCapturedRequestSerial.store(0);
+	ResetPerfCounters();
 
 	const Bool commandRegistered = RegisterOmniscientNativeBoundary();
 	const Bool sceneHookRegistered = RegisterOmniscientNativeBoundarySceneHook();

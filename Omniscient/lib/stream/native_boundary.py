@@ -35,6 +35,33 @@ NATIVE_LIFECYCLE_READY_FLAG = 0x08
 NATIVE_LIFECYCLE_MAINTHREAD_NODRAW = 0x10
 NATIVE_LIFECYCLE_ACTIVE_DOCUMENT = 0x20
 NATIVE_LIFECYCLE_ACTIVE_BASEDRAW = 0x40
+NATIVE_PERF_CACHE_COPY_ATTEMPTS = 0
+NATIVE_PERF_CACHE_COPY_HITS = 1
+NATIVE_PERF_CACHE_COPY_MISSES = 2
+NATIVE_PERF_CACHE_COPY_BYTES = 3
+NATIVE_PERF_CACHE_COPY_NS_TOTAL = 4
+NATIVE_PERF_CACHE_PRESENCE_CHECKS = 5
+NATIVE_PERF_CACHE_PRESENCE_HITS = 6
+NATIVE_PERF_CACHE_PUBLISH_UPDATES = 7
+NATIVE_PERF_CACHE_PUBLISH_BYTES = 8
+NATIVE_PERF_CACHE_MUTEX_LOCK_ACQUIRES = 9
+NATIVE_PERF_CACHE_MUTEX_WAIT_NS_TOTAL = 10
+NATIVE_PERF_CACHE_MUTEX_HOLD_NS_TOTAL = 11
+
+_NATIVE_PERF_COUNTER_IDS: Dict[str, int] = {
+    "cache_copy_attempts": NATIVE_PERF_CACHE_COPY_ATTEMPTS,
+    "cache_copy_hits": NATIVE_PERF_CACHE_COPY_HITS,
+    "cache_copy_misses": NATIVE_PERF_CACHE_COPY_MISSES,
+    "cache_copy_bytes": NATIVE_PERF_CACHE_COPY_BYTES,
+    "cache_copy_ns_total": NATIVE_PERF_CACHE_COPY_NS_TOTAL,
+    "cache_presence_checks": NATIVE_PERF_CACHE_PRESENCE_CHECKS,
+    "cache_presence_hits": NATIVE_PERF_CACHE_PRESENCE_HITS,
+    "cache_publish_updates": NATIVE_PERF_CACHE_PUBLISH_UPDATES,
+    "cache_publish_bytes": NATIVE_PERF_CACHE_PUBLISH_BYTES,
+    "cache_mutex_lock_acquires": NATIVE_PERF_CACHE_MUTEX_LOCK_ACQUIRES,
+    "cache_mutex_wait_ns_total": NATIVE_PERF_CACHE_MUTEX_WAIT_NS_TOTAL,
+    "cache_mutex_hold_ns_total": NATIVE_PERF_CACHE_MUTEX_HOLD_NS_TOTAL,
+}
 
 
 def _env_true(name: str, default: str = "0") -> bool:
@@ -75,6 +102,7 @@ class NativeBoundarySnapshot:
     bound_from_process_image: bool = False
     lifecycle_state: Optional[int] = None
     lifecycle_flags: Optional[List[str]] = None
+    perf_counters: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -93,6 +121,7 @@ class NativeBoundarySnapshot:
             "bound_from_process_image": bool(self.bound_from_process_image),
             "lifecycle_state": self.lifecycle_state,
             "lifecycle_flags": list(self.lifecycle_flags or []),
+            "perf_counters": dict(self.perf_counters or {}),
         }
 
 
@@ -127,6 +156,8 @@ class NativeCaptureBoundary:
         self._capture_fn: Optional[Any] = None
         self._lifecycle_fn: Optional[Any] = None
         self._api_version_fn: Optional[Any] = None
+        self._perf_counter_fn: Optional[Any] = None
+        self._reset_perf_counters_fn: Optional[Any] = None
         self._loaded_path = ""
         self._last_error: Optional[str] = None
         self._last_capture_rc: Optional[int] = None
@@ -211,8 +242,20 @@ class NativeCaptureBoundary:
                 bound_from_process_image=self._bound_from_process_image,
                 lifecycle_state=self._last_lifecycle_state,
                 lifecycle_flags=self._decode_lifecycle_state(self._last_lifecycle_state),
+                perf_counters=self._read_perf_counters_locked(),
             )
             return snap.to_dict()
+
+    def reset_perf_counters(self) -> bool:
+        with self._lock:
+            fn = self._reset_perf_counters_fn
+            if not callable(fn):
+                return False
+            try:
+                rc = int(fn())
+            except Exception:
+                return False
+            return rc == NATIVE_CAPTURE_OK
 
     def capture_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
         with self._lock:
@@ -435,6 +478,8 @@ class NativeCaptureBoundary:
         ready_fn = getattr(library, "OmniscientNative_IsReady", None)
         capture_fn = getattr(library, "OmniscientNative_CaptureViewportRGBA", None)
         lifecycle_fn = getattr(library, "OmniscientNative_GetLifecycleState", None)
+        perf_counter_fn = getattr(library, "OmniscientNative_GetPerfCounter", None)
+        reset_perf_counters_fn = getattr(library, "OmniscientNative_ResetPerfCounters", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
             self._last_error = "native boundary is missing required symbols"
@@ -460,6 +505,12 @@ class NativeCaptureBoundary:
                 ctypes.c_uint32,
             ]
             capture_fn.restype = ctypes.c_int32
+            if callable(perf_counter_fn):
+                perf_counter_fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64)]
+                perf_counter_fn.restype = ctypes.c_int32
+            if callable(reset_perf_counters_fn):
+                reset_perf_counters_fn.argtypes = []
+                reset_perf_counters_fn.restype = ctypes.c_int32
         except Exception as exc:
             self._last_error = "failed to bind native boundary symbols: {0}".format(exc)
             return False
@@ -488,7 +539,28 @@ class NativeCaptureBoundary:
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
         self._lifecycle_fn = lifecycle_fn if callable(lifecycle_fn) else None
+        self._perf_counter_fn = perf_counter_fn if callable(perf_counter_fn) else None
+        self._reset_perf_counters_fn = (
+            reset_perf_counters_fn if callable(reset_perf_counters_fn) else None
+        )
         return True
+
+    def _read_perf_counters_locked(self) -> Optional[Dict[str, int]]:
+        fn = self._perf_counter_fn
+        if not callable(fn):
+            return None
+
+        metrics: Dict[str, int] = {}
+        for key, counter_id in _NATIVE_PERF_COUNTER_IDS.items():
+            out = ctypes.c_uint64(0)
+            try:
+                rc = int(fn(int(counter_id), ctypes.byref(out)))
+            except Exception:
+                return None
+            if rc != NATIVE_CAPTURE_OK:
+                return None
+            metrics[key] = int(out.value)
+        return metrics
 
     def _host_api_compatible(self, native_api_version: Optional[int]) -> bool:
         if native_api_version is None:

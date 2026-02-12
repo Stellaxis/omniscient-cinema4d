@@ -316,6 +316,12 @@ class ViewportCapture:
             if not self._shm_writer.open():
                 self._record_error("Failed to open shared memory writer")
                 return False
+            try:
+                reset_ok = bool(self._native_boundary.reset_perf_counters())
+            except Exception:
+                reset_ok = False
+            if reset_ok:
+                logger.info("Native capture perf counters reset for new stream run.")
             self._running = True
             self._next_capture_deadline = 0.0
             self._last_error = None
