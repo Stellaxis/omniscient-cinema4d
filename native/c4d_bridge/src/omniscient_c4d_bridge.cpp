@@ -263,6 +263,8 @@ Bool CaptureViewportImageRGBA(
 		return false;
 	const Int32 srcWidth32 = static_cast<Int32>(srcWidth);
 	const Int32 srcHeight32 = static_cast<Int32>(srcHeight);
+	const Int32 copyStride = targetWidth * 4;
+	const Int32 paddingBytes = dstStrideBytes - copyStride;
 
 	const maxon::PixelFormat rgba8Format = maxon::PixelFormats::RGBA::U8();
 	const auto getPixelResult = viewportImage.GetPixelHandler(
@@ -275,28 +277,77 @@ Bool CaptureViewportImageRGBA(
 		return false;
 	auto& getPixel = getPixelResult.GetValue();
 
-	maxon::BaseArray<UChar> sourceRow;
+	// Fast path: no scaling requested. Fetch directly into destination rows.
+	if (targetWidth == srcWidth32 && targetHeight == srcHeight32)
+	{
+		Bool hasColor = false;
+		for (Int32 y = 0; y < targetHeight; ++y)
+		{
+			uint8_t* dstRow = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(dstStrideBytes));
+			maxon::PixelMutableBuffer dstRowBuffer(dstRow, rgba8Format.GetBitsPerPixel());
+			const auto pixelResult = getPixel.GetPixel(
+				maxon::ImagePos(0, static_cast<Int>(y), srcWidth),
+				dstRowBuffer,
+				maxon::GETPIXELFLAGS::NONE);
+			if (pixelResult == maxon::FAILED)
+				return false;
+
+			if (!hasColor)
+			{
+				for (Int32 x = 0; x < targetWidth; ++x)
+				{
+					const Int32 base = x * 4;
+					if (dstRow[base + 0] != 0 || dstRow[base + 1] != 0 || dstRow[base + 2] != 0)
+					{
+						hasColor = true;
+						break;
+					}
+				}
+			}
+
+			if (paddingBytes > 0)
+				std::memset(dstRow + copyStride, 0, static_cast<size_t>(paddingBytes));
+		}
+
+		if (outHasColor != nullptr)
+			*outHasColor = hasColor;
+		return true;
+	}
+
 	const Int sourceRowBytes = srcWidth * 4;
 	if (sourceRowBytes <= 0)
 		return false;
-	if (sourceRow.Resize(sourceRowBytes) == maxon::FAILED)
-		return false;
-	if (sourceRow.IsEmpty())
+	thread_local std::vector<uint8_t> sourceRowScratch;
+	const size_t sourceRowSize = static_cast<size_t>(sourceRowBytes);
+	if (sourceRowScratch.size() != sourceRowSize)
+		sourceRowScratch.resize(sourceRowSize, 0u);
+	if (sourceRowScratch.empty())
 		return false;
 
-	maxon::PixelMutableBuffer sourceRowBuffer(sourceRow.GetFirst(), rgba8Format.GetBitsPerPixel());
-	std::vector<Int32> sourceXByOutputX(static_cast<size_t>(targetWidth), 0);
+	maxon::PixelMutableBuffer sourceRowBuffer(sourceRowScratch.data(), rgba8Format.GetBitsPerPixel());
+	thread_local std::vector<Int32> sourceXByOutputX;
+	thread_local Int32 sourceXMapSrcWidth = -1;
+	thread_local Int32 sourceXMapTargetWidth = -1;
+	const size_t outputWidth = static_cast<size_t>(targetWidth);
+	if (sourceXByOutputX.size() != outputWidth
+		|| sourceXMapSrcWidth != srcWidth32
+		|| sourceXMapTargetWidth != targetWidth)
+	{
+		sourceXByOutputX.assign(outputWidth, 0);
+		sourceXMapSrcWidth = srcWidth32;
+		sourceXMapTargetWidth = targetWidth;
+		for (Int32 x = 0; x < targetWidth; ++x)
+		{
+			Int32 sourceX = (x * srcWidth32) / targetWidth;
+			if (sourceX < 0)
+				sourceX = 0;
+			if (sourceX >= srcWidth32)
+				sourceX = srcWidth32 - 1;
+			sourceXByOutputX[static_cast<size_t>(x)] = sourceX;
+		}
+	}
 	if (sourceXByOutputX.empty())
 		return false;
-	for (Int32 x = 0; x < targetWidth; ++x)
-	{
-		Int32 sourceX = (x * srcWidth32) / targetWidth;
-		if (sourceX < 0)
-			sourceX = 0;
-		if (sourceX >= srcWidth32)
-			sourceX = srcWidth32 - 1;
-		sourceXByOutputX[static_cast<size_t>(x)] = sourceX;
-	}
 
 	Int32 lastSourceY = -1;
 	Bool hasColor = false;
@@ -319,8 +370,9 @@ Bool CaptureViewportImageRGBA(
 		}
 
 		uint8_t* dstRow = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(dstStrideBytes));
-		std::memset(dstRow, 0, static_cast<size_t>(dstStrideBytes));
-		const uint8_t* srcRow = sourceRow.GetFirst();
+		if (paddingBytes > 0)
+			std::memset(dstRow + copyStride, 0, static_cast<size_t>(paddingBytes));
+		const uint8_t* srcRow = sourceRowScratch.data();
 		for (Int32 x = 0; x < targetWidth; ++x)
 		{
 			const Int32 sourceX = sourceXByOutputX[static_cast<size_t>(x)];
