@@ -298,6 +298,7 @@ class StreamRuntime:
                 self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30")))
             except (TypeError, ValueError):
                 self.session.config.target_fps = 30
+        self.actions.set_target_fps(self.session.config.target_fps)
 
         if "OMNISCIENT_C4D_VIEWPORT_ENABLED" in os.environ:
             self.session.config.viewport_enabled = os.environ.get("OMNISCIENT_C4D_VIEWPORT_ENABLED", "0").lower() in (
@@ -470,6 +471,7 @@ class StreamRuntime:
         try:
             self.session.configure_session(cfg)
             self._last_applied_config_signature = signature
+            self.actions.set_target_fps(cfg.target_fps)
             if self.session.status.phase == SessionPhase.RUNNING:
                 self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record(

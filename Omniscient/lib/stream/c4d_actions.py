@@ -76,13 +76,18 @@ class C4DActions:
         self._eventadd_redraw_enabled = str(
             os.environ.get("OMNISCIENT_C4D_ACTION_EVENTADD", "1")
         ).strip().lower() in ("1", "true", "yes", "on")
+        # Redraw Hz: defaults to target_fps (set via set_target_fps).
+        # An explicit env override pins it to a fixed value.
+        self._redraw_hz_override: Optional[float] = None
         try:
-            redraw_hz = float(os.environ.get("OMNISCIENT_C4D_ACTION_REDRAW_HZ", "20.0"))
+            env_hz = os.environ.get("OMNISCIENT_C4D_ACTION_REDRAW_HZ")
+            if env_hz is not None:
+                v = float(env_hz)
+                if v > 0.0:
+                    self._redraw_hz_override = v
         except (TypeError, ValueError):
-            redraw_hz = 20.0
-        if redraw_hz <= 0.0:
-            redraw_hz = 20.0
-        self._min_redraw_interval_s = 1.0 / redraw_hz
+            pass
+        self._min_redraw_interval_s = 1.0 / (self._redraw_hz_override or 30.0)
         self._last_redraw_ts = 0.0
 
         # Orbit-around-pivot state for touch camera control.
@@ -106,6 +111,12 @@ class C4DActions:
         self._ar_base_yaw = None       # C4D camera heading when AR started
         self._ar_cam_pos = None        # Tracked position (stale mg.off workaround)
         self._ar_last_origin_id = None # Detect AR session restarts
+        # cam_motion coalescing: accumulate deltaTranslation across messages
+        # while keeping only the latest rotation payload.
+        self._cam_motion_lock = threading.Lock()
+        self._cam_motion_pending: Optional[Dict[str, Any]] = None
+        self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
+        self._cam_motion_enqueued = False
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)
@@ -274,12 +285,37 @@ class C4DActions:
         if self.state_callback:
             self.state_callback(msg_type, payload)
 
+    def set_target_fps(self, fps: int) -> None:
+        """Align redraw throttle with stream target FPS (unless env override)."""
+        if self._redraw_hz_override is not None:
+            return
+        hz = max(1.0, float(fps))
+        self._min_redraw_interval_s = 1.0 / hz
+
     def _request_redraw(self) -> None:
         with self._redraw_lock:
             self._redraw_pending = True
 
     def request_redraw(self) -> None:
         self._request_redraw()
+
+    @staticmethod
+    def _sync_draw_views(c4d_mod) -> None:
+        """Synchronous viewport redraw so the next capture tick sees the update.
+
+        EventAdd() is asynchronous — by the time C4D processes it the capture
+        pump may have already grabbed the stale frame.  DrawViews() is
+        synchronous and safe here because we are on the main thread.
+        """
+        try:
+            draw_views = getattr(c4d_mod, "DrawViews", None)
+            if callable(draw_views):
+                dv_flags = int(getattr(c4d_mod, "DRAWFLAGS_NO_THREAD", 0))
+                dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_NO_ANIMATION", 0))
+                dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
+                draw_views(dv_flags)
+        except Exception:
+            pass
 
     def _submit_coalesced_action(
         self,
@@ -536,6 +572,7 @@ class C4DActions:
                     cam.SetMg(new_mg)
                     self._ar_cam_pos = new_off
                     self._invalidate_orbit()
+                    self._sync_draw_views(c4d)
                     self._request_redraw()
                     return ActionResult(True, "Applied cam_motion (additive yaw)")
 
@@ -546,12 +583,47 @@ class C4DActions:
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
             self._invalidate_orbit()
+            self._sync_draw_views(c4d)
             self._request_redraw()
             return ActionResult(True, "Applied cam_motion (simple)")
 
-        # Do NOT coalesce cam_motion: deltaTranslation is a per-message
-        # increment that would be lost if the coalescer drops payloads.
-        self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+        # Coalesce cam_motion: keep only the latest rotation payload but
+        # SUM deltaTranslation across all messages so no movement is lost.
+        p = dict(payload or {})
+        dt_raw = p.get("deltaTranslation")
+        with self._cam_motion_lock:
+            # Accumulate delta
+            if isinstance(dt_raw, (list, tuple)) and len(dt_raw) >= 2:
+                self._cam_motion_accumulated_delta[0] += self._safe_float(dt_raw[0])
+                self._cam_motion_accumulated_delta[1] += self._safe_float(dt_raw[1])
+                if len(dt_raw) > 2:
+                    self._cam_motion_accumulated_delta[2] += self._safe_float(dt_raw[2])
+            # Always store latest payload (rotation, matrices, originId)
+            self._cam_motion_pending = p
+            if self._cam_motion_enqueued:
+                return ActionResult(True, "Coalesced cam_motion")
+            self._cam_motion_enqueued = True
+
+        def _drain_cam_motion() -> ActionResult:
+            with self._cam_motion_lock:
+                latest = self._cam_motion_pending
+                self._cam_motion_pending = None
+                acc = list(self._cam_motion_accumulated_delta)
+                self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
+                self._cam_motion_enqueued = False
+            if latest is None:
+                return ActionResult(False, "cam_motion: no pending payload")
+            # Inject accumulated delta into the payload for _apply_from_payload
+            latest["deltaTranslation"] = acc
+            result = _apply_from_payload(latest)
+            # Re-enqueue if more arrived during apply
+            with self._cam_motion_lock:
+                if self._cam_motion_pending is not None and not self._cam_motion_enqueued:
+                    self._cam_motion_enqueued = True
+                    self.action_queue.submit(_drain_cam_motion)
+            return result
+
+        self.action_queue.submit(_drain_cam_motion)
         return ActionResult(True, "Queued cam_motion")
 
     # ------------------------------------------------------------------
@@ -914,23 +986,7 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-
-                # Force synchronous viewport redraw so the streamed image
-                # reflects the orbit change immediately.  EventAdd() is
-                # asynchronous — by the time C4D processes it the capture
-                # tick may have already grabbed the stale frame, causing
-                # high identical_streak and a "frozen viewport" feel.
-                # DrawViews() is synchronous and safe here because we are
-                # already on the main thread (action queue drain).
-                try:
-                    draw_views = getattr(c4d, "DrawViews", None)
-                    if callable(draw_views):
-                        dv_flags = int(getattr(c4d, "DRAWFLAGS_NO_THREAD", 0))
-                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_NO_ANIMATION", 0))
-                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
-                        draw_views(dv_flags)
-                except Exception:
-                    pass
+                self._sync_draw_views(c4d)
 
                 # Update stored orbit state
                 self._orbit_rot = rot
@@ -1020,16 +1076,7 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-
-                try:
-                    draw_views = getattr(c4d, "DrawViews", None)
-                    if callable(draw_views):
-                        dv_flags = int(getattr(c4d, "DRAWFLAGS_NO_THREAD", 0))
-                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_NO_ANIMATION", 0))
-                        dv_flags |= int(getattr(c4d, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
-                        draw_views(dv_flags)
-                except Exception:
-                    pass
+                self._sync_draw_views(c4d)
 
                 self._orbit_rot = rot
                 self._orbit_pivot = pivot
