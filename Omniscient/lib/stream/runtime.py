@@ -279,10 +279,10 @@ class StreamRuntime:
             self._safe_int(os.environ.get("OMNISCIENT_C4D_MAX_SHORT_EDGE", "1280"), 1280),
         )
         try:
-            interval = float(os.environ.get("OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL", "0.25"))
+            interval = float(os.environ.get("OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL", "0.033"))
         except (TypeError, ValueError):
-            interval = 0.25
-        self._timeline_snapshot_interval_s = max(0.1, interval)
+            interval = 0.033
+        self._timeline_snapshot_interval_s = max(0.033, interval)
 
         self.pairing_info: Optional[PairingInfo] = None
 
@@ -1033,6 +1033,7 @@ class StreamRuntime:
 
                 self._monitor_capture_tick_stall()
                 self._recover_stale_main_thread_event()
+                self._queue_periodic_timeline_snapshot()
                 if self._use_worker_native_capture():
                     if self._continuous_redraw_enabled:
                         self.actions.request_redraw()

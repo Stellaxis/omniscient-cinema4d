@@ -422,18 +422,23 @@ class C4DActions:
         self._request_redraw()
 
     @staticmethod
-    def _sync_draw_views(c4d_mod) -> None:
+    def _sync_draw_views(c4d_mod, animate: bool = False) -> None:
         """Synchronous viewport redraw so the next capture tick sees the update.
 
         EventAdd() is asynchronous — by the time C4D processes it the capture
         pump may have already grabbed the stale frame.  DrawViews() is
         synchronous and safe here because we are on the main thread.
+
+        When *animate* is True the ``DRAWFLAGS_NO_ANIMATION`` flag is omitted
+        so that C4D evaluates keyframes / expressions at the current time —
+        required after a timeline seek or step.
         """
         try:
             draw_views = getattr(c4d_mod, "DrawViews", None)
             if callable(draw_views):
                 dv_flags = int(getattr(c4d_mod, "DRAWFLAGS_NO_THREAD", 0))
-                dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_NO_ANIMATION", 0))
+                if not animate:
+                    dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_NO_ANIMATION", 0))
                 dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
                 draw_views(dv_flags)
         except Exception:
@@ -1221,6 +1226,25 @@ class C4DActions:
     def _handle_timeline(self, payload: Dict[str, Any]) -> ActionResult:
         action = str(payload.get("action", "")).strip().lower()
 
+        # Seek/set_frame are coalesced so rapid iOS scrubbing only applies the
+        # latest position instead of queueing every intermediate frame.
+        if action in ("seek", "set_frame"):
+            def _apply_seek(p: Dict[str, Any]) -> ActionResult:
+                if c4d is None:
+                    return ActionResult(False, "c4d module unavailable")
+                doc = self._active_doc()
+                if doc is None:
+                    return ActionResult(False, "No active document")
+                fps = self._doc_fps(doc)
+                frame = self._safe_int(p.get("frame"), doc.GetTime().GetFrame(fps))
+                self._set_document_frame(doc, frame, fps)
+                self._sync_draw_views(c4d, animate=True)
+                self._emit_timeline_state_for_doc(doc)
+                return ActionResult(True, "Applied timeline seek -> {0}".format(frame))
+
+            self._submit_coalesced_action("timeline_seek", payload, _apply_seek)
+            return ActionResult(True, "Queued timeline seek (coalesced)")
+
         def _apply() -> ActionResult:
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
@@ -1232,11 +1256,7 @@ class C4DActions:
             fps = self._doc_fps(doc)
             changed = False
 
-            if action == "set_frame":
-                frame = self._safe_int(payload.get("frame"), doc.GetTime().GetFrame(fps))
-                self._set_document_frame(doc, frame, fps)
-                changed = True
-            elif action in ("step", "step_forward", "next_frame"):
+            if action in ("step", "step_forward", "next_frame"):
                 direction = self._safe_int(payload.get("direction"), 1)
                 direction = -1 if direction < 0 else 1
                 current_frame = doc.GetTime().GetFrame(fps)
@@ -1245,10 +1265,6 @@ class C4DActions:
             elif action in ("step_back", "step_backward", "prev_frame", "previous_frame"):
                 current_frame = doc.GetTime().GetFrame(fps)
                 self._set_document_frame(doc, current_frame - 1, fps)
-                changed = True
-            elif action == "seek":
-                frame = self._safe_int(payload.get("frame"), doc.GetTime().GetFrame(fps))
-                self._set_document_frame(doc, frame, fps)
                 changed = True
             elif action in ("play_back", "play_backward"):
                 changed = self._set_timeline_playback(doc, True, forward=False)
@@ -1261,7 +1277,11 @@ class C4DActions:
                 self._timeline_playing = False
 
             if changed:
-                self._request_redraw()
+                # Synchronous DrawViews so the SceneHook cache has the new
+                # frame before the next capture-pump read.  EventAdd alone is
+                # async and often too late.  animate=True so C4D evaluates
+                # keyframes/expressions at the new time.
+                self._sync_draw_views(c4d, animate=True)
 
             self._emit_timeline_state_for_doc(doc)
             return ActionResult(True, "Applied timeline {0}".format(action or "noop"))
