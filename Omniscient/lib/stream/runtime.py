@@ -314,6 +314,7 @@ class StreamRuntime:
             {
                 "OMNISCIENT_HELPER_CONTROL_UDP": "127.0.0.1:{0}".format(self.control_udp_port),
                 "OMNISCIENT_BLENDER_TO_IOS_UDP": str(self.to_ios_udp_port),
+                "OMNISCIENT_REMOTE_APP": "c4d",
             }
         )
 
