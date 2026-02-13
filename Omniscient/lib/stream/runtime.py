@@ -264,6 +264,10 @@ class StreamRuntime:
             str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "1")).strip().lower()
             in ("1", "true", "yes", "on")
         )
+        self._stream_overlay_suppress = (
+            str(os.environ.get("OMNISCIENT_C4D_STREAM_OVERLAY_SUPPRESS", "0")).strip().lower()
+            in ("1", "true", "yes", "on")
+        )
         self._capture_watchdog_lock = threading.Lock()
         self._capture_tick_in_progress = False
         self._capture_tick_started_ts = 0.0
@@ -803,6 +807,8 @@ class StreamRuntime:
             self._last_mainthread_backlog_reposts = self.diagnostics.get_counter("main_thread_backlog_reposts")
             self._last_mainthread_event_posts = self.diagnostics.get_counter("main_thread_event_posts")
             self._last_mainthread_event_handles = self.diagnostics.get_counter("main_thread_event_handles")
+            if self._stream_overlay_suppress:
+                self.actions.suppress_viewport_overlays()
             self._post_main_thread_event()
 
             self.diagnostics.record("info", "runtime", "Stream runtime started")
@@ -847,6 +853,8 @@ class StreamRuntime:
                 finally:
                     self._to_ios_socket = None
 
+            if self._stream_overlay_suppress:
+                self.actions.restore_viewport_overlays()
             self.diagnostics.record("info", "runtime", "Stream runtime stopped")
             self._post_main_thread_event()
             return ok

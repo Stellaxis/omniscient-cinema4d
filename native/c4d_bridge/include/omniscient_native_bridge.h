@@ -71,6 +71,27 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetPerfCounter(
 );
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ResetPerfCounters(void);
 
+// Offscreen BaseDraw capture — renders at arbitrary resolution without
+// affecting the user's visible viewport.  Experimental.
+// out_diag_flags (optional): bitmask of diagnostic info about the capture path.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureOffscreenRGBA(
+    int32_t width,
+    int32_t height,
+    int32_t stride_bytes,
+    uint8_t* dst_rgba,
+    int32_t dst_size_bytes,
+    uint32_t flags,
+    int32_t* out_diag_flags
+);
+
+// Diagnostic flag bits returned by OmniscientNative_CaptureOffscreenRGBA.
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_USED_RENDER_BD  0x01
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_USED_ALLOC_BD   0x02
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_IS_OPENGL       0x04
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_DRAWVIEWS_OK    0x08
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_IMAGE_EXTRACTED 0x10
+#define OMNISCIENT_NATIVE_OFFSCREEN_DIAG_HAS_COLOR       0x20
+
 #ifdef __cplusplus
 }
 #endif

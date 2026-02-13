@@ -154,6 +154,7 @@ class NativeCaptureBoundary:
         self._abi_fn: Optional[Any] = None
         self._ready_fn: Optional[Any] = None
         self._capture_fn: Optional[Any] = None
+        self._offscreen_fn: Optional[Any] = None
         self._lifecycle_fn: Optional[Any] = None
         self._api_version_fn: Optional[Any] = None
         self._perf_counter_fn: Optional[Any] = None
@@ -354,6 +355,43 @@ class NativeCaptureBoundary:
             # mutated data when the buffer is reused on the next capture.
             return bytes(self._capture_view[:payload_size])
 
+    def capture_offscreen_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
+        """Offscreen BaseDraw capture — experimental arbitrary-resolution path."""
+        with self._lock:
+            if not self._enabled or self._offscreen_fn is None:
+                return None
+            w = max(1, int(width))
+            h = max(1, int(height))
+            stride = w * 4
+            payload_size = stride * h
+            buffer = self._ensure_capture_buffer(payload_size)
+            if buffer is None:
+                self._last_capture_rc = None
+                self._last_error = "offscreen capture buffer allocation failed"
+                return None
+            diag = ctypes.c_int32(0)
+            try:
+                rc = int(self._offscreen_fn(w, h, stride, buffer, payload_size, int(flags), ctypes.byref(diag)))
+            except Exception as exc:
+                self._last_capture_rc = None
+                self._last_error = "offscreen capture call failed: {0}".format(exc)
+                return None
+            self._last_capture_rc = rc
+            diag_val = int(diag.value)
+            if rc != NATIVE_CAPTURE_OK:
+                self._last_error = "offscreen capture rc={0} diag=0x{1:02x}".format(rc, diag_val)
+                return None
+            self._last_error = None
+            if not getattr(self, "_offscreen_ok_logged", False):
+                logger.info(
+                    "Offscreen capture ok: %dx%d diag=0x%02x",
+                    w, h, diag_val,
+                )
+                self._offscreen_ok_logged = True
+            if self._capture_view is None:
+                return None
+            return bytes(self._capture_view[:payload_size])
+
     def _ensure_capture_buffer(self, payload_size: int) -> Optional[Any]:
         size = max(1, int(payload_size))
         if self._capture_buffer is not None and self._capture_buffer_size >= size:
@@ -480,6 +518,7 @@ class NativeCaptureBoundary:
         lifecycle_fn = getattr(library, "OmniscientNative_GetLifecycleState", None)
         perf_counter_fn = getattr(library, "OmniscientNative_GetPerfCounter", None)
         reset_perf_counters_fn = getattr(library, "OmniscientNative_ResetPerfCounters", None)
+        offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
             self._last_error = "native boundary is missing required symbols"
@@ -511,6 +550,17 @@ class NativeCaptureBoundary:
             if callable(reset_perf_counters_fn):
                 reset_perf_counters_fn.argtypes = []
                 reset_perf_counters_fn.restype = ctypes.c_int32
+            if callable(offscreen_fn):
+                offscreen_fn.argtypes = [
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int32,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                offscreen_fn.restype = ctypes.c_int32
         except Exception as exc:
             self._last_error = "failed to bind native boundary symbols: {0}".format(exc)
             return False
@@ -543,6 +593,7 @@ class NativeCaptureBoundary:
         self._reset_perf_counters_fn = (
             reset_perf_counters_fn if callable(reset_perf_counters_fn) else None
         )
+        self._offscreen_fn = offscreen_fn if callable(offscreen_fn) else None
         return True
 
     def _read_perf_counters_locked(self) -> Optional[Dict[str, int]]:

@@ -134,6 +134,91 @@ class C4DActions:
         self._cam_motion_pending: Optional[Dict[str, Any]] = None
         self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
         self._cam_motion_enqueued = False
+        # Streaming-mode overlay suppression state.
+        self._saved_overlay_state: Optional[Dict[int, Any]] = None
+
+    # -- Streaming-mode viewport overlay suppression ---------------------------
+
+    # DISPLAYFILTER keys that represent viewport chrome (not scene content).
+    _OVERLAY_FILTER_KEYS: Tuple[int, ...] = ()  # populated on first use
+
+    @classmethod
+    def _overlay_keys(cls) -> Tuple[int, ...]:
+        if cls._OVERLAY_FILTER_KEYS:
+            return cls._OVERLAY_FILTER_KEYS
+        if c4d is None:
+            return ()
+        keys: list = []
+        for name in (
+            "BASEDRAW_DISPLAYFILTER_GRID",
+            "BASEDRAW_DISPLAYFILTER_BASEGRID",
+            "BASEDRAW_DISPLAYFILTER_WORLDAXIS",
+            "BASEDRAW_DISPLAYFILTER_HORIZON",
+        ):
+            val = getattr(c4d, name, None)
+            if val is not None:
+                keys.append(int(val))
+        safe = getattr(c4d, "BASEDRAW_DATA_SHOWSAFEFRAME", None)
+        if safe is not None:
+            keys.append(int(safe))
+        cls._OVERLAY_FILTER_KEYS = tuple(keys)
+        return cls._OVERLAY_FILTER_KEYS
+
+    def suppress_viewport_overlays(self) -> None:
+        """Queue a main-thread action that disables viewport overlays for streaming."""
+
+        def _apply() -> ActionResult:
+            if c4d is None:
+                return ActionResult(success=False, message="c4d module unavailable")
+            doc = c4d.documents.GetActiveDocument()
+            if doc is None:
+                return ActionResult(success=False, message="No active document")
+            bd = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
+            if bd is None:
+                return ActionResult(success=False, message="No active BaseDraw")
+            keys = self._overlay_keys()
+            if not keys:
+                return ActionResult(success=False, message="No overlay keys resolved")
+            saved: Dict[int, Any] = {}
+            for k in keys:
+                saved[k] = bd[k]
+                bd[k] = False
+            self._saved_overlay_state = saved
+            c4d.DrawViews(
+                c4d.DRAWFLAGS_ONLY_ACTIVE_VIEW | c4d.DRAWFLAGS_NO_THREAD | c4d.DRAWFLAGS_NO_ANIMATION,
+            )
+            _log.info("Streaming overlay suppression applied (%d keys).", len(saved))
+            return ActionResult(success=True)
+
+        self.action_queue.submit(_apply)
+
+    def restore_viewport_overlays(self) -> None:
+        """Queue a main-thread action that restores viewport overlays saved at stream start."""
+
+        def _apply() -> ActionResult:
+            saved = self._saved_overlay_state
+            if saved is None:
+                return ActionResult(success=True, message="No saved state to restore")
+            self._saved_overlay_state = None
+            if c4d is None:
+                return ActionResult(success=False, message="c4d module unavailable")
+            doc = c4d.documents.GetActiveDocument()
+            if doc is None:
+                return ActionResult(success=False, message="No active document")
+            bd = doc.GetRenderBaseDraw() or doc.GetActiveBaseDraw()
+            if bd is None:
+                return ActionResult(success=False, message="No active BaseDraw")
+            for k, v in saved.items():
+                bd[k] = v
+            c4d.DrawViews(
+                c4d.DRAWFLAGS_ONLY_ACTIVE_VIEW | c4d.DRAWFLAGS_NO_THREAD | c4d.DRAWFLAGS_NO_ANIMATION,
+            )
+            _log.info("Streaming overlay state restored (%d keys).", len(saved))
+            return ActionResult(success=True)
+
+        self.action_queue.submit(_apply)
+
+    # -----------------------------------------------------------------------
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
         handler_name = "_handle_{0}".format(msg_type)

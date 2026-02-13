@@ -17,6 +17,8 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from collections import deque
+
 from .helper_process import DEFAULT_SHM_PATH
 from .native_boundary import (
     NATIVE_CAPTURE_BLACK_FRAME,
@@ -97,6 +99,19 @@ class ViewportCaptureStats:
     native_frames_attempted: int = 0
     native_frames_captured: int = 0
     native_frames_failed: int = 0
+    # Rolling window for p95 capture timing (last 120 samples ≈ 2-4 s at 30-60 fps).
+    _capture_ms_ring: deque = field(default_factory=lambda: deque(maxlen=120))
+
+    def record_capture_ms(self, ms: float) -> None:
+        self._capture_ms_ring.append(ms)
+
+    def capture_p95_ms(self) -> float:
+        ring = self._capture_ms_ring
+        if not ring:
+            return 0.0
+        s = sorted(ring)
+        idx = min(int(len(s) * 0.95), len(s) - 1)
+        return s[idx]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -208,6 +223,7 @@ class ViewportCapture:
         self._native_capture_disabled = False
         # Prefer active editor draw selection by default without forcing a fresh render pass.
         self._native_capture_flags = _env_int("OMNISCIENT_C4D_NATIVE_CAPTURE_FLAGS", 2, minimum=0)
+        self._offscreen_capture = _env_true("OMNISCIENT_C4D_OFFSCREEN_CAPTURE", "0")
         self._native_black_retry_redraw = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW", "0")
         self._native_black_retry_cooldown_s = _env_float("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_COOLDOWN", 1.5, minimum=0.0)
         self._native_force_redraw = _env_true("OMNISCIENT_C4D_NATIVE_FORCE_REDRAW", "0")
@@ -357,6 +373,7 @@ class ViewportCapture:
             capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
             self._last_capture_duration_s = capture_elapsed_s
             self._stats.last_capture_ms = capture_elapsed_s * 1000.0
+            self._stats.record_capture_ms(capture_elapsed_s * 1000.0)
 
             if frame is None:
                 self._stats.frames_dropped += 1
@@ -437,6 +454,7 @@ class ViewportCapture:
             capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
             self._last_capture_duration_s = capture_elapsed_s
             self._stats.last_capture_ms = capture_elapsed_s * 1000.0
+            self._stats.record_capture_ms(capture_elapsed_s * 1000.0)
 
             if frame is None:
                 self._stats.frames_dropped += 1
@@ -1569,6 +1587,10 @@ class ViewportCapture:
         if not self._native_boundary.is_enabled():
             return None
 
+        # Experimental offscreen BaseDraw capture — arbitrary resolution, overlay-free.
+        if self._offscreen_capture:
+            return self._capture_rgba_offscreen(width, height)
+
         if self._native_force_redraw and self._native_force_redraw_interval > 0:
             self._native_force_redraw_counter += 1
             if (self._native_force_redraw_counter % int(self._native_force_redraw_interval)) == 0:
@@ -1694,6 +1716,23 @@ class ViewportCapture:
         )
         return rgba
 
+    def _capture_rgba_offscreen(self, width: int, height: int) -> Optional[bytes]:
+        """Offscreen BaseDraw capture path — experimental."""
+        self._stats.native_frames_attempted += 1
+        started = time.perf_counter()
+        rgba = self._native_boundary.capture_offscreen_rgba(width, height)
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        if rgba is not None:
+            self._stats.native_frames_captured += 1
+            if elapsed_ms > 50.0:
+                logger.info("Offscreen capture: %.1f ms (%dx%d)", elapsed_ms, width, height)
+            return rgba
+        self._stats.native_frames_failed += 1
+        rc = self._native_boundary.last_capture_rc()
+        err = self._native_boundary.last_error() or "none"
+        logger.warning("Offscreen capture failed: rc=%s err=%s (%.1f ms)", rc, err, elapsed_ms)
+        return None
+
     def _maybe_refresh_stale_native_frame(self, rgba_top_down: bytes, width: int, height: int) -> Tuple[bytes, bool]:
         identical_frame = False
         if self._last_rgba_top_down and len(self._last_rgba_top_down) == len(rgba_top_down):
@@ -1785,12 +1824,13 @@ class ViewportCapture:
             return
         self._capture_heartbeat_last = written
         logger.info(
-            "Viewport capture heartbeat: frames=%d native=%d failed=%d capture_ms=%.1f write_ms=%.1f "
+            "Viewport capture heartbeat: frames=%d native=%d failed=%d capture_ms=%.1f p95=%.1f write_ms=%.1f "
             "shm_overwrite=%d shm_busy=%d identical_streak=%d stale_redraw[a=%d ok=%d same=%d miss=%d]",
             written,
             int(self._stats.native_frames_captured),
             int(self._stats.native_frames_failed),
             float(self._stats.last_capture_ms),
+            float(self._stats.capture_p95_ms()),
             float(self._stats.last_write_ms),
             int(self._shm_writer.stats.frames_overwritten_ready),
             int(self._shm_writer.stats.frames_dropped_busy),

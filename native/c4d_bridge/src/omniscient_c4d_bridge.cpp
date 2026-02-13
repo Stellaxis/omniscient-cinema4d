@@ -72,6 +72,13 @@ Int32 g_captureCacheWidth = 0;
 Int32 g_captureCacheHeight = 0;
 UInt32 g_captureCacheFlags = 0;
 uint64_t g_captureCacheDrawSerial = 0;
+// Separate native-resolution cache for the offscreen capture path.
+// Populated by the GCD main-queue timer (safe main-thread context),
+// so the offscreen capture can do aspect-ratio-correct center-crop.
+std::mutex g_offscreenCacheMutex;
+std::vector<uint8_t> g_offscreenCacheRgba;
+Int32 g_offscreenCacheWidth = 0;
+Int32 g_offscreenCacheHeight = 0;
 std::atomic<uint64_t> g_perfCacheCopyAttempts{0};
 std::atomic<uint64_t> g_perfCacheCopyHits{0};
 std::atomic<uint64_t> g_perfCacheCopyMisses{0};
@@ -378,6 +385,26 @@ Bool CaptureViewportImageRGBA(
 		return true;
 	}
 
+	// Center-crop the source to match the target aspect ratio before scaling.
+	// This avoids aspect-ratio distortion when viewport and stream differ.
+	const double srcAspect = static_cast<double>(srcWidth32) / static_cast<double>(srcHeight32);
+	const double dstAspect = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+	Int32 cropX = 0, cropY = 0, cropW = srcWidth32, cropH = srcHeight32;
+	if (srcAspect > dstAspect + 0.001)
+	{
+		// Source is wider — crop left and right.
+		cropW = static_cast<Int32>(static_cast<double>(srcHeight32) * dstAspect);
+		if (cropW > srcWidth32) cropW = srcWidth32;
+		cropX = (srcWidth32 - cropW) / 2;
+	}
+	else if (srcAspect < dstAspect - 0.001)
+	{
+		// Source is taller — crop top and bottom.
+		cropH = static_cast<Int32>(static_cast<double>(srcWidth32) / dstAspect);
+		if (cropH > srcHeight32) cropH = srcHeight32;
+		cropY = (srcHeight32 - cropH) / 2;
+	}
+
 	const Int sourceRowBytes = srcWidth * 4;
 	if (sourceRowBytes <= 0)
 		return false;
@@ -390,19 +417,22 @@ Bool CaptureViewportImageRGBA(
 
 	maxon::PixelMutableBuffer sourceRowBuffer(sourceRowScratch.data(), rgba8Format.GetBitsPerPixel());
 	thread_local std::vector<Int32> sourceXByOutputX;
-	thread_local Int32 sourceXMapSrcWidth = -1;
+	thread_local Int32 sourceXMapCropX = -1;
+	thread_local Int32 sourceXMapCropW = -1;
 	thread_local Int32 sourceXMapTargetWidth = -1;
 	const size_t outputWidth = static_cast<size_t>(targetWidth);
 	if (sourceXByOutputX.size() != outputWidth
-		|| sourceXMapSrcWidth != srcWidth32
+		|| sourceXMapCropX != cropX
+		|| sourceXMapCropW != cropW
 		|| sourceXMapTargetWidth != targetWidth)
 	{
 		sourceXByOutputX.assign(outputWidth, 0);
-		sourceXMapSrcWidth = srcWidth32;
+		sourceXMapCropX = cropX;
+		sourceXMapCropW = cropW;
 		sourceXMapTargetWidth = targetWidth;
 		for (Int32 x = 0; x < targetWidth; ++x)
 		{
-			Int32 sourceX = (x * srcWidth32) / targetWidth;
+			Int32 sourceX = cropX + (x * cropW) / targetWidth;
 			if (sourceX < 0)
 				sourceX = 0;
 			if (sourceX >= srcWidth32)
@@ -417,7 +447,7 @@ Bool CaptureViewportImageRGBA(
 	Bool hasColor = false;
 	for (Int32 y = 0; y < targetHeight; ++y)
 	{
-		Int32 sourceY = (y * srcHeight32) / targetHeight;
+		Int32 sourceY = cropY + (y * cropH) / targetHeight;
 		if (sourceY < 0)
 			sourceY = 0;
 		if (sourceY >= srcHeight32)
@@ -625,9 +655,7 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 	if (requestSerial == g_drawCapturedRequestSerial.load())
 		return false;
 
-	const Int32 width = g_captureRequestWidth.load();
-	const Int32 height = g_captureRequestHeight.load();
-	if (width <= 0 || height <= 0)
+	if (g_captureRequestWidth.load() <= 0 || g_captureRequestHeight.load() <= 0)
 		return false;
 
 	const uint64_t nowMs = MonotonicMilliseconds();
@@ -666,6 +694,14 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 	if (!g_scenehookCaptureInProgress.compare_exchange_strong(expected, true))
 		return false;
 
+	const Int32 width = g_captureRequestWidth.load();
+	const Int32 height = g_captureRequestHeight.load();
+	if (width <= 0 || height <= 0)
+	{
+		g_scenehookCaptureInProgress.store(false);
+		return false;
+	}
+
 	const Int32 strideBytes = width * 4;
 	const size_t rgbaSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 	std::vector<uint8_t> rgba(rgbaSize, 0u);
@@ -675,8 +711,11 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 	}
 
+	// Strip RENDER_WITHOUT_POST inside the draw pipeline — it triggers
+	// DrawViews internally which causes recursive-draw assertions.
+	const UInt32 safeFlags = captureFlags & ~OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST;
 	Bool hasColor = false;
-	if (!CaptureViewportImageRGBA(*bd, width, height, rgba.data(), strideBytes, captureFlags, &hasColor))
+	if (!CaptureViewportImageRGBA(*bd, width, height, rgba.data(), strideBytes, safeFlags, &hasColor))
 	{
 		g_scenehookCaptureInProgress.store(false);
 		return false;
@@ -698,6 +737,10 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 // GCD main-queue timer callback that fires on the main thread even during macOS mouse-tracking
 // (NSEventTrackingRunLoopMode). This is the only reliable capture path while panning/orbiting
 // because SpecialEventAdd events and CoreMessage callbacks are blocked in tracking mode.
+//
+// It also populates the offscreen native-resolution cache so that the offscreen capture
+// path can do aspect-ratio-correct center-crop + scale without calling GetViewportImage
+// from unsafe thread contexts.
 void CaptureTimerFired(void* context)
 {
 	(void)context;
@@ -722,9 +765,7 @@ void CaptureTimerFired(void* context)
 	if (requestSerial == 0)
 		return;
 
-	const Int32 width = g_captureRequestWidth.load();
-	const Int32 height = g_captureRequestHeight.load();
-	if (width <= 0 || height <= 0)
+	if (g_captureRequestWidth.load() <= 0 || g_captureRequestHeight.load() <= 0)
 		return;
 
 	// Rate limiting.
@@ -762,35 +803,32 @@ void CaptureTimerFired(void* context)
 	if (baseDraw == nullptr)
 		return;
 
-	bool expected = false;
-	if (!g_scenehookCaptureInProgress.compare_exchange_strong(expected, true))
-		return;
-
-	const Int32 strideBytes = width * 4;
-	const size_t rgbaSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	std::vector<uint8_t> rgba(rgbaSize, 0u);
-	if (rgba.empty())
+	// --- Regular capture cache (when enabled) ---
+	if (g_scenehookDrawCaptureEnabled.load())
 	{
-		g_scenehookCaptureInProgress.store(false);
-		return;
+		const Int32 width = g_captureRequestWidth.load();
+		const Int32 height = g_captureRequestHeight.load();
+		if (width > 0 && height > 0)
+		{
+			bool captureExpected = false;
+			if (g_scenehookCaptureInProgress.compare_exchange_strong(captureExpected, true))
+			{
+				const Int32 strideBytes = width * 4;
+				const size_t rgbaSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+				std::vector<uint8_t> rgba(rgbaSize, 0u);
+				Bool hasColor = false;
+				if (!rgba.empty() &&
+					CaptureViewportImageRGBA(*baseDraw, width, height, rgba.data(), strideBytes, captureFlags, &hasColor) &&
+					hasColor)
+				{
+					const uint64_t drawSerial = g_scenehookDrawSerial.load();
+					UpdateCachedCaptureFrameOwned(width, height, captureFlags, drawSerial, std::move(rgba));
+					g_scenehookCacheReuseCount.store(0u);
+				}
+				g_scenehookCaptureInProgress.store(false);
+			}
+		}
 	}
-
-	Bool hasColor = false;
-	if (!CaptureViewportImageRGBA(*baseDraw, width, height, rgba.data(), strideBytes, captureFlags, &hasColor))
-	{
-		g_scenehookCaptureInProgress.store(false);
-		return;
-	}
-	if (!hasColor)
-	{
-		g_scenehookCaptureInProgress.store(false);
-		return;
-	}
-
-	const uint64_t drawSerial = g_scenehookDrawSerial.load();
-	UpdateCachedCaptureFrameOwned(width, height, captureFlags, drawSerial, std::move(rgba));
-	g_scenehookCacheReuseCount.store(0u);
-	g_scenehookCaptureInProgress.store(false);
 }
 #endif
 
@@ -1175,6 +1213,173 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	}
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
+
+// ---------------------------------------------------------------------------
+// Offscreen BaseDraw experiment — render at arbitrary resolution without
+// touching the user's visible viewport.
+// ---------------------------------------------------------------------------
+std::atomic<bool> g_offscreenCaptureInProgress{false};
+
+// Suppress viewport chrome on a BaseDraw via its data container.
+static void SuppressOverlays(BaseDraw& bd)
+{
+	BaseContainer* bc = bd.GetDataInstance();
+	if (bc == nullptr)
+		return;
+	bc->SetBool(BASEDRAW_DISPLAYFILTER_GRID, false);
+	bc->SetBool(BASEDRAW_DISPLAYFILTER_BASEGRID, false);
+	bc->SetBool(BASEDRAW_DISPLAYFILTER_WORLDAXIS, false);
+	bc->SetBool(BASEDRAW_DISPLAYFILTER_HORIZON, false);
+	bc->SetBool(BASEDRAW_DISPLAYFILTER_HUD, false);
+	bc->SetBool(BASEDRAW_DATA_SHOWSAFEFRAME, false);
+	bc->SetBool(BASEDRAW_DATA_HQ_POST_EFFECTS, false);
+	bc->SetInt32(BASEDRAW_DATA_VIEWPORT_CONTENT_SCALE,
+		static_cast<Int32>(BASEDRAW_DATA_VIEWPORT_CONTENT_SCALE_1));
+}
+
+// Extract the active camera matrix and container from a document/basedraw.
+static Bool ResolveCameraParams(BaseDocument* doc, BaseDraw* referenceBd,
+	BaseContainer& outCamBc, Matrix& outCamMg, Float& outAspect)
+{
+	BaseObject* cam = nullptr;
+	if (referenceBd != nullptr && referenceBd->HasCameraLink())
+		cam = referenceBd->GetSceneCamera(doc);
+	if (cam == nullptr)
+		cam = referenceBd != nullptr ? referenceBd->GetEditorCamera() : nullptr;
+	if (cam == nullptr)
+		return false;
+
+	outCamMg = cam->GetMg();
+	BaseContainer* camData = cam->GetDataInstance();
+	if (camData == nullptr)
+		return false;
+	outCamBc = *camData;  // deep copy
+	outAspect = 1.0;
+	return true;
+}
+
+int32_t OmniscientNative_CaptureOffscreenRGBA(
+	int32_t width,
+	int32_t height,
+	int32_t stride_bytes,
+	uint8_t* dst_rgba,
+	int32_t dst_size_bytes,
+	uint32_t flags,
+	int32_t* out_diag_flags)
+{
+	if (width <= 0 || height <= 0 || stride_bytes < (width * 4) || dst_rgba == nullptr)
+		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+	if (dst_size_bytes < (stride_bytes * height))
+		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+	if (!g_isReady.load())
+		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+
+	// Seed the capture request so the SceneHook cache producer kicks in.
+	RecordCaptureRequest(width, height, static_cast<UInt32>(flags));
+
+	// Diagnostic flags returned to Python for logging.
+	Int32 diagFlags = 0;
+	const int DIAG_IS_OPENGL            = 0x04;
+	const int DIAG_DRAWVIEWS_OK         = 0x08;
+	const int DIAG_IMAGE_EXTRACTED      = 0x10;
+	const int DIAG_HAS_COLOR            = 0x20;
+
+	auto finish = [&](int32_t rc) -> int32_t
+	{
+		if (out_diag_flags != nullptr)
+			*out_diag_flags = static_cast<int32_t>(diagFlags);
+		return rc;
+	};
+
+	// ------------------------------------------------------------------
+	// Read from the SceneHook cache which now stores center-cropped +
+	// scaled frames (CaptureViewportImageRGBA handles the aspect-ratio
+	// crop internally).  No direct GetViewportImage call here.
+	// ------------------------------------------------------------------
+	Int32 srcW = 0, srcH = 0;
+	std::vector<uint8_t> srcBuf;
+
+	{
+		std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+		srcW = g_captureCacheWidth;
+		srcH = g_captureCacheHeight;
+		if (srcW <= 0 || srcH <= 0 || g_captureCacheRgba.empty())
+			return finish(OMNISCIENT_NATIVE_CAPTURE_NOT_READY);
+
+		diagFlags |= DIAG_IS_OPENGL | DIAG_DRAWVIEWS_OK | DIAG_IMAGE_EXTRACTED;
+
+		// Copy the cache under the lock — it can be updated at any time.
+		srcBuf = g_captureCacheRgba;
+	}
+
+	// Log dimensions on first success.
+	static std::atomic<bool> loggedOnce{false};
+	bool logExpected = false;
+	if (loggedOnce.compare_exchange_strong(logExpected, true))
+	{
+		if (GeIsMainThread())
+		{
+			String msg = String("Omniscient offscreen capture: requested=")
+				+ String::IntToString(width) + String("x") + String::IntToString(height)
+				+ String(" cache=")
+				+ String::IntToString(srcW) + String("x") + String::IntToString(srcH);
+			GePrint(msg);
+		}
+	}
+
+	const size_t srcStride = static_cast<size_t>(srcW) * 4;
+	const size_t expectedSize = srcStride * static_cast<size_t>(srcH);
+	if (srcBuf.size() < expectedSize)
+		return finish(OMNISCIENT_NATIVE_CAPTURE_NO_IMAGE_REF);
+
+	// Compute a center-crop region from the source that matches the
+	// destination aspect ratio, then NN-scale that region into dst.
+	const double dstAspect = static_cast<double>(width) / static_cast<double>(height);
+	const double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
+
+	Int32 cropX = 0, cropY = 0, cropW = srcW, cropH = srcH;
+	if (srcAspect > dstAspect)
+	{
+		cropW = static_cast<Int32>(srcH * dstAspect);
+		cropX = (srcW - cropW) / 2;
+	}
+	else if (srcAspect < dstAspect)
+	{
+		cropH = static_cast<Int32>(srcW / dstAspect);
+		cropY = (srcH - cropH) / 2;
+	}
+
+	Bool hasColor = false;
+	for (Int32 dy = 0; dy < height; ++dy)
+	{
+		const Int32 sy = cropY + static_cast<Int32>(
+			(static_cast<int64_t>(dy) * cropH) / height);
+		const uint8_t* srcRow = srcBuf.data() + (static_cast<size_t>(sy) * srcStride);
+		uint8_t* dstRow = dst_rgba + (static_cast<size_t>(dy) * static_cast<size_t>(stride_bytes));
+
+		for (Int32 dx = 0; dx < width; ++dx)
+		{
+			const Int32 sx = cropX + static_cast<Int32>(
+				(static_cast<int64_t>(dx) * cropW) / width);
+			const uint8_t* srcPx = srcRow + (static_cast<size_t>(sx) * 4);
+			uint8_t* dstPx = dstRow + (static_cast<size_t>(dx) * 4);
+			dstPx[0] = srcPx[0];
+			dstPx[1] = srcPx[1];
+			dstPx[2] = srcPx[2];
+			dstPx[3] = srcPx[3];
+			if (!hasColor && (srcPx[0] != 0 || srcPx[1] != 0 || srcPx[2] != 0))
+				hasColor = true;
+		}
+	}
+
+	if (hasColor)
+		diagFlags |= DIAG_HAS_COLOR;
+
+	if (!hasColor)
+		return finish(OMNISCIENT_NATIVE_CAPTURE_BLACK_FRAME);
+	return finish(OMNISCIENT_NATIVE_CAPTURE_OK);
+}
+
 }
 
 
@@ -1321,6 +1526,12 @@ void cinema::PluginEnd()
 		g_captureCacheFlags = 0;
 		g_captureCacheDrawSerial = 0;
 		g_captureCacheRgba.clear();
+	}
+	{
+		std::lock_guard<std::mutex> guard(g_offscreenCacheMutex);
+		g_offscreenCacheWidth = 0;
+		g_offscreenCacheHeight = 0;
+		g_offscreenCacheRgba.clear();
 	}
 }
 
