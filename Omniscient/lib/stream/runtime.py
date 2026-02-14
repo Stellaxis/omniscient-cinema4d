@@ -150,6 +150,8 @@ class StreamRuntime:
         self._control_disconnected_since = 0.0
         self._webrtc_connected_once = False
         self._webrtc_disconnected_since = 0.0
+        self._ready_not_ready_since = 0.0
+        self._last_peer_session_instance = ""
         self._last_reconnect_request_ts = 0.0
         self._last_qr_opened_path: Optional[str] = None
         self._last_timeline_snapshot_ts = 0.0
@@ -180,6 +182,9 @@ class StreamRuntime:
         )
         self._status_unknown_grace_s = self._env_float(
             "OMNISCIENT_C4D_STATUS_UNKNOWN_GRACE", 5.0, min_value=0.0
+        )
+        self._webrtc_preconnect_ready_false_grace_s = self._env_float(
+            "OMNISCIENT_C4D_WEBRTC_PRECONNECT_READY_FALSE_GRACE", 1.5, min_value=0.0
         )
         self._reconnect_request_cooldown_s = self._env_float(
             "OMNISCIENT_C4D_RECONNECT_COOLDOWN", 5.0, min_value=0.5
@@ -434,6 +439,28 @@ class StreamRuntime:
         """iOS navigated away or disconnected.  Immediately restart the
         session (keeping pairing/signaling alive) so the QR code becomes
         active again without waiting for WebRTC timeout detection."""
+        goodbye_session_instance = self._extract_message_session_instance(payload)
+        active_session_instance = str(self._last_peer_session_instance or "").strip()
+        if (
+            goodbye_session_instance
+            and active_session_instance
+            and goodbye_session_instance != active_session_instance
+        ):
+            logger.info(
+                "Ignoring stale goodbye from old iOS session instance (%s != %s)",
+                goodbye_session_instance,
+                active_session_instance,
+            )
+            self.diagnostics.record(
+                "info",
+                "runtime",
+                "Ignored stale iOS goodbye",
+                {
+                    "goodbye_session_instance": goodbye_session_instance,
+                    "active_session_instance": active_session_instance,
+                },
+            )
+            return
         logger.info("Received goodbye from iOS; triggering immediate session recovery")
         self.diagnostics.record("info", "runtime", "iOS goodbye received")
         self._request_session_recovery("ios_goodbye", immediate=True)
@@ -564,6 +591,49 @@ class StreamRuntime:
             if raw in ("0", "false", "no", "off"):
                 return False
         return None
+
+    @staticmethod
+    def _extract_session_instance_token(payload: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        value = payload.get("sessionInstanceId")
+        if value is None:
+            return ""
+        try:
+            token = str(value).strip()
+        except Exception:
+            return ""
+        return token
+
+    @classmethod
+    def _extract_ready_peer_session_instance(cls, ready_raw: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(ready_raw, dict):
+            return ""
+
+        peer = ready_raw.get("peer")
+        if isinstance(peer, dict):
+            token = cls._extract_session_instance_token(peer)
+            if token:
+                return token
+
+        peer_by_role = ready_raw.get("peerByRole")
+        if isinstance(peer_by_role, dict):
+            preferred = peer_by_role.get("answerer") or peer_by_role.get("ios")
+            if isinstance(preferred, dict):
+                token = cls._extract_session_instance_token(preferred)
+                if token:
+                    return token
+            for value in peer_by_role.values():
+                if not isinstance(value, dict):
+                    continue
+                token = cls._extract_session_instance_token(value)
+                if token:
+                    return token
+        return ""
+
+    @classmethod
+    def _extract_message_session_instance(cls, message: Optional[Dict[str, Any]]) -> str:
+        return cls._extract_session_instance_token(message)
 
     @staticmethod
     def _env_float(name: str, default: float, min_value: float = 0.0) -> float:
@@ -793,6 +863,8 @@ class StreamRuntime:
 
             self._webrtc_connected_once = False
             self._webrtc_disconnected_since = 0.0
+            self._ready_not_ready_since = 0.0
+            self._last_peer_session_instance = ""
             self._last_reconnect_request_ts = 0.0
             self._last_ready_poll_ts = 0.0
             self._last_timeline_snapshot_ts = 0.0
@@ -843,6 +915,8 @@ class StreamRuntime:
             self._ready_state = None
             self._webrtc_connected_once = False
             self._webrtc_disconnected_since = 0.0
+            self._ready_not_ready_since = 0.0
+            self._last_peer_session_instance = ""
             self._status_unknown_since = 0.0
             self._control_disconnected_since = 0.0
             self.pairing_info = None
@@ -1121,16 +1195,73 @@ class StreamRuntime:
         if ready is None:
             return
 
+        prev_ready = None if self._ready_state is None else self._ready_state.ready
+        prev_session_instance = str(self._last_peer_session_instance or "").strip()
+        session_instance = self._extract_ready_peer_session_instance(ready.raw)
+
+        if (
+            ready.ready
+            and session_instance
+            and prev_session_instance
+            and session_instance != prev_session_instance
+            and self.session.status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED)
+            and self._desired_running
+        ):
+            self._last_peer_session_instance = session_instance
+            self._ready_not_ready_since = 0.0
+            self._ready_state = ready
+            self.diagnostics.record(
+                "warning",
+                "pairing",
+                "iOS session instance changed while active; recovering",
+                {
+                    "previous": prev_session_instance,
+                    "current": session_instance,
+                },
+            )
+            self._request_session_recovery("ios_session_instance_changed", immediate=True)
+            return
+
         changed = self._ready_state is None or (self._ready_state.ready != ready.ready)
         self._ready_state = ready
         if changed:
             self.diagnostics.record("info", "pairing", "Ready state changed", {"ready": ready.ready})
+
+        if ready.ready:
+            self._ready_not_ready_since = 0.0
+            if session_instance:
+                self._last_peer_session_instance = session_instance
+        else:
+            self._last_peer_session_instance = ""
+            if prev_ready is True and self._ready_not_ready_since <= 0.0:
+                self._ready_not_ready_since = now
+            elif self._ready_not_ready_since > 0.0 and (
+                self.session.status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED)
+                and not self._webrtc_connected_once
+                and self._desired_running
+            ):
+                elapsed = now - self._ready_not_ready_since
+                if elapsed >= self._webrtc_preconnect_ready_false_grace_s:
+                    self._ready_not_ready_since = now
+                    self.diagnostics.record(
+                        "warning",
+                        "pairing",
+                        "Ready=false before first WebRTC connect; recovering stale pre-connect state",
+                        {
+                            "elapsed_s": round(elapsed, 3),
+                            "grace_s": self._webrtc_preconnect_ready_false_grace_s,
+                            "previous_ready": prev_ready,
+                        },
+                    )
+                    self._request_session_recovery("preconnect_ready_false", immediate=True)
 
     def _reset_health_tracking(self) -> None:
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
         self._webrtc_connected_once = False
+        self._ready_not_ready_since = 0.0
+        self._last_peer_session_instance = ""
         self._stale_main_event_consecutive = 0
         self._last_reconnect_request_ts = 0.0
         self._last_control_udp_rx_ts = 0.0

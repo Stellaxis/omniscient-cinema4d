@@ -239,6 +239,104 @@ class CapturePumpPolicyTests(unittest.TestCase):
             runtime.shutdown()
 
 
+class ReadyAndGoodbyeSessionInstanceTests(unittest.TestCase):
+    def test_extract_ready_peer_session_instance_prefers_flat_peer(self):
+        token = StreamRuntime._extract_ready_peer_session_instance(
+            {"peer": {"sessionInstanceId": "abc-123"}}
+        )
+        self.assertEqual(token, "abc-123")
+
+    def test_extract_ready_peer_session_instance_falls_back_to_peer_by_role(self):
+        token = StreamRuntime._extract_ready_peer_session_instance(
+            {
+                "peerByRole": {
+                    "answerer": {"sessionInstanceId": "ios-token"},
+                    "offerer": {"sessionInstanceId": "browser-token"},
+                }
+            }
+        )
+        self.assertEqual(token, "ios-token")
+
+    def test_handle_goodbye_ignores_stale_session_instance(self):
+        runtime = StreamRuntime()
+        calls = []
+        original_recovery = runtime._request_session_recovery
+        try:
+            runtime._last_peer_session_instance = "active-session"
+            runtime._request_session_recovery = lambda reason, immediate=False: calls.append((reason, immediate)) or True
+            runtime._handle_goodbye({"type": "goodbye", "sessionInstanceId": "old-session"})
+            self.assertEqual(calls, [])
+        finally:
+            runtime._request_session_recovery = original_recovery
+            runtime.shutdown()
+
+    def test_poll_ready_state_triggers_recovery_on_session_instance_change(self):
+        runtime = StreamRuntime()
+        calls = []
+        original_ready_state = runtime.signaling.ready_state
+        original_recovery = runtime._request_session_recovery
+        try:
+            runtime._desired_running = True
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime.session.status.signaling_url = "http://example.invalid"
+            runtime.session.status.session_id = "session-a"
+            runtime._last_ready_poll_ts = -100.0
+            runtime._ready_state = type("Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "old"}}})()
+            runtime._last_peer_session_instance = "old"
+
+            runtime.signaling.ready_state = lambda _u, _s: type(
+                "Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "new"}}}
+            )()
+            runtime._request_session_recovery = (
+                lambda reason, immediate=False: calls.append((reason, immediate)) or True
+            )
+
+            runtime._poll_ready_state()
+            self.assertEqual(calls, [("ios_session_instance_changed", True)])
+        finally:
+            runtime.signaling.ready_state = original_ready_state
+            runtime._request_session_recovery = original_recovery
+            runtime.shutdown()
+
+    def test_poll_ready_state_preconnect_ready_false_recovers_after_grace(self):
+        runtime = StreamRuntime()
+        calls = []
+        original_ready_state = runtime.signaling.ready_state
+        original_recovery = runtime._request_session_recovery
+        try:
+            runtime._desired_running = True
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime.session.status.signaling_url = "http://example.invalid"
+            runtime.session.status.session_id = "session-a"
+            runtime._webrtc_connected_once = False
+            runtime._webrtc_preconnect_ready_false_grace_s = 1.0
+            runtime._last_ready_poll_ts = -100.0
+            runtime._ready_state = type("Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "old"}}})()
+            runtime._last_peer_session_instance = "old"
+
+            runtime.signaling.ready_state = lambda _u, _s: type("Ready", (), {"ready": False, "raw": {}})()
+            runtime._request_session_recovery = (
+                lambda reason, immediate=False: calls.append((reason, immediate)) or True
+            )
+
+            import stream.runtime as runtime_module
+
+            original_monotonic = runtime_module.time.monotonic
+            monotonic_values = iter((10.0, 12.2))
+            runtime_module.time.monotonic = lambda: next(monotonic_values)
+            try:
+                runtime._poll_ready_state()
+                runtime._poll_ready_state()
+            finally:
+                runtime_module.time.monotonic = original_monotonic
+
+            self.assertEqual(calls, [("preconnect_ready_false", True)])
+        finally:
+            runtime.signaling.ready_state = original_ready_state
+            runtime._request_session_recovery = original_recovery
+            runtime.shutdown()
+
+
 class ConfigApplyPolicyTests(unittest.TestCase):
     def test_noop_config_is_ignored(self):
         runtime = StreamRuntime()
