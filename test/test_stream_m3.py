@@ -80,6 +80,69 @@ class MainThreadEventStateTests(unittest.TestCase):
 
 
 class RuntimeDefaultsTests(unittest.TestCase):
+    class _DispatchResult:
+        success = True
+        message = "ok"
+
+    def test_registers_camera_control_alias_message_types(self):
+        runtime = StreamRuntime()
+        try:
+            known = runtime.router.known_message_types()
+            self.assertIn("cam_pose", known)
+            self.assertIn("cam_stabilization", known)
+        finally:
+            runtime.shutdown()
+
+    def test_drops_live_control_messages_while_paused(self):
+        runtime = StreamRuntime()
+        try:
+            runtime.session.status.phase = SessionPhase.PAUSED
+            runtime._effective_paused_last = True
+            calls = []
+            runtime.actions.dispatch = lambda msg_type, payload: calls.append((msg_type, payload)) or self._DispatchResult()
+            runtime._dispatch_action({"type": "cam_motion", "viewMatrix": {"col0": [1, 0, 0, 0]}})
+            self.assertEqual(calls, [])
+            counters = runtime.diagnostics.snapshot().get("counters", {})
+            self.assertEqual(int(counters.get("control_messages_dropped_paused", 0)), 1)
+        finally:
+            runtime.shutdown()
+
+    def test_allows_non_live_control_messages_while_paused(self):
+        runtime = StreamRuntime()
+        try:
+            runtime.session.status.phase = SessionPhase.PAUSED
+            runtime._effective_paused_last = True
+            calls = []
+            runtime.actions.dispatch = lambda msg_type, payload: calls.append((msg_type, payload)) or self._DispatchResult()
+            runtime._dispatch_action({"type": "focal_length", "focalLength": 35.0})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "focal_length")
+        finally:
+            runtime.shutdown()
+
+    def test_sync_effective_pause_transition_flushes_buffers(self):
+        runtime = StreamRuntime()
+        try:
+            transitions = []
+            runtime.actions.clear_live_control_buffers = lambda: transitions.append("cleared")
+            runtime.actions.action_queue.clear = lambda: 2
+
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime._remote_paused = False
+            runtime._effective_paused_last = False
+
+            runtime._remote_paused = True
+            runtime._sync_effective_pause_transition()
+            self.assertEqual(transitions, ["cleared"])
+            self.assertTrue(runtime._effective_paused_last)
+
+            runtime._remote_paused = False
+            runtime._sync_effective_pause_transition()
+            self.assertEqual(transitions, ["cleared", "cleared"])
+            self.assertFalse(runtime._effective_paused_last)
+        finally:
+            runtime.shutdown()
+
     def test_control_only_defaults_to_disabled(self):
         key = "OMNISCIENT_C4D_CONTROL_ONLY"
         original = os.environ.get(key)

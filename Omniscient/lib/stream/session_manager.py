@@ -69,7 +69,8 @@ class StreamSessionManager:
             self.viewport_capture.stop()
             return False
 
-        if not self.helper_process.wait_until_ready(timeout_s=30.0):
+        helper_ready_timeout_s = self.helper_process.config.ready_timeout_s()
+        if not self.helper_process.wait_until_ready(timeout_s=helper_ready_timeout_s):
             self._set_error("Helper did not become ready")
             self.helper_process.stop()
             self.viewport_capture.stop()

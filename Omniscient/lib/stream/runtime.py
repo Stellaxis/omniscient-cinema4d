@@ -36,6 +36,9 @@ OMNISCIENT_STREAM_EVENT_ID = 1063031
 DEFAULT_CONTROL_UDP_PORT = 34951
 DEFAULT_TO_IOS_UDP_PORT = 34952
 DEFAULT_SIGNALING_URL = "https://omniscient-app.com"
+LIVE_CONTROL_TYPES_WHILE_PAUSED = frozenset(
+    ("cam_fps", "cam_motion", "cam_pose", "timeline", "camera_record")
+)
 
 
 @dataclass
@@ -157,6 +160,14 @@ class StreamRuntime:
         self._last_timeline_snapshot_ts = 0.0
         self._last_latency_report_ts = 0.0
         self._last_latency_log_ts = 0.0
+        self._watchdog_suppressed_until = 0.0
+        self._last_receiver_latency_metrics: Optional[Dict[str, Any]] = None
+        self._last_receiver_latency_metrics_ts = 0.0
+        self._receiver_report_count = 0
+        self._receiver_high_latency_streak = 0
+        self._last_receiver_latency_resync_ts = 0.0
+        self._last_adaptive_capture_log_ts = 0.0
+        self._timeline_state_send_count = 0
         self._last_native_perf_log_ts = 0.0
         self._last_native_perf_copy_bytes = 0
         self._last_mainthread_perf_log_ts = 0.0
@@ -167,6 +178,9 @@ class StreamRuntime:
         self._stale_main_event_consecutive = 0
         self._last_control_udp_rx_ts = 0.0
         self._clock_sync_samples_ms: Deque[float] = deque(maxlen=120)
+        self._remote_paused = False
+        self._effective_paused_last: Optional[bool] = None
+        self._last_paused_control_drop_log_ts = 0.0
 
         self._helper_reachable_state = DebouncedBooleanState()
         self._webrtc_state = DebouncedBooleanState()
@@ -246,7 +260,7 @@ class StreamRuntime:
         perf_profile = str(os.environ.get("OMNISCIENT_C4D_PERF_PROFILE", "production")).strip().lower()
         if perf_profile in ("production", "prod"):
             self._perf_profile = "production"
-            profile_floor_default = 30
+            profile_floor_default = 60
             profile_adaptive_capture_default = True
         else:
             self._perf_profile = "ab"
@@ -265,6 +279,35 @@ class StreamRuntime:
             os.environ["OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE"] = (
                 "1" if profile_adaptive_capture_default else "0"
             )
+        self._receiver_adaptive_capture_enabled = (
+            str(
+                os.environ.get(
+                    "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_CAPTURE",
+                    "1" if profile_adaptive_capture_default else "0",
+                )
+            )
+            .strip()
+            .lower()
+            in ("1", "true", "yes", "on")
+        )
+        self._receiver_adaptive_capture_headroom_fps = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_HEADROOM_FPS", 2.0, min_value=0.0
+        )
+        self._receiver_adaptive_capture_min_fps = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_MIN_FPS", 20.0, min_value=1.0
+        )
+        self._receiver_adaptive_capture_min_delta_fps = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_MIN_DELTA_FPS", 3.0, min_value=0.0
+        )
+        self._receiver_adaptive_capture_metrics_stale_s = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_METRICS_STALE_S", 3.0, min_value=0.0
+        )
+        self._receiver_adaptive_capture_log_interval_s = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_LOG_INTERVAL_S", 5.0, min_value=0.5
+        )
+        self._receiver_latency_resync_cooldown_s = self._env_float(
+            "OMNISCIENT_C4D_RECEIVER_RESYNC_COOLDOWN_S", 2.5, min_value=0.0
+        )
         self._direct_native_capture_pump = (
             str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "1")).strip().lower()
             in ("1", "true", "yes", "on")
@@ -348,9 +391,9 @@ class StreamRuntime:
 
         if "OMNISCIENT_C4D_TARGET_FPS" in os.environ:
             try:
-                self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30")))
+                self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "60")))
             except (TypeError, ValueError):
-                self.session.config.target_fps = 30
+                self.session.config.target_fps = 60
         self.session.config.target_fps = max(int(self._target_fps_floor), int(self.session.config.target_fps))
         self.actions.set_target_fps(self.session.config.target_fps)
 
@@ -373,6 +416,7 @@ class StreamRuntime:
                 os.environ.get("OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED", "0").lower()
                 in ("1", "true", "yes", "on")
             )
+        self.actions.set_latency_telemetry_enabled(self.session.config.latency_telemetry_enabled)
         self.session.config.width, self.session.config.height = self._fit_dimensions_to_slot(
             self.session.config.width,
             self.session.config.height,
@@ -403,7 +447,9 @@ class StreamRuntime:
     def _register_control_handlers(self) -> None:
         handled_types = (
             "cam_motion",
+            "cam_pose",
             "cam_fps",
+            "cam_stabilization",
             "timeline",
             "viewport_mode",
             "config",
@@ -411,6 +457,7 @@ class StreamRuntime:
             "camera_record",
             "playerReady",
             "clock_sync_ping",
+            "latency_report",
         )
         for msg_type in handled_types:
             self.router.register_handler(msg_type, self._dispatch_action)
@@ -421,6 +468,19 @@ class StreamRuntime:
         recv_epoch_ns = time.time_ns()
         if msg_type == "clock_sync_ping":
             self._record_clock_sync_ping(payload, recv_epoch_ns)
+        if msg_type == "latency_report":
+            self._record_receiver_latency_report(payload)
+            self.diagnostics.increment("receiver_latency_reports_received")
+            return
+        if msg_type in ("cam_motion", "cam_pose", "cam_fps", "timeline", "viewport_mode", "focal_length", "camera_record"):
+            payload["__omniscient_recv_epoch_ns"] = int(recv_epoch_ns)
+        if self._should_drop_live_control_while_paused(msg_type):
+            now = time.monotonic()
+            if (now - self._last_paused_control_drop_log_ts) >= 1.0:
+                self._last_paused_control_drop_log_ts = now
+                logger.info("Dropping live control packet while paused (type=%s)", msg_type)
+            self.diagnostics.increment("control_messages_dropped_paused")
+            return
 
         result = self.actions.dispatch(msg_type, payload)
         if not result.success:
@@ -463,6 +523,7 @@ class StreamRuntime:
             return
         logger.info("Received goodbye from iOS; triggering immediate session recovery")
         self.diagnostics.record("info", "runtime", "iOS goodbye received")
+        self._suppress_watchdogs(5.0)
         self._request_session_recovery("ios_goodbye", immediate=True)
 
     def _apply_stream_config(self, payload: Dict[str, Any]) -> None:
@@ -552,6 +613,7 @@ class StreamRuntime:
             self.session.configure_session(cfg)
             self._last_applied_config_signature = signature
             self.actions.set_target_fps(cfg.target_fps)
+            self.actions.set_latency_telemetry_enabled(cfg.latency_telemetry_enabled)
             if self.session.status.phase == SessionPhase.RUNNING:
                 self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record(
@@ -604,6 +666,66 @@ class StreamRuntime:
         except Exception:
             return ""
         return token
+
+    @classmethod
+    def _extract_remote_paused_from_helper_status(cls, helper_status: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(helper_status, dict):
+            return False
+        peer = helper_status.get("peer")
+        if isinstance(peer, dict):
+            parsed = cls._parse_bool(peer.get("paused"))
+            if parsed is not None:
+                return bool(parsed)
+
+        peer_by_role = helper_status.get("peerByRole")
+        if isinstance(peer_by_role, dict):
+            preferred = peer_by_role.get("answerer") or peer_by_role.get("ios")
+            candidates = []
+            if isinstance(preferred, dict):
+                candidates.append(preferred)
+            for value in peer_by_role.values():
+                if isinstance(value, dict) and value is not preferred:
+                    candidates.append(value)
+            for candidate in candidates:
+                parsed = cls._parse_bool(candidate.get("paused"))
+                if parsed is not None:
+                    return bool(parsed)
+        return False
+
+    def _is_effectively_paused(self) -> bool:
+        return bool(self.session.status.phase == SessionPhase.PAUSED or self._remote_paused)
+
+    def _should_drop_live_control_while_paused(self, msg_type: str) -> bool:
+        if not msg_type:
+            return False
+        return bool(self._is_effectively_paused() and msg_type in LIVE_CONTROL_TYPES_WHILE_PAUSED)
+
+    def _update_remote_paused_state(self, helper_status: Optional[Dict[str, Any]]) -> None:
+        remote_paused = self._extract_remote_paused_from_helper_status(helper_status)
+        self._remote_paused = bool(remote_paused)
+
+    def _sync_effective_pause_transition(self) -> None:
+        effective_paused = self._is_effectively_paused()
+        previous = self._effective_paused_last
+        if previous is None:
+            self._effective_paused_last = effective_paused
+            return
+        if bool(previous) == bool(effective_paused):
+            return
+
+        transition_reason = "pause_enter" if effective_paused else "pause_exit"
+        self.actions.clear_live_control_buffers()
+        dropped_actions = self.actions.action_queue.clear()
+        self._effective_paused_last = effective_paused
+        self.diagnostics.record(
+            "info",
+            "control",
+            "Cleared live control buffers",
+            {
+                "reason": transition_reason,
+                "dropped_actions": int(dropped_actions),
+            },
+        )
 
     @classmethod
     def _extract_ready_peer_session_instance(cls, ready_raw: Optional[Dict[str, Any]]) -> str:
@@ -778,6 +900,28 @@ class StreamRuntime:
             self.diagnostics.increment("state_publish_udp_errors")
 
     def _publish_state(self, msg_type: str, payload: Dict[str, Any]) -> None:
+        if msg_type == "control_trace_applied":
+            try:
+                self.session.viewport_capture.update_control_trace(payload)
+            except Exception:
+                logger.exception("Failed updating viewport control trace")
+            return
+        if msg_type == "timeline_state":
+            self._timeline_state_send_count += 1
+            telemetry_enabled = bool(
+                payload.get("latency_telemetry_enabled", payload.get("latencyTelemetryEnabled", False))
+            )
+            self.diagnostics.set_counter("timeline_state_sent_count", self._timeline_state_send_count)
+            self.diagnostics.set_counter("timeline_state_latency_telemetry_enabled", int(telemetry_enabled))
+            count = self._timeline_state_send_count
+            if count <= 3 or count % 60 == 0:
+                logger.info(
+                    "Published timeline_state #%d: frame=%s fps=%s telemetry=%s",
+                    count,
+                    payload.get("frame"),
+                    payload.get("fps"),
+                    telemetry_enabled,
+                )
         enriched = dict(payload)
         enriched["type"] = msg_type
         self.state_publisher.publish(msg_type, enriched)
@@ -872,6 +1016,9 @@ class StreamRuntime:
             self._recovery_attempt = 0
             self._next_recovery_allowed_ts = 0.0
             self._last_recovery_reason = ""
+            self._remote_paused = False
+            self._effective_paused_last = None
+            self._last_paused_control_drop_log_ts = 0.0
             self._reset_health_tracking()
             self._last_native_perf_log_ts = 0.0
             self._last_native_perf_copy_bytes = 0
@@ -919,6 +1066,9 @@ class StreamRuntime:
             self._last_peer_session_instance = ""
             self._status_unknown_since = 0.0
             self._control_disconnected_since = 0.0
+            self._remote_paused = False
+            self._effective_paused_last = None
+            self._last_paused_control_drop_log_ts = 0.0
             self.pairing_info = None
             self._reset_health_tracking()
 
@@ -937,6 +1087,7 @@ class StreamRuntime:
     def pause_stream(self) -> bool:
         ok = self.session.pause_session()
         if ok:
+            self._sync_effective_pause_transition()
             self.diagnostics.record("info", "runtime", "Stream paused")
             self._post_main_thread_event()
         return ok
@@ -944,6 +1095,7 @@ class StreamRuntime:
     def resume_stream(self) -> bool:
         ok = self.session.resume_session()
         if ok:
+            self._sync_effective_pause_transition()
             self.diagnostics.record("info", "runtime", "Stream resumed")
             self._post_main_thread_event()
             # Request a keyframe on a background thread after a short delay
@@ -1072,6 +1224,8 @@ class StreamRuntime:
             try:
                 helper_status = self.session.poll_helper_status(timeout_s=0.2)
                 self._helper_reachable = helper_status is not None
+                self._update_remote_paused_state(helper_status)
+                self._sync_effective_pause_transition()
                 self._track_helper_health(helper_status)
                 self._track_connection_state(helper_status)
                 self._publish_latency_report(helper_status)
@@ -1095,9 +1249,7 @@ class StreamRuntime:
                     self._poll_stop.wait(0.05)
                     continue
 
-                cfg = self.session.config
-                fps = max(1, int(cfg.target_fps))
-                interval = 1.0 / float(fps)
+                interval = 1.0 / max(1.0, float(self._effective_capture_fps(time.monotonic())))
 
                 now = time.monotonic()
                 if next_deadline <= 0.0:
@@ -1242,6 +1394,8 @@ class StreamRuntime:
             ):
                 elapsed = now - self._ready_not_ready_since
                 if elapsed >= self._webrtc_preconnect_ready_false_grace_s:
+                    if self._watchdogs_suppressed(now):
+                        return
                     self._ready_not_ready_since = now
                     self.diagnostics.record(
                         "warning",
@@ -1259,13 +1413,19 @@ class StreamRuntime:
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
-        self._webrtc_connected_once = False
         self._ready_not_ready_since = 0.0
         self._last_peer_session_instance = ""
         self._stale_main_event_consecutive = 0
         self._last_reconnect_request_ts = 0.0
         self._last_control_udp_rx_ts = 0.0
+        self._watchdog_suppressed_until = 0.0
         self._clock_sync_samples_ms.clear()
+        self._last_receiver_latency_metrics = None
+        self._last_receiver_latency_metrics_ts = 0.0
+        self._receiver_report_count = 0
+        self._receiver_high_latency_streak = 0
+        self._last_receiver_latency_resync_ts = 0.0
+        self._last_adaptive_capture_log_ts = 0.0
         self._helper_reachable_state = DebouncedBooleanState()
         self._webrtc_state = DebouncedBooleanState()
         self._control_state = DebouncedBooleanState()
@@ -1302,6 +1462,8 @@ class StreamRuntime:
         now = time.monotonic()
         helper_exit_code = self.helper_process.poll()
         if helper_exit_code is not None:
+            if self._watchdogs_suppressed(now):
+                return
             self.diagnostics.increment("helper_process_exits")
             self.diagnostics.record(
                 "error",
@@ -1419,6 +1581,7 @@ class StreamRuntime:
             now = time.monotonic()
             if (not immediate) and now < self._next_recovery_allowed_ts:
                 return False
+            self._suppress_watchdogs(5.0, now_monotonic=now)
 
             self._last_recovery_reason = str(reason)
             self._recovery_thread = threading.Thread(
@@ -1503,6 +1666,15 @@ class StreamRuntime:
             self._recovery_in_progress = False
             self._recovery_thread = None
 
+    def _suppress_watchdogs(self, duration_s: float, *, now_monotonic: Optional[float] = None) -> None:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        until = now + max(0.0, float(duration_s))
+        self._watchdog_suppressed_until = max(float(self._watchdog_suppressed_until), until)
+
+    def _watchdogs_suppressed(self, now_monotonic: Optional[float] = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        return now < float(self._watchdog_suppressed_until)
+
     @staticmethod
     def _safe_float(value: Any, default: float = 0.0) -> float:
         try:
@@ -1541,6 +1713,176 @@ class StreamRuntime:
         self.diagnostics.set_gauge("clock_sync_age_ms_latest", age_ms)
         self.diagnostics.set_gauge("clock_sync_age_ms_avg", self._series_avg(self._clock_sync_samples_ms))
         self.diagnostics.set_gauge("clock_sync_age_ms_p95", self._series_p95(self._clock_sync_samples_ms))
+
+    def _record_receiver_latency_report(self, payload: Dict[str, Any]) -> None:
+        if not self.session.config.latency_telemetry_enabled:
+            self._last_receiver_latency_metrics = None
+            self._last_receiver_latency_metrics_ts = 0.0
+            self._receiver_report_count = 0
+            self._receiver_high_latency_streak = 0
+            self._last_receiver_latency_resync_ts = 0.0
+            return
+        if str(payload.get("source", "")).strip() != "ios_receiver":
+            return
+
+        self._last_receiver_latency_metrics = dict(payload)
+        self._last_receiver_latency_metrics_ts = time.monotonic()
+        self._receiver_report_count += 1
+        self.diagnostics.set_counter("receiver_latency_report_count", self._receiver_report_count)
+
+        video_fps = self._safe_float(payload.get("video_fps"), 0.0)
+        camera_fps = self._safe_float(payload.get("camera_fps"), 0.0)
+        inter_p95 = self._safe_float(payload.get("video_interframe_ms_p95"), 0.0)
+        camera_e2e_p95 = self._safe_float(payload.get("camera_e2e_ms_p95"), 0.0)
+        video_e2e_raw_p95 = self._safe_float(payload.get("video_e2e_est_raw_ms_p95"), 0.0)
+        video_e2e_p95 = self._safe_float(payload.get("video_e2e_est_ms_p95"), 0.0)
+        decode_to_display_p95 = self._safe_float(payload.get("decode_to_display_ms_p95"), 0.0)
+        frame_age_display_p95 = self._safe_float(payload.get("frame_age_at_display_ms_p95"), 0.0)
+        display_queue_lead_p95 = self._safe_float(payload.get("display_queue_lead_ms_p95"), 0.0)
+        display_backpressure_events = self._safe_int(payload.get("display_backpressure_events"), 0)
+        action_to_photon_p95 = self._safe_float(payload.get("action_to_photon_ms_p95"), 0.0)
+        action_return_video_p95 = self._safe_float(payload.get("action_return_video_ms_p95"), 0.0)
+        action_apply_to_encode_p95 = self._safe_float(
+            payload.get("action_apply_to_helper_encode_start_ms_p95"),
+            0.0,
+        )
+        action_helper_send_to_decode_p95 = self._safe_float(
+            payload.get("action_helper_send_to_decode_ms_p95"),
+            0.0,
+        )
+        action_network_plus_decode_p95 = self._safe_float(
+            payload.get("action_network_plus_decode_ms_p95"),
+            0.0,
+        )
+        clock_rtt_ms = self._safe_float(payload.get("clock_rtt_ms"), 0.0)
+        hotspot = str(payload.get("hotspot_hint", "n/a") or "n/a")
+        renderer_path = str(payload.get("renderer_path", "unknown") or "unknown")
+
+        self.diagnostics.set_gauge("receiver_video_fps", video_fps)
+        self.diagnostics.set_gauge("receiver_camera_fps", camera_fps)
+        self.diagnostics.set_gauge("receiver_video_interframe_ms_p95", inter_p95)
+        self.diagnostics.set_gauge("receiver_camera_e2e_ms_p95", camera_e2e_p95)
+        self.diagnostics.set_gauge("receiver_video_e2e_raw_ms_p95", video_e2e_raw_p95)
+        self.diagnostics.set_gauge("receiver_video_e2e_ms_p95", video_e2e_p95)
+        self.diagnostics.set_gauge("receiver_decode_to_display_ms_p95", decode_to_display_p95)
+        self.diagnostics.set_gauge("receiver_frame_age_at_display_ms_p95", frame_age_display_p95)
+        self.diagnostics.set_gauge("receiver_display_queue_lead_ms_p95", display_queue_lead_p95)
+        self.diagnostics.set_counter("receiver_display_backpressure_events", display_backpressure_events)
+        self.diagnostics.set_gauge("receiver_action_to_photon_ms_p95", action_to_photon_p95)
+        self.diagnostics.set_gauge("receiver_action_return_video_ms_p95", action_return_video_p95)
+        self.diagnostics.set_gauge("receiver_action_apply_to_encode_ms_p95", action_apply_to_encode_p95)
+        self.diagnostics.set_gauge(
+            "receiver_action_helper_send_to_decode_ms_p95",
+            action_helper_send_to_decode_p95,
+        )
+        self.diagnostics.set_gauge(
+            "receiver_action_network_plus_decode_ms_p95",
+            action_network_plus_decode_p95,
+        )
+        self.diagnostics.set_gauge("receiver_clock_rtt_ms", clock_rtt_ms)
+
+        target_fps = max(1.0, float(getattr(self.session.config, "target_fps", 30) or 30.0))
+        expected_frame_ms = 1000.0 / target_fps
+        hotspot_receiver_side = hotspot in ("receiver_decode_or_network", "receiver_jitter")
+        receiver_pressure = hotspot_receiver_side and (
+            (video_fps > 0.0 and video_fps <= max(8.0, target_fps * 0.85))
+            or inter_p95 >= max(expected_frame_ms * 2.5, 80.0)
+        )
+        severe_receiver_pressure = hotspot_receiver_side and (
+            (video_fps > 0.0 and video_fps <= max(6.0, target_fps * 0.35))
+            or inter_p95 >= max(expected_frame_ms * 6.0, 250.0)
+        )
+
+        max_video_hotspot_p95 = max(video_e2e_raw_p95, video_e2e_p95)
+        if max_video_hotspot_p95 > 45.0 or camera_e2e_p95 > 35.0 or receiver_pressure:
+            self._receiver_high_latency_streak += 1
+        else:
+            self._receiver_high_latency_streak = 0
+        self.diagnostics.set_counter("receiver_high_latency_streak", self._receiver_high_latency_streak)
+
+        now_mono = time.monotonic()
+        should_request_resync = severe_receiver_pressure or self._receiver_high_latency_streak >= 2
+        if should_request_resync and (
+            now_mono - float(self._last_receiver_latency_resync_ts)
+        ) >= float(self._receiver_latency_resync_cooldown_s):
+            response = self.helper_control.request_keyframe(timeout_s=1.0)
+            if response and response.success:
+                self._last_receiver_latency_resync_ts = now_mono
+                self.diagnostics.increment("receiver_keyframe_resync_requests")
+                reason = "severe_receiver_pressure" if severe_receiver_pressure else "sustained_receiver_latency"
+                logger.warning(
+                    "Requesting helper keyframe resync due to %s: video_fps=%.1f interframe_p95=%.1fms hotspot=%s",
+                    reason,
+                    video_fps,
+                    inter_p95,
+                    hotspot,
+                )
+            else:
+                self.diagnostics.increment("receiver_keyframe_resync_failures")
+
+        count = self._receiver_report_count
+        if count <= 3 or count % 30 == 0:
+            logger.info(
+                "Omniscient receiver latency #%d: video_fps=%.1f camera_fps=%.1f "
+                "interframe_p95=%.1fms video_e2e_p95=%.1fms decode_to_display_p95=%.1fms "
+                "queue_p95=%.1fms action_to_photon_p95=%.1fms backpressure=%d renderer=%s hotspot=%s",
+                count,
+                video_fps,
+                camera_fps,
+                inter_p95,
+                max_video_hotspot_p95,
+                decode_to_display_p95,
+                display_queue_lead_p95,
+                action_to_photon_p95,
+                display_backpressure_events,
+                renderer_path,
+                hotspot,
+            )
+
+    def _effective_capture_fps(self, now_mono: float) -> float:
+        target_fps = max(1.0, float(getattr(self.session.config, "target_fps", 30) or 30.0))
+        effective_fps = target_fps
+
+        if not bool(getattr(self, "_receiver_adaptive_capture_enabled", False)):
+            self.diagnostics.set_gauge("effective_capture_fps", effective_fps)
+            return effective_fps
+
+        rx_metrics = self._last_receiver_latency_metrics
+        rx_ts = float(self._last_receiver_latency_metrics_ts or 0.0)
+        if not isinstance(rx_metrics, dict) or rx_ts <= 0.0:
+            self.diagnostics.set_gauge("effective_capture_fps", effective_fps)
+            return effective_fps
+        if (float(now_mono) - rx_ts) > float(self._receiver_adaptive_capture_metrics_stale_s):
+            self.diagnostics.set_gauge("effective_capture_fps", effective_fps)
+            return effective_fps
+
+        video_fps = self._safe_float(rx_metrics.get("video_fps"), 0.0)
+        if (not math.isfinite(video_fps)) or video_fps <= 1.0:
+            self.diagnostics.set_gauge("effective_capture_fps", effective_fps)
+            return effective_fps
+
+        candidate_fps = min(
+            target_fps,
+            max(
+                float(self._receiver_adaptive_capture_min_fps),
+                video_fps + float(self._receiver_adaptive_capture_headroom_fps),
+            ),
+        )
+        if candidate_fps < (target_fps - float(self._receiver_adaptive_capture_min_delta_fps)):
+            effective_fps = candidate_fps
+            if (float(now_mono) - float(self._last_adaptive_capture_log_ts)) >= float(
+                self._receiver_adaptive_capture_log_interval_s
+            ):
+                self._last_adaptive_capture_log_ts = float(now_mono)
+                logger.info(
+                    "Adaptive capture pacing: target_fps=%.1f -> effective_fps=%.1f (receiver_video_fps=%.1f)",
+                    target_fps,
+                    effective_fps,
+                    video_fps,
+                )
+
+        self.diagnostics.set_gauge("effective_capture_fps", effective_fps)
+        return effective_fps
 
     def _publish_latency_report(self, helper_status: Optional[Dict[str, Any]]) -> None:
         if helper_status is None:

@@ -1008,6 +1008,45 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
 
 
 class C4DActionsCoalesceTests(unittest.TestCase):
+    def test_main_thread_action_queue_clear_drops_pending_items(self):
+        queue = MainThreadActionQueue()
+        queue.submit(lambda: ActionResult(True, "one"))
+        queue.submit(lambda: ActionResult(True, "two"))
+        self.assertEqual(queue.clear(), 2)
+        self.assertEqual(queue.size(), 0)
+
+    def test_clear_live_control_buffers_resets_pending_control_state(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        actions._cam_motion_pending = {"type": "cam_motion"}
+        actions._cam_motion_accumulated_delta = [1.0, 2.0, 3.0]
+        actions._cam_motion_enqueued = True
+        actions._coalesced_payloads["timeline_seek"] = {"action": "seek", "frame": 42}
+        actions._coalesced_enqueued["timeline_seek"] = True
+        actions._ar_prev_current_yaw = 1.0
+        actions._ar_unwrapped_yaw_delta = 2.0
+        actions._ar_prev_motion_rx_ts = 3.0
+        actions._filtered_rotation = object()
+        actions._filtered_translation_delta = object()
+        actions._filter_last_ts = 4.0
+        actions._last_cam_fps_ts = 5.0
+        actions._redraw_pending = True
+
+        actions.clear_live_control_buffers()
+
+        self.assertIsNone(actions._cam_motion_pending)
+        self.assertEqual(actions._cam_motion_accumulated_delta, [0.0, 0.0, 0.0])
+        self.assertFalse(actions._cam_motion_enqueued)
+        self.assertEqual(actions._coalesced_payloads, {})
+        self.assertEqual(actions._coalesced_enqueued, {})
+        self.assertIsNone(actions._ar_prev_current_yaw)
+        self.assertEqual(actions._ar_unwrapped_yaw_delta, 0.0)
+        self.assertEqual(actions._ar_prev_motion_rx_ts, 0.0)
+        self.assertIsNone(actions._filtered_rotation)
+        self.assertIsNone(actions._filtered_translation_delta)
+        self.assertEqual(actions._filter_last_ts, 0.0)
+        self.assertEqual(actions._last_cam_fps_ts, 0.0)
+        self.assertFalse(actions._redraw_pending)
+
     def test_coalesced_action_applies_latest_payload_only(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
@@ -1057,8 +1096,6 @@ class C4DActionsCoalesceTests(unittest.TestCase):
             actions._redraw_pending = True
             actions._min_redraw_interval_s = 0.0
 
-            existing = sys.modules.get("c4d")
-
             class _FakeC4D:
                 called = False
 
@@ -1066,15 +1103,62 @@ class C4DActionsCoalesceTests(unittest.TestCase):
                 def EventAdd():
                     _FakeC4D.called = True
 
-            try:
-                sys.modules["c4d"] = _FakeC4D()
+            with mock.patch("stream.c4d_actions.c4d", _FakeC4D()):
                 self.assertTrue(actions.flush_redraw())
                 self.assertTrue(_FakeC4D.called)
-            finally:
-                if existing is None:
-                    sys.modules.pop("c4d", None)
-                else:
-                    sys.modules["c4d"] = existing
+
+    def test_cam_pose_dispatch_aliases_to_cam_motion(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        called = {"count": 0, "payload": None}
+
+        def _fake_cam_motion(payload):
+            called["count"] += 1
+            called["payload"] = dict(payload or {})
+            return ActionResult(True, "ok")
+
+        actions._handle_cam_motion = _fake_cam_motion  # type: ignore[method-assign]
+        result = actions.dispatch("cam_pose", {"type": "cam_pose", "viewMatrix": {"col0": [1, 0, 0, 0]}})
+        self.assertTrue(result.success)
+        self.assertEqual(called["count"], 1)
+        self.assertEqual(called["payload"].get("type"), "cam_pose")
+
+    def test_cam_stabilization_updates_and_rejects_stale_versions(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+
+        result = actions.dispatch(
+            "cam_stabilization",
+            {
+                "type": "cam_stabilization",
+                "configVersion": 2,
+                "stabilizeRotation": True,
+                "rotationStrength": 0.7,
+                "stabilizeTranslation": True,
+                "translationStrength": 0.4,
+            },
+        )
+        self.assertTrue(result.success)
+        self.assertEqual(actions._stabilization_config_version, 2)
+        self.assertTrue(actions._stabilize_rotation)
+        self.assertAlmostEqual(actions._rotation_strength, 0.7)
+        self.assertTrue(actions._stabilize_translation)
+        self.assertAlmostEqual(actions._translation_strength, 0.4)
+
+        stale = actions.dispatch(
+            "cam_stabilization",
+            {
+                "type": "cam_stabilization",
+                "configVersion": 1,
+                "stabilizeRotation": False,
+                "rotationStrength": 0.0,
+                "stabilizeTranslation": False,
+                "translationStrength": 0.0,
+            },
+        )
+        self.assertTrue(stale.success)
+        self.assertIn("stale", stale.message.lower())
+        self.assertEqual(actions._stabilization_config_version, 2)
+        self.assertTrue(actions._stabilize_rotation)
+        self.assertTrue(actions._stabilize_translation)
 
 
 if __name__ == "__main__":

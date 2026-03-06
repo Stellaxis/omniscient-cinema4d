@@ -144,7 +144,7 @@ class ViewportCapture:
         self._frame_id = 0
         self._width = 1280
         self._height = 720
-        self._target_fps = 30
+        self._target_fps = 60
         self._depth_enabled = False
         self._depth_luma_fallback = _env_true("OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK", "0")
         # RenderDocument with RENDERFLAGS_NODOCUMENTCLONE is only safe in restricted contexts.
@@ -188,6 +188,8 @@ class ViewportCapture:
         self._stats = ViewportCaptureStats()
         self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 30, minimum=1)
         self._capture_heartbeat_last = 0
+        self._latest_control_trace: Optional[Dict[str, int]] = None
+        self._latest_control_trace_expires_mono = 0.0
         self._shm_writer = SharedMemoryWriter(shared_memory_path)
         raw_native_capture = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
         self._native_capture_env_explicit = raw_native_capture is not None
@@ -2321,7 +2323,7 @@ class ViewportCapture:
                     near, far = self._camera_clip_planes(c4d_module, camera, near, far)
                     is_ortho = self._camera_is_ortho(c4d_module, camera)
 
-        return {
+        metadata = {
             "frame_id": int(frame_id),
             "width": int(width),
             "height": int(height),
@@ -2333,6 +2335,58 @@ class ViewportCapture:
             "isReverseZ": bool(is_reverse_z),
             "captureTimeNs": int(capture_time_ns),
         }
+        control_trace = self._control_trace_overlay()
+        if control_trace:
+            metadata.update(control_trace)
+        return metadata
+
+    def update_control_trace(
+        self,
+        trace: Optional[Dict[str, Any]],
+        *,
+        expires_after_s: float = 0.75,
+    ) -> None:
+        if not isinstance(trace, dict):
+            with self._lock:
+                self._latest_control_trace = None
+                self._latest_control_trace_expires_mono = 0.0
+            return
+
+        normalized: Dict[str, int] = {}
+        for key in (
+            "controlEventId",
+            "controlClientSendEpochNs",
+            "controlVirtualCameraRecvEpochNs",
+            "controlVirtualCameraApplyEpochNs",
+        ):
+            value = trace.get(key)
+            if value is None:
+                continue
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                continue
+            if parsed > 0:
+                normalized[key] = parsed
+
+        if int(normalized.get("controlEventId", 0)) <= 0:
+            with self._lock:
+                self._latest_control_trace = None
+                self._latest_control_trace_expires_mono = 0.0
+            return
+
+        with self._lock:
+            self._latest_control_trace = normalized
+            self._latest_control_trace_expires_mono = time.monotonic() + max(0.0, float(expires_after_s))
+
+    def _control_trace_overlay(self) -> Dict[str, int]:
+        now_mono = time.monotonic()
+        with self._lock:
+            trace = self._latest_control_trace
+            expires = float(self._latest_control_trace_expires_mono or 0.0)
+            if not isinstance(trace, dict) or expires <= 0.0 or now_mono > expires:
+                return {}
+            return dict(trace)
 
     def _read_base_draw_matrix(
         self,

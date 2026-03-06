@@ -83,6 +83,21 @@ class HelperProcessConfig:
         cmd.extend(self._build_helper_args())
         return cmd
 
+    def ready_timeout_s(self) -> float:
+        raw = os.environ.get("OMNISCIENT_C4D_HELPER_READY_TIMEOUT", "").strip()
+        if raw:
+            try:
+                value = float(raw)
+                if value > 0.0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+        # Launch-script sessions may rebuild the helper before opening the control socket.
+        # A release rebuild can exceed the old fixed 30s timeout on developer machines.
+        if self._is_launch_script():
+            return 120.0
+        return 30.0
+
 
 class HelperProcess:
     """Owns the helper subprocess for the session lifetime."""

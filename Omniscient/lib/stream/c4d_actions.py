@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 import os
+import math
 from math import atan, exp as _exp, tan as _tan
 from dataclasses import dataclass
 from queue import Empty, Queue
@@ -59,6 +60,17 @@ class MainThreadActionQueue:
             except Exception:
                 return 0
 
+    def clear(self) -> int:
+        cleared = 0
+        with self._lock:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                    cleared += 1
+                except Empty:
+                    break
+        return int(cleared)
+
 
 class C4DActions:
     """Dispatcher for C4D scene actions coming from remote control."""
@@ -73,6 +85,7 @@ class C4DActions:
         self._timeline_playing = False
         self._timeline_recording = False
         self._current_focal_mm = 35.0
+        self._latency_telemetry_enabled = False
         self._redraw_pending = False
         self._redraw_lock = threading.Lock()
         self._coalesced_lock = threading.Lock()
@@ -125,9 +138,21 @@ class C4DActions:
         self._cached_units_value = 100.0
         self._cached_units_ts = 0.0
         # AR camera (cam_pose) state — matches Blender's camera_pose_state.
+        self._ar_state_lock = threading.Lock()
         self._ar_base_yaw = None       # C4D camera heading when AR started
         self._ar_cam_pos = None        # Tracked position (stale mg.off workaround)
         self._ar_last_origin_id = None # Detect AR session restarts
+        self._ar_prev_current_yaw = None
+        self._ar_unwrapped_yaw_delta = 0.0
+        self._ar_prev_motion_rx_ts = 0.0
+        self._stabilization_config_version = 0
+        self._stabilize_rotation = False
+        self._rotation_strength = 0.35
+        self._stabilize_translation = False
+        self._translation_strength = 0.25
+        self._filtered_rotation = None
+        self._filtered_translation_delta = None
+        self._filter_last_ts = 0.0
         # cam_motion coalescing: accumulate deltaTranslation across messages
         # while keeping only the latest rotation payload.
         self._cam_motion_lock = threading.Lock()
@@ -245,6 +270,59 @@ class C4DActions:
             return int(round(float(value)))
         except (TypeError, ValueError):
             return default
+
+    @staticmethod
+    def _clamp01(value: Any) -> float:
+        try:
+            candidate = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(candidate):
+            return 0.0
+        return max(0.0, min(1.0, candidate))
+
+    @staticmethod
+    def _parse_bool(value: Any, default: bool = False) -> bool:
+        if isinstance(value, bool):
+            return bool(value)
+        try:
+            text = str(value).strip().lower()
+        except Exception:
+            return bool(default)
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        return bool(default)
+
+    @staticmethod
+    def _normalized_angle_rad(value: Any) -> float:
+        try:
+            angle = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(angle):
+            return 0.0
+        wrapped = (angle + math.pi) % (2.0 * math.pi) - math.pi
+        if wrapped <= -math.pi:
+            wrapped += 2.0 * math.pi
+        return wrapped
+
+    @staticmethod
+    def _alpha_from_strength(strength: float, dt: float) -> float:
+        # Mirrors Blender smoothing curve: low strengths are subtle, high
+        # strengths increase temporal smoothing aggressively.
+        s = C4DActions._clamp01(strength)
+        s_eff = math.pow(s, 1.8)
+        safe_dt = max(0.0, min(float(dt or 0.0), 0.25))
+        if safe_dt <= 0.0:
+            safe_dt = 1.0 / 60.0
+        tau_min = 0.02
+        tau_max = 0.45
+        tau_ratio = tau_max / tau_min if tau_max > tau_min else 1.0
+        tau = tau_min * math.pow(tau_ratio, s_eff)
+        alpha = safe_dt / (tau + safe_dt)
+        return max(0.0, min(1.0, alpha))
 
     @staticmethod
     def _parse_vector3(value: Any) -> Tuple[float, float, float]:
@@ -414,6 +492,45 @@ class C4DActions:
         hz = max(1.0, float(fps))
         self._min_redraw_interval_s = 1.0 / hz
 
+    def set_latency_telemetry_enabled(self, enabled: bool) -> None:
+        self._latency_telemetry_enabled = bool(enabled)
+
+    def _control_trace_payload(
+        self,
+        payload: Optional[Dict[str, Any]],
+        *,
+        apply_epoch_ns: Optional[int] = None,
+    ) -> Optional[Dict[str, int]]:
+        if not isinstance(payload, dict):
+            return None
+        event_id = self._safe_int(payload.get("controlEventId", payload.get("control_event_id")), 0)
+        if event_id <= 0:
+            return None
+        client_send_epoch_ns = self._safe_int(
+            payload.get("clientSendEpochNs", payload.get("client_send_epoch_ns")),
+            0,
+        )
+        recv_epoch_ns = self._safe_int(
+            payload.get("__omniscient_recv_epoch_ns", payload.get("virtualCameraRecvEpochNs")),
+            0,
+        )
+        applied_epoch_ns = (
+            int(apply_epoch_ns)
+            if apply_epoch_ns is not None and int(apply_epoch_ns) > 0
+            else int(time.time_ns())
+        )
+        return {
+            "controlEventId": int(event_id),
+            "controlClientSendEpochNs": int(client_send_epoch_ns),
+            "controlVirtualCameraRecvEpochNs": int(recv_epoch_ns),
+            "controlVirtualCameraApplyEpochNs": int(applied_epoch_ns),
+        }
+
+    def _emit_control_trace_applied(self, payload: Optional[Dict[str, Any]]) -> None:
+        trace = self._control_trace_payload(payload)
+        if trace:
+            self._emit_state("control_trace_applied", trace)
+
     def _request_redraw(self) -> None:
         with self._redraw_lock:
             self._redraw_pending = True
@@ -508,6 +625,26 @@ class C4DActions:
         except Exception:
             return False
 
+    def clear_live_control_buffers(self) -> None:
+        """Drop queued camera/timeline live-control state to prevent stale replay."""
+        with self._cam_motion_lock:
+            self._cam_motion_pending = None
+            self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
+            self._cam_motion_enqueued = False
+        with self._coalesced_lock:
+            self._coalesced_payloads.clear()
+            self._coalesced_enqueued.clear()
+        with self._ar_state_lock:
+            self._ar_prev_current_yaw = None
+            self._ar_unwrapped_yaw_delta = 0.0
+            self._ar_prev_motion_rx_ts = 0.0
+            self._filtered_rotation = None
+            self._filtered_translation_delta = None
+            self._filter_last_ts = 0.0
+        with self._redraw_lock:
+            self._redraw_pending = False
+        self._last_cam_fps_ts = 0.0
+
     @staticmethod
     def _doc_fps(doc: Any) -> int:
         try:
@@ -580,6 +717,7 @@ class C4DActions:
                 "playing": self._timeline_playing,
                 "recording": self._timeline_recording,
                 "focal_length": self._current_focal_mm,
+                "latency_telemetry_enabled": bool(self._latency_telemetry_enabled),
                 "ts": time.time(),
             },
         )
@@ -633,36 +771,98 @@ class C4DActions:
                 if ivm is not None:
                     initial_rot = self._ios_rot_to_c4d(~ivm)
                     initial_hpb = c4d.utils.MatrixToHPB(initial_rot)
+                    now_mono = time.monotonic()
 
                     # Detect AR session restarts via originId
                     try:
                         oid = int(origin_id) if origin_id is not None else None
                     except Exception:
                         oid = None
-                    origin_changed = (
-                        oid is not None and oid != self._ar_last_origin_id
-                    )
-                    if oid is not None:
-                        self._ar_last_origin_id = oid
 
-                    # Capture base pose on first frame or origin change
-                    if self._ar_base_yaw is None or origin_changed:
-                        mg = cam.GetMg()
-                        base_hpb = c4d.utils.MatrixToHPB(mg)
-                        self._ar_base_yaw = base_hpb.x  # heading
-                        self._ar_cam_pos = c4d.Vector(mg.off)
+                    with self._ar_state_lock:
+                        origin_changed = (
+                            oid is not None and oid != self._ar_last_origin_id
+                        )
+                        if oid is not None:
+                            self._ar_last_origin_id = oid
 
-                    # Heading: base + delta.  Pitch/Bank: absolute from AR.
-                    yaw_delta = current_hpb.x - initial_hpb.x
+                        # Capture base pose on first frame or origin change.
+                        if self._ar_base_yaw is None or origin_changed:
+                            mg = cam.GetMg()
+                            base_hpb = c4d.utils.MatrixToHPB(mg)
+                            self._ar_base_yaw = base_hpb.x
+                            self._ar_cam_pos = c4d.Vector(mg.off)
+                            self._ar_prev_current_yaw = float(current_hpb.x)
+                            self._ar_unwrapped_yaw_delta = self._normalized_angle_rad(
+                                float(current_hpb.x) - float(initial_hpb.x)
+                            )
+                            self._ar_prev_motion_rx_ts = float(now_mono)
+                            self._filtered_rotation = None
+                            self._filtered_translation_delta = None
+                            self._filter_last_ts = 0.0
+                        else:
+                            dt_motion = 1.0 / 60.0
+                            prev_motion_ts = float(self._ar_prev_motion_rx_ts or 0.0)
+                            if prev_motion_ts > 0.0 and now_mono > prev_motion_ts:
+                                dt_motion = max(1.0 / 240.0, min(0.2, now_mono - prev_motion_ts))
+                            self._ar_prev_motion_rx_ts = float(now_mono)
+
+                            prev_sample_yaw = self._ar_prev_current_yaw
+                            if prev_sample_yaw is None or not math.isfinite(float(prev_sample_yaw)):
+                                self._ar_unwrapped_yaw_delta = self._normalized_angle_rad(
+                                    float(current_hpb.x) - float(initial_hpb.x)
+                                )
+                            else:
+                                yaw_step = self._normalized_angle_rad(float(current_hpb.x) - float(prev_sample_yaw))
+                                max_yaw_step = max(0.18, min(math.pi, 8.0 * dt_motion))
+                                if abs(yaw_step) > max_yaw_step:
+                                    yaw_step = max(-max_yaw_step, min(max_yaw_step, yaw_step))
+                                self._ar_unwrapped_yaw_delta = float(
+                                    self._ar_unwrapped_yaw_delta or 0.0
+                                ) + yaw_step
+                            self._ar_prev_current_yaw = float(current_hpb.x)
+
+                        base_yaw = float(self._ar_base_yaw or 0.0)
+                        yaw_delta = float(self._ar_unwrapped_yaw_delta or 0.0)
+                        tracked_cam_pos = (
+                            c4d.Vector(self._ar_cam_pos)
+                            if self._ar_cam_pos is not None
+                            else c4d.Vector(cam.GetMg().off)
+                        )
+                        stabilize_rotation = bool(self._stabilize_rotation)
+                        rotation_strength = self._clamp01(self._rotation_strength)
+                        stabilize_translation = bool(self._stabilize_translation)
+                        translation_strength = self._clamp01(self._translation_strength)
+                        prev_filtered_rot = self._filtered_rotation
+                        prev_filtered_delta = self._filtered_translation_delta
+                        last_filter_ts = float(self._filter_last_ts or 0.0)
+
+                    # Heading: base + unwrapped delta. Pitch/bank are absolute AR.
                     final_hpb = c4d.Vector(
-                        self._ar_base_yaw + yaw_delta,  # heading (additive)
-                        current_hpb.y,                    # pitch (absolute)
-                        current_hpb.z,                    # bank (absolute)
+                        base_yaw + yaw_delta,
+                        current_hpb.y,
+                        current_hpb.z,
                     )
+
+                    dt_filter = max(0.0, min(now_mono - last_filter_ts, 0.25)) if last_filter_ts > 0.0 else 0.0
+                    if stabilize_rotation and rotation_strength > 1e-4:
+                        alpha_rot = self._alpha_from_strength(rotation_strength, dt_filter)
+                        if prev_filtered_rot is not None:
+                            try:
+                                prev_hpb = c4d.utils.MatrixToHPB(prev_filtered_rot)
+                                final_hpb = c4d.Vector(
+                                    float(prev_hpb.x) + self._normalized_angle_rad(float(final_hpb.x) - float(prev_hpb.x)) * alpha_rot,
+                                    float(prev_hpb.y) + self._normalized_angle_rad(float(final_hpb.y) - float(prev_hpb.y)) * alpha_rot,
+                                    float(prev_hpb.z) + self._normalized_angle_rad(float(final_hpb.z) - float(prev_hpb.z)) * alpha_rot,
+                                )
+                            except Exception:
+                                pass
+
                     final_rot = c4d.utils.HPBToMatrix(final_hpb)
 
                     # ── Delta translation ────────────────────────
-                    new_off = c4d.Vector(self._ar_cam_pos)
+                    new_off = c4d.Vector(tracked_cam_pos)
+                    filtered_delta = c4d.Vector(0.0, 0.0, 0.0)
                     if isinstance(delta_translation, (list, tuple)) and len(delta_translation) >= 2:
                         dx = self._safe_float(delta_translation[0])
                         dy = self._safe_float(delta_translation[1])
@@ -678,10 +878,17 @@ class C4DActions:
                         # Rotate by base yaw so movement aligns with C4D world
                         # (AR already reflects physical rotation — like Blender)
                         yaw_rot = c4d.utils.RotAxisToMatrix(
-                            c4d.Vector(0, 1, 0), self._ar_base_yaw
+                            c4d.Vector(0, 1, 0), base_yaw
                         )
                         delta = yaw_rot.MulV(delta)
-                        new_off = new_off + delta
+                        filtered_delta = c4d.Vector(delta)
+                        if stabilize_translation and translation_strength > 1e-4:
+                            alpha_translation = self._alpha_from_strength(translation_strength, dt_filter)
+                            if prev_filtered_delta is not None:
+                                filtered_delta = (
+                                    c4d.Vector(prev_filtered_delta) * (1.0 - alpha_translation)
+                                ) + (c4d.Vector(delta) * alpha_translation)
+                        new_off = new_off + filtered_delta
 
                     new_mg = c4d.Matrix()
                     new_mg.v1 = final_rot.v1
@@ -689,10 +896,15 @@ class C4DActions:
                     new_mg.v3 = final_rot.v3
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
-                    self._ar_cam_pos = new_off
+                    with self._ar_state_lock:
+                        self._ar_cam_pos = c4d.Vector(new_off)
+                        self._filtered_rotation = final_rot
+                        self._filtered_translation_delta = filtered_delta
+                        self._filter_last_ts = float(now_mono)
                     self._invalidate_orbit()
                     self._sync_draw_views(c4d)
                     self._request_redraw()
+                    self._emit_control_trace_applied(current_payload)
                     return ActionResult(True, "Applied cam_motion (additive yaw)")
 
             # ── Fallback: simple mode (viewMatrix only) ──────────
@@ -704,6 +916,7 @@ class C4DActions:
             self._invalidate_orbit()
             self._sync_draw_views(c4d)
             self._request_redraw()
+            self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_motion (simple)")
 
         # Coalesce cam_motion: keep only the latest rotation payload but
@@ -899,9 +1112,65 @@ class C4DActions:
     def _reset_orbit_state(self) -> None:
         """Clear orbit AND AR state (used on reconnect / mode switch)."""
         self._invalidate_orbit()
-        self._ar_base_yaw = None
-        self._ar_cam_pos = None
-        self._ar_last_origin_id = None
+        with self._ar_state_lock:
+            self._ar_base_yaw = None
+            self._ar_cam_pos = None
+            self._ar_last_origin_id = None
+            self._ar_prev_current_yaw = None
+            self._ar_unwrapped_yaw_delta = 0.0
+            self._ar_prev_motion_rx_ts = 0.0
+            self._filtered_rotation = None
+            self._filtered_translation_delta = None
+            self._filter_last_ts = 0.0
+
+    def _handle_cam_pose(self, payload: Dict[str, Any]) -> ActionResult:
+        # iOS can emit `cam_pose` in some flows; treat it as `cam_motion`
+        # with a view-matrix-only payload.
+        return self._handle_cam_motion(payload)
+
+    def _handle_cam_stabilization(self, payload: Dict[str, Any]) -> ActionResult:
+        config_version = max(
+            0,
+            self._safe_int(payload.get("configVersion", payload.get("config_version")), 0),
+        )
+        stabilize_rotation = self._parse_bool(
+            payload.get("stabilizeRotation", payload.get("stabilize_rotation")),
+            False,
+        )
+        stabilize_translation = self._parse_bool(
+            payload.get("stabilizeTranslation", payload.get("stabilize_translation")),
+            False,
+        )
+        rotation_strength = self._clamp01(
+            payload.get("rotationStrength", payload.get("rotation_strength"))
+        )
+        translation_strength = self._clamp01(
+            payload.get("translationStrength", payload.get("translation_strength"))
+        )
+
+        with self._ar_state_lock:
+            if config_version < int(self._stabilization_config_version):
+                return ActionResult(True, "Ignored stale cam_stabilization")
+            unchanged = (
+                config_version == int(self._stabilization_config_version)
+                and bool(self._stabilize_rotation) == bool(stabilize_rotation)
+                and abs(float(self._rotation_strength) - float(rotation_strength)) <= 1e-6
+                and bool(self._stabilize_translation) == bool(stabilize_translation)
+                and abs(float(self._translation_strength) - float(translation_strength)) <= 1e-6
+            )
+            if unchanged:
+                return ActionResult(True, "cam_stabilization unchanged")
+
+            self._stabilization_config_version = int(config_version)
+            self._stabilize_rotation = bool(stabilize_rotation)
+            self._rotation_strength = float(rotation_strength)
+            self._stabilize_translation = bool(stabilize_translation)
+            self._translation_strength = float(translation_strength)
+            self._filtered_rotation = None
+            self._filtered_translation_delta = None
+            self._filter_last_ts = 0.0
+
+        return ActionResult(True, "Applied cam_stabilization")
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
@@ -921,8 +1190,14 @@ class C4DActions:
             )
             yaw = self._safe_float(look[0] if len(look) > 0 else 0.0)
             pitch = self._safe_float(look[1] if len(look) > 1 else 0.0)
-            move_speed = self._safe_float(current_payload.get("moveSpeed") or 2.0, 2.0)
-            look_speed = self._safe_float(current_payload.get("lookSpeed") or 2.0, 2.0)
+            move_speed = self._safe_float(
+                current_payload.get("moveSpeed", current_payload.get("move_speed", 2.0)),
+                2.0,
+            )
+            look_speed = self._safe_float(
+                current_payload.get("lookSpeed", current_payload.get("look_speed", 2.0)),
+                2.0,
+            )
             # Local dt (like Blender): use wall-clock time since last apply
             # instead of remote per-message dt.  With coalescing, multiple
             # messages merge into one apply, so the remote dt is too small.
@@ -943,7 +1218,10 @@ class C4DActions:
             # coalescer may replace the payload and lose the field.  Keep
             # the last explicitly sent value so orbit doesn't randomly
             # flip to FPS mode mid-gesture.
-            vim_raw = current_payload.get("viewportInputMode")
+            vim_raw = current_payload.get(
+                "viewportInputMode",
+                current_payload.get("viewport_input_mode", current_payload.get("inputMode")),
+            )
             if isinstance(vim_raw, str) and vim_raw.strip():
                 self._last_viewport_input_mode = vim_raw.strip().lower()
             viewport_input_mode = self._last_viewport_input_mode
@@ -1198,6 +1476,7 @@ class C4DActions:
                 self._orbit_distance = rel.GetLength()
 
             self._request_redraw()
+            self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
 
         if self._coalesce_camera_controls:
@@ -1240,6 +1519,7 @@ class C4DActions:
                 self._set_document_frame(doc, frame, fps)
                 self._sync_draw_views(c4d, animate=True)
                 self._emit_timeline_state_for_doc(doc)
+                self._emit_control_trace_applied(p)
                 return ActionResult(True, "Applied timeline seek -> {0}".format(frame))
 
             self._submit_coalesced_action("timeline_seek", payload, _apply_seek)
@@ -1284,6 +1564,7 @@ class C4DActions:
                 self._sync_draw_views(c4d, animate=True)
 
             self._emit_timeline_state_for_doc(doc)
+            self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied timeline {0}".format(action or "noop"))
 
         self.action_queue.submit(_apply)
@@ -1308,6 +1589,7 @@ class C4DActions:
             elif mode in ("wireframe", "lines"):
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_NOSHADING
             self._request_redraw()
+            self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied viewport_mode")
 
         self.action_queue.submit(_apply)
@@ -1349,6 +1631,7 @@ class C4DActions:
                     "ts": time.time(),
                 },
             )
+            self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied focal_length")
 
         self.action_queue.submit(_apply)
@@ -1372,9 +1655,11 @@ class C4DActions:
                         "recording": self._timeline_recording,
                         "playing": self._timeline_playing,
                         "focal_length": self._current_focal_mm,
+                        "latency_telemetry_enabled": bool(self._latency_telemetry_enabled),
                         "ts": time.time(),
                     },
                 )
+            self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied camera_record")
 
         self.action_queue.submit(_apply)
