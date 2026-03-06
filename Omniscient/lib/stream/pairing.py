@@ -54,18 +54,18 @@ def _parse_signaling_host_port(signaling_url: str) -> Optional[Tuple[str, int]]:
 
 
 def make_pairing_url(session_id: str, signaling_url: str) -> str:
-    app = urllib.parse.quote("c4d", safe="")
+    mode = urllib.parse.quote("viewport", safe="")
     compact = _parse_signaling_host_port(signaling_url)
     if compact:
         host, port = compact
-        return "omniscient://blender?app={0}&session={1}&signalingHost={2}&signalingPort={3}".format(
-            app,
+        return "omniscient://c4d?mode={0}&session={1}&signalingHost={2}&signalingPort={3}".format(
+            mode,
             urllib.parse.quote(session_id, safe=""),
             urllib.parse.quote(host, safe=""),
             port,
         )
-    return "omniscient://blender?app={0}&session={1}&signaling={2}".format(
-        app,
+    return "omniscient://c4d?mode={0}&session={1}&signaling={2}".format(
+        mode,
         urllib.parse.quote(session_id, safe=""),
         urllib.parse.quote(signaling_url, safe=""),
     )

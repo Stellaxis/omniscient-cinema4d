@@ -16,7 +16,8 @@ from stream.pairing import make_pairing_url, write_pairing_qr_svg
 class PairingTests(unittest.TestCase):
     def test_make_pairing_url_compact_host_port(self):
         url = make_pairing_url("abc123", "http://192.168.1.10:8787")
-        self.assertIn("omniscient://blender?", url)
+        self.assertIn("omniscient://c4d?", url)
+        self.assertIn("mode=viewport", url)
         self.assertIn("session=abc123", url)
         self.assertIn("signalingHost=192.168.1.10", url)
         self.assertIn("signalingPort=8787", url)
@@ -24,6 +25,8 @@ class PairingTests(unittest.TestCase):
     def test_make_pairing_url_fallback_full_signaling(self):
         # No explicit port -> fallback to full signaling query value.
         url = make_pairing_url("abc123", "https://omniscient-app.com")
+        self.assertIn("omniscient://c4d?", url)
+        self.assertIn("mode=viewport", url)
         self.assertIn("session=abc123", url)
         self.assertIn("signaling=", url)
 
@@ -32,7 +35,7 @@ class PairingTests(unittest.TestCase):
         path = None
         try:
             path = write_pairing_qr_svg(
-                "omniscient://blender?session=abc123&signalingHost=192.168.1.10&signalingPort=8787",
+                "omniscient://c4d?mode=viewport&session=abc123&signalingHost=192.168.1.10&signalingPort=8787",
                 file_name,
             )
             self.assertTrue(path)
