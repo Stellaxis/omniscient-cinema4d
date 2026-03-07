@@ -175,6 +175,31 @@ class StreamConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(StreamConfig().target_fps, 60)
         self.assertEqual(StreamConfig.from_dict({}).target_fps, 60)
 
+    def test_runtime_production_defaults_disable_adaptive_capture_reducers(self):
+        saved = {}
+        keys = (
+            "OMNISCIENT_C4D_PERF_PROFILE",
+            "OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE",
+            "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_CAPTURE",
+        )
+        for key in keys:
+            saved[key] = os.environ.get(key)
+            os.environ.pop(key, None)
+        try:
+            runtime = StreamRuntime()
+            try:
+                self.assertEqual(runtime._perf_profile, "production")
+                self.assertFalse(runtime._receiver_adaptive_capture_enabled)
+                self.assertEqual(os.environ.get("OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE"), "0")
+            finally:
+                runtime.shutdown()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
 
 class RuntimeReceiverMitigationTests(unittest.TestCase):
     class _Diagnostics:

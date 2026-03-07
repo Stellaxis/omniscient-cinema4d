@@ -128,10 +128,12 @@ class RuntimeDefaultsTests(unittest.TestCase):
             waited = []
             posts = []
             refreshes = []
+            resets = []
             runtime.actions.dispatch = lambda msg_type, payload: calls.append((msg_type, dict(payload or {}))) or self._DispatchResult()
             runtime._wait_for_capture_idle = lambda timeout_s: waited.append(timeout_s) or True
             runtime._post_main_thread_event = lambda: posts.append("posted")
             runtime._schedule_viewport_switch_refresh = lambda delay_s: refreshes.append(delay_s)
+            runtime._reset_receiver_adaptive_state = lambda reason="": resets.append(reason)
 
             runtime._dispatch_action({"type": "viewport_mode", "mode": "camera"})
 
@@ -139,6 +141,7 @@ class RuntimeDefaultsTests(unittest.TestCase):
             self.assertEqual(calls[0][0], "viewport_mode")
             self.assertEqual(waited, [runtime._viewport_switch_capture_idle_wait_s])
             self.assertEqual(posts, ["posted"])
+            self.assertEqual(resets, ["viewport_mode_switch"])
             self.assertEqual(
                 refreshes,
                 [runtime._viewport_switch_capture_suspend_s + runtime._viewport_switch_refresh_delay_s],

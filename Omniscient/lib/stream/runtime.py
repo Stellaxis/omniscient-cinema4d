@@ -260,12 +260,13 @@ class StreamRuntime:
         )
         # Performance profile toggle:
         # - "ab"/"ab60": enforce high-FPS floor for controlled perf A/B runs.
-        # - "production"/"prod": allow graceful degradation defaults.
+        # - "production"/"prod": keep a stable high-FPS baseline unless explicitly
+        #   opted into adaptive pacing via env overrides.
         perf_profile = str(os.environ.get("OMNISCIENT_C4D_PERF_PROFILE", "production")).strip().lower()
         if perf_profile in ("production", "prod"):
             self._perf_profile = "production"
             profile_floor_default = 60
-            profile_adaptive_capture_default = True
+            profile_adaptive_capture_default = False
         else:
             self._perf_profile = "ab"
             profile_floor_default = 60
@@ -575,6 +576,7 @@ class StreamRuntime:
         mode = str(payload.get("mode", "")).strip().lower()
         if mode not in ("camera", "viewport"):
             return
+        self._reset_receiver_adaptive_state("viewport_mode_switch")
         suspend_s = float(self._viewport_switch_capture_suspend_s)
         wait_s = float(self._viewport_switch_capture_idle_wait_s)
         if suspend_s > 0.0:
@@ -613,11 +615,33 @@ class StreamRuntime:
             if self._poll_stop.is_set():
                 return
             self._post_main_thread_event()
+            try:
+                self.request_keyframe()
+            except Exception:
+                pass
 
         timer = threading.Timer(delay, _fire)
         timer.daemon = True
         self._viewport_switch_refresh_timer = timer
         timer.start()
+
+    def _reset_receiver_adaptive_state(self, reason: str = "") -> None:
+        self._last_receiver_latency_metrics = None
+        self._last_receiver_latency_metrics_ts = 0.0
+        self._receiver_high_latency_streak = 0
+        self._last_adaptive_capture_log_ts = 0.0
+        self.diagnostics.set_counter("receiver_high_latency_streak", 0)
+        self.diagnostics.set_gauge(
+            "effective_capture_fps",
+            max(1.0, float(getattr(self.session.config, "target_fps", 60) or 60.0)),
+        )
+        if reason:
+            self.diagnostics.record(
+                "info",
+                "runtime",
+                "Reset receiver adaptive capture state",
+                {"reason": str(reason)},
+            )
 
     def _apply_stream_config(self, payload: Dict[str, Any]) -> None:
         current = self.session.config
