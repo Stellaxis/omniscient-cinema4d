@@ -242,6 +242,12 @@ class StreamSessionManager:
         self._sync_viewport_diagnostics()
         return bool(result)
 
+    def suspend_native_capture_for_ms(self, duration_ms: int) -> bool:
+        try:
+            return bool(self.viewport_capture.suspend_native_capture_for_ms(int(duration_ms)))
+        except Exception:
+            return False
+
     def get_snapshot(self) -> StreamStatusSnapshot:
         diagnostic_snapshot = self.diagnostics.snapshot()
         return StreamStatusSnapshot(

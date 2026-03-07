@@ -54,10 +54,13 @@ std::atomic<uint64_t> g_scenehookDrawSerial{0};
 std::atomic<Int32> g_scenehookCacheMaxReuses{8};
 std::atomic<uint32_t> g_scenehookCacheReuseCount{0};
 std::atomic<bool> g_scenehookCaptureInProgress{false};
+std::atomic<bool> g_preferCachedCaptureOnMainThread{true};
 std::atomic<Int32> g_scenehookCaptureIntervalMs{67};
 std::atomic<Int32> g_scenehookCaptureIdleMs{1000};
+std::atomic<uint64_t> g_captureSuspendedUntilTickMs{0};
 std::atomic<uint64_t> g_scenehookLastCacheAttemptTickMs{0};
 std::atomic<uint64_t> g_lastDrawCallTickMs{0};
+std::atomic<Int32> g_directCapturePostDrawGuardMs{20};
 std::atomic<Int32> g_drawThreadFreshCaptureIntervalMs{50};
 std::atomic<uint64_t> g_lastDrawThreadFreshCaptureTickMs{0};
 std::atomic<Int32> g_captureRequestWidth{0};
@@ -199,6 +202,12 @@ uint64_t RecordCaptureRequest(Int32 width, Int32 height, UInt32 flags)
 	g_captureRequestFlags.store(flags);
 	g_captureRequestTickMs.store(MonotonicMilliseconds());
 	return g_captureRequestSerial.fetch_add(1) + 1u;
+}
+
+bool IsCaptureSuspended(const uint64_t nowMs)
+{
+	const uint64_t suspendedUntilMs = g_captureSuspendedUntilTickMs.load();
+	return suspendedUntilMs > 0 && nowMs < suspendedUntilMs;
 }
 
 void LogCaptureContextMissingOnce(Int32 rc)
@@ -659,6 +668,8 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 
 	const uint64_t nowMs = MonotonicMilliseconds();
+	if (IsCaptureSuspended(nowMs))
+		return false;
 	const Int32 captureIdleMs = g_scenehookCaptureIdleMs.load();
 	const uint64_t lastRequestMs = g_captureRequestTickMs.load();
 	if (
@@ -757,6 +768,8 @@ void CaptureTimerFired(void* context)
 	// a draw cycle, and calling GetViewportImage in that window triggers
 	// "commit command buffer with uncommitted encoder" assertion failures.
 	const uint64_t nowMs = MonotonicMilliseconds();
+	if (IsCaptureSuspended(nowMs))
+		return;
 	const uint64_t lastDrawMs = g_lastDrawCallTickMs.load();
 	if (lastDrawMs > 0 && nowMs >= lastDrawMs && (nowMs - lastDrawMs) < 5)
 		return;
@@ -1038,6 +1051,18 @@ int32_t OmniscientNative_ResetPerfCounters(void)
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
 
+int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms)
+{
+	const Int32 clampedDurationMs = std::max<Int32>(0, duration_ms);
+	const uint64_t nowMs = MonotonicMilliseconds();
+	g_captureSuspendedUntilTickMs.store(nowMs + static_cast<uint64_t>(clampedDurationMs));
+	g_captureRequestTickMs.store(0);
+	g_captureRequestSerial.store(0);
+	g_drawCapturedRequestSerial.store(0);
+	g_scenehookLastCacheAttemptTickMs.store(0);
+	return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
 int32_t OmniscientNative_CaptureViewportRGBA(
 	int32_t width,
 	int32_t height,
@@ -1050,6 +1075,8 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 	if (dst_size_bytes < (stride_bytes * height))
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+	if (IsCaptureSuspended(MonotonicMilliseconds()))
+		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 
 	const UInt32 captureFlags = static_cast<UInt32>(flags);
 	RecordCaptureRequest(width, height, captureFlags);
@@ -1109,6 +1136,8 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		if (cacheHit)
 		{
 			cachedFrameAvailable = true;
+			if (preferFreshCapture && g_preferCachedCaptureOnMainThread.load() && tryAnyCacheCopy())
+				return OMNISCIENT_NATIVE_CAPTURE_OK;
 			const Int32 maxReuses = g_scenehookCacheMaxReuses.load();
 			// When we are on the main thread with no draw thread active, we are in the
 			// ideal context for a fresh GetViewportImage capture. Prefer direct capture
@@ -1170,6 +1199,18 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 					return OMNISCIENT_NATIVE_CAPTURE_OK;
 				return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 			}
+		}
+	}
+	const Int32 postDrawGuardMs = g_directCapturePostDrawGuardMs.load();
+	if (postDrawGuardMs > 0)
+	{
+		const uint64_t nowMs = MonotonicMilliseconds();
+		const uint64_t lastDrawMs = g_lastDrawCallTickMs.load();
+		if (lastDrawMs > 0 && nowMs >= lastDrawMs && (nowMs - lastDrawMs) < static_cast<uint64_t>(postDrawGuardMs))
+		{
+			if (cachedFrameAvailable && tryAnyCacheCopy())
+				return OMNISCIENT_NATIVE_CAPTURE_OK;
+			return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 		}
 	}
 
@@ -1407,6 +1448,8 @@ cinema::Bool cinema::PluginStart()
 	{
 		GePrint(String("Omniscient native boundary: scenehook execute cache refresh is disabled (default stability mode)."));
 	}
+	g_preferCachedCaptureOnMainThread.store(ReadEnvBool("OMNISCIENT_C4D_NATIVE_PREFER_CACHE_CAPTURE", true));
+	g_directCapturePostDrawGuardMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_DIRECT_CAPTURE_POST_DRAW_GUARD_MS", 20, 0));
 	g_allowDrawThreadFreshCapture.store(ReadEnvBool("OMNISCIENT_C4D_NATIVE_ALLOW_DRAW_THREAD_CAPTURE", false));
 	g_drawThreadFreshCaptureIntervalMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_DRAW_THREAD_CAPTURE_INTERVAL_MS", 50, 0));
 	g_lastDrawThreadFreshCaptureTickMs.store(0);
@@ -1508,7 +1551,9 @@ void cinema::PluginEnd()
 	g_scenehookCacheRequireDrawSerial.store(false);
 	g_scenehookDrawCaptureEnabled.store(false);
 	g_scenehookExecuteCaptureEnabled.store(false);
+	g_preferCachedCaptureOnMainThread.store(true);
 	g_allowDrawThreadFreshCapture.store(false);
+	g_directCapturePostDrawGuardMs.store(20);
 	g_drawThreadFreshCaptureIntervalMs.store(50);
 	g_lastDrawThreadFreshCaptureTickMs.store(0);
 	g_scenehookCaptureInProgress.store(false);

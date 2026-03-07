@@ -70,6 +70,7 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetPerfCounter(
     uint64_t* out_value
 );
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ResetPerfCounters(void);
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms);
 
 // Offscreen BaseDraw capture — renders at arbitrary resolution without
 // affecting the user's visible viewport.  Experimental.

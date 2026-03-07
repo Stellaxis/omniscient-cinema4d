@@ -403,6 +403,152 @@ class C4DActions:
         except Exception:
             return 100.0
 
+    def _invalidate_camera_cache(self) -> None:
+        self._cached_camera = None
+        self._cached_camera_ts = 0.0
+
+    @staticmethod
+    def _walk_scene_objects(root):
+        node = root
+        while node:
+            yield node
+            child = node.GetDown()
+            if child is not None:
+                for sub in C4DActions._walk_scene_objects(child):
+                    yield sub
+            node = node.GetNext()
+
+    def _find_scene_camera(self, doc) -> Optional[Any]:
+        if doc is None or c4d is None:
+            return None
+
+        preferred_names = ("OmniscientCamera", "Omniscient Camera", "Camera_Omni")
+        for name in preferred_names:
+            try:
+                obj = doc.SearchObject(name)
+            except Exception:
+                obj = None
+            if obj and obj.CheckType(c4d.Ocamera):
+                return obj
+
+        try:
+            first = doc.GetFirstObject()
+        except Exception:
+            first = None
+        for obj in self._walk_scene_objects(first):
+            try:
+                if obj.CheckType(c4d.Ocamera):
+                    return obj
+            except Exception:
+                continue
+        return None
+
+    def _current_viewport_capture_mode(self, doc) -> str:
+        if doc is None:
+            return "viewport"
+        try:
+            bd = doc.GetActiveBaseDraw()
+        except Exception:
+            bd = None
+        if bd is None:
+            return "viewport"
+        try:
+            has_link = getattr(bd, "HasCameraLink", None)
+            if callable(has_link) and has_link():
+                scene_cam = bd.GetSceneCamera(doc)
+                if scene_cam is not None:
+                    return "camera"
+        except Exception:
+            pass
+        return "viewport"
+
+    def _copy_view_to_camera(self, doc, bd, cam) -> None:
+        if c4d is None or bd is None or cam is None:
+            return
+        try:
+            mg = bd.GetMg()
+            if mg is not None:
+                cam.SetMg(mg)
+        except Exception:
+            pass
+
+        source_cam = None
+        try:
+            has_link = getattr(bd, "HasCameraLink", None)
+            if callable(has_link) and has_link():
+                source_cam = bd.GetSceneCamera(doc)
+        except Exception:
+            source_cam = None
+
+        # Maxon's SDK documents that GetEditorCamera() can return a BaseObject that
+        # is not a real camera object. Only copy camera parameters from an actual
+        # linked scene camera to avoid invalid parameter access in the host.
+        aperture = None
+        fov = None
+        if source_cam is not None:
+            try:
+                if source_cam.CheckType(c4d.Ocamera):
+                    aperture = source_cam[c4d.CAMERAOBJECT_APERTURE]
+            except Exception:
+                aperture = None
+            try:
+                if source_cam.CheckType(c4d.Ocamera):
+                    fov = source_cam[c4d.CAMERAOBJECT_FOV]
+            except Exception:
+                fov = None
+        if aperture is not None:
+            try:
+                cam[c4d.CAMERAOBJECT_APERTURE] = aperture
+            except Exception:
+                pass
+        if fov is not None:
+            try:
+                cam[c4d.CAMERAOBJECT_FOV] = fov
+            except Exception:
+                pass
+
+    def _ensure_scene_camera(self, doc, bd) -> Optional[Any]:
+        if doc is None or c4d is None:
+            return None
+
+        existing = self._find_scene_camera(doc)
+        if existing is not None:
+            return existing
+
+        try:
+            cam = c4d.BaseObject(c4d.Ocamera)
+        except Exception:
+            return None
+        if cam is None:
+            return None
+
+        try:
+            cam.SetName("OmniscientCamera")
+        except Exception:
+            pass
+        self._copy_view_to_camera(doc, bd, cam)
+        try:
+            doc.InsertObject(cam)
+        except Exception:
+            return None
+        self._invalidate_camera_cache()
+        return cam
+
+    def ensure_scene_camera_exists(self) -> bool:
+        if c4d is None:
+            return False
+        try:
+            doc = self._active_doc()
+            if doc is None:
+                return False
+            bd = doc.GetActiveBaseDraw() or doc.GetRenderBaseDraw()
+            if bd is None:
+                return False
+            cam = self._ensure_scene_camera(doc, bd)
+            return cam is not None
+        except Exception:
+            return False
+
     def _find_camera(self, doc) -> Optional[Any]:
         """Return the camera that actually drives the active viewport.
 
@@ -699,6 +845,7 @@ class C4DActions:
             return False
 
     def _emit_timeline_state_for_doc(self, doc: Any) -> None:
+        focal_mm = self._sync_focal_length_from_doc(doc, emit=True)
         fps = self._doc_fps(doc)
         start, end = self._timeline_bounds(doc, fps)
         frame = start
@@ -716,11 +863,70 @@ class C4DActions:
                 "fps": fps,
                 "playing": self._timeline_playing,
                 "recording": self._timeline_recording,
-                "focal_length": self._current_focal_mm,
+                "focal_length": focal_mm,
+                "mode": self._current_viewport_capture_mode(doc),
                 "latency_telemetry_enabled": bool(self._latency_telemetry_enabled),
                 "ts": time.time(),
             },
         )
+
+    def _active_scene_camera_focal_length_mm(self, doc: Any) -> Optional[float]:
+        if c4d is None or doc is None:
+            return None
+        try:
+            bd = doc.GetActiveBaseDraw()
+        except Exception:
+            bd = None
+        if bd is None:
+            return None
+        try:
+            has_link = getattr(bd, "HasCameraLink", None)
+            if not callable(has_link) or not has_link():
+                return None
+            cam = bd.GetSceneCamera(doc)
+        except Exception:
+            cam = None
+        if cam is None:
+            return None
+        try:
+            if not cam.CheckType(c4d.Ocamera):
+                return None
+        except Exception:
+            return None
+        try:
+            aperture_value = cam[c4d.CAMERAOBJECT_APERTURE]
+        except Exception:
+            aperture_value = 0.0
+        try:
+            fov_value = cam[c4d.CAMERAOBJECT_FOV]
+        except Exception:
+            fov_value = 0.0
+        aperture = self._safe_float(aperture_value, 0.0)
+        fov = self._safe_float(fov_value, 0.0)
+        if aperture <= 0.0 or fov <= 0.0 or fov >= (math.pi - 1e-3):
+            return None
+        mm = (aperture * 0.5) / _tan(fov * 0.5)
+        if not math.isfinite(mm) or mm <= 0.0:
+            return None
+        return max(1.0, min(float(mm), 1000.0))
+
+    def _sync_focal_length_from_doc(self, doc: Any, *, emit: bool) -> float:
+        focal_mm = self._active_scene_camera_focal_length_mm(doc)
+        if focal_mm is None:
+            return float(self._current_focal_mm)
+        if abs(float(focal_mm) - float(self._current_focal_mm)) <= 0.01:
+            return float(self._current_focal_mm)
+        self._current_focal_mm = float(focal_mm)
+        if emit:
+            self._emit_state(
+                "focal_length",
+                {
+                    "mm": self._current_focal_mm,
+                    "focal_length": self._current_focal_mm,
+                    "ts": time.time(),
+                },
+            )
+        return float(self._current_focal_mm)
 
     def queue_timeline_snapshot(self) -> None:
         def _apply() -> ActionResult:
@@ -1122,6 +1328,12 @@ class C4DActions:
             self._filtered_rotation = None
             self._filtered_translation_delta = None
             self._filter_last_ts = 0.0
+
+    def _reset_camera_input_state(self) -> None:
+        """Reset state that should not survive camera/viewport mode switches."""
+        self._reset_orbit_state()
+        self._last_cam_fps_ts = 0.0
+        self._last_viewport_input_mode = ""
 
     def _handle_cam_pose(self, payload: Dict[str, Any]) -> ActionResult:
         # iOS can emit `cam_pose` in some flows; treat it as `cam_motion`
@@ -1584,10 +1796,48 @@ class C4DActions:
                 return ActionResult(False, "No active base draw")
 
             mode = str(payload.get("mode", "")).lower()
+            if mode == "camera":
+                cam = self._find_scene_camera(doc)
+                if cam is None:
+                    cam = self._ensure_scene_camera(doc, bd)
+                if cam is None:
+                    return ActionResult(False, "No scene camera available")
+                try:
+                    bd.SetSceneCamera(cam)
+                except Exception:
+                    return ActionResult(False, "Failed to switch to camera view")
+                self._reset_camera_input_state()
+                self._invalidate_camera_cache()
+                self._sync_draw_views(c4d)
+                self._request_redraw()
+                self._emit_state(
+                    "viewport_mode",
+                    {"mode": "camera", "ts": time.time()},
+                )
+                self._emit_timeline_state_for_doc(doc)
+                self._emit_control_trace_applied(payload)
+                return ActionResult(True, "Applied viewport_mode camera")
             if mode == "viewport":
+                try:
+                    bd.SetSceneCamera(None)
+                except Exception:
+                    pass
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_GOURAUD
+                self._reset_camera_input_state()
+                self._invalidate_camera_cache()
+                self._sync_draw_views(c4d)
+                self._request_redraw()
+                self._emit_state(
+                    "viewport_mode",
+                    {"mode": "viewport", "ts": time.time()},
+                )
+                self._emit_timeline_state_for_doc(doc)
+                self._emit_control_trace_applied(payload)
+                return ActionResult(True, "Applied viewport_mode viewport")
             elif mode in ("wireframe", "lines"):
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_NOSHADING
+            else:
+                return ActionResult(False, "Unsupported viewport_mode {0}".format(mode or ""))
             self._request_redraw()
             self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied viewport_mode")

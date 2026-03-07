@@ -154,6 +154,7 @@ class StreamRuntime:
         self._webrtc_connected_once = False
         self._webrtc_disconnected_since = 0.0
         self._ready_not_ready_since = 0.0
+        self._ready_connecting_since = 0.0
         self._last_peer_session_instance = ""
         self._last_reconnect_request_ts = 0.0
         self._last_qr_opened_path: Optional[str] = None
@@ -199,6 +200,9 @@ class StreamRuntime:
         )
         self._webrtc_preconnect_ready_false_grace_s = self._env_float(
             "OMNISCIENT_C4D_WEBRTC_PRECONNECT_READY_FALSE_GRACE", 1.5, min_value=0.0
+        )
+        self._ready_connect_timeout_s = self._env_float(
+            "OMNISCIENT_C4D_READY_CONNECT_TIMEOUT_S", 8.0, min_value=0.0
         )
         self._reconnect_request_cooldown_s = self._env_float(
             "OMNISCIENT_C4D_RECONNECT_COOLDOWN", 5.0, min_value=0.5
@@ -321,6 +325,23 @@ class StreamRuntime:
         self._capture_tick_started_ts = 0.0
         self._capture_tick_last_stall_log_ts = 0.0
         self._capture_tick_last_thread_id: Optional[int] = None
+        self._capture_suspended_until = 0.0
+        self._viewport_switch_refresh_timer: Optional[threading.Timer] = None
+        self._viewport_switch_capture_suspend_s = self._env_float(
+            "OMNISCIENT_C4D_VIEWPORT_SWITCH_CAPTURE_SUSPEND_S",
+            0.12,
+            min_value=0.0,
+        )
+        self._viewport_switch_capture_idle_wait_s = self._env_float(
+            "OMNISCIENT_C4D_VIEWPORT_SWITCH_CAPTURE_IDLE_WAIT_S",
+            0.05,
+            min_value=0.0,
+        )
+        self._viewport_switch_refresh_delay_s = self._env_float(
+            "OMNISCIENT_C4D_VIEWPORT_SWITCH_REFRESH_DELAY_S",
+            0.02,
+            min_value=0.0,
+        )
         self._last_main_event_handled_ts = 0.0
         self._max_stream_short_edge = max(
             0,
@@ -482,11 +503,16 @@ class StreamRuntime:
             self.diagnostics.increment("control_messages_dropped_paused")
             return
 
+        if msg_type == "viewport_mode":
+            self._prepare_viewport_mode_transition(payload)
+
         result = self.actions.dispatch(msg_type, payload)
         if not result.success:
             self.diagnostics.record("warning", "control", result.message, {"type": msg_type})
         else:
             self.diagnostics.increment("control_messages_applied")
+            if msg_type == "viewport_mode":
+                self._post_main_thread_event()
 
         if msg_type == "config":
             self._apply_stream_config(payload)
@@ -525,6 +551,73 @@ class StreamRuntime:
         self.diagnostics.record("info", "runtime", "iOS goodbye received")
         self._suppress_watchdogs(5.0)
         self._request_session_recovery("ios_goodbye", immediate=True)
+
+    def _suspend_capture(self, duration_s: float) -> None:
+        until = time.monotonic() + max(0.0, float(duration_s))
+        self._capture_suspended_until = max(float(self._capture_suspended_until), until)
+
+    def _capture_suspended(self, now_monotonic: Optional[float] = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        return now < float(self._capture_suspended_until)
+
+    def _wait_for_capture_idle(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            with self._capture_watchdog_lock:
+                in_progress = bool(self._capture_tick_in_progress)
+            if not in_progress:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+
+    def _prepare_viewport_mode_transition(self, payload: Dict[str, Any]) -> None:
+        mode = str(payload.get("mode", "")).strip().lower()
+        if mode not in ("camera", "viewport"):
+            return
+        suspend_s = float(self._viewport_switch_capture_suspend_s)
+        wait_s = float(self._viewport_switch_capture_idle_wait_s)
+        if suspend_s > 0.0:
+            self._suspend_capture(suspend_s)
+            suspend_ms = max(1, int(round(suspend_s * 1000.0)))
+            if not self.session.suspend_native_capture_for_ms(suspend_ms):
+                logger.warning(
+                    "Viewport mode switch could not suspend native capture bridge "
+                    "(mode=%s duration_ms=%d).",
+                    mode,
+                    suspend_ms,
+                )
+        if wait_s > 0.0 and not self._wait_for_capture_idle(wait_s):
+            logger.warning(
+                "Viewport mode switch proceeding while capture tick is still active "
+                "(mode=%s wait_ms=%.0f).",
+                mode,
+                wait_s * 1000.0,
+            )
+        if suspend_s > 0.0:
+            self._suspend_capture(suspend_s)
+            self._schedule_viewport_switch_refresh(suspend_s + float(self._viewport_switch_refresh_delay_s))
+
+    def _schedule_viewport_switch_refresh(self, delay_s: float) -> None:
+        delay = max(0.0, float(delay_s))
+        existing = self._viewport_switch_refresh_timer
+        if existing is not None:
+            try:
+                existing.cancel()
+            except Exception:
+                pass
+        self._viewport_switch_refresh_timer = None
+
+        def _fire() -> None:
+            self._viewport_switch_refresh_timer = None
+            if self._poll_stop.is_set():
+                return
+            self._post_main_thread_event()
+
+        timer = threading.Timer(delay, _fire)
+        timer.daemon = True
+        self._viewport_switch_refresh_timer = timer
+        timer.start()
 
     def _apply_stream_config(self, payload: Dict[str, Any]) -> None:
         current = self.session.config
@@ -969,6 +1062,15 @@ class StreamRuntime:
             self.helper_process.config.session_id = resolved_session
             self._apply_ice_allow_ip_hint(resolved_signaling)
 
+            try:
+                ensured_camera = bool(self.actions.ensure_scene_camera_exists())
+                if ensured_camera:
+                    logger.info("Ensured Omniscient scene camera exists before stream start.")
+                else:
+                    logger.warning("Could not ensure Omniscient scene camera before stream start.")
+            except Exception:
+                logger.exception("Failed to ensure scene camera before stream start")
+
             ok = self.session.start_session(
                 signaling_url=resolved_signaling,
                 session_id=resolved_session,
@@ -1008,6 +1110,7 @@ class StreamRuntime:
             self._webrtc_connected_once = False
             self._webrtc_disconnected_since = 0.0
             self._ready_not_ready_since = 0.0
+            self._ready_connecting_since = 0.0
             self._last_peer_session_instance = ""
             self._last_reconnect_request_ts = 0.0
             self._last_ready_poll_ts = 0.0
@@ -1063,6 +1166,7 @@ class StreamRuntime:
             self._webrtc_connected_once = False
             self._webrtc_disconnected_since = 0.0
             self._ready_not_ready_since = 0.0
+            self._ready_connecting_since = 0.0
             self._last_peer_session_instance = ""
             self._status_unknown_since = 0.0
             self._control_disconnected_since = 0.0
@@ -1197,6 +1301,12 @@ class StreamRuntime:
 
     def _stop_threads_locked(self) -> None:
         self._poll_stop.set()
+        if self._viewport_switch_refresh_timer is not None:
+            try:
+                self._viewport_switch_refresh_timer.cancel()
+            except Exception:
+                pass
+            self._viewport_switch_refresh_timer = None
         if self._udp_socket is not None:
             try:
                 self._udp_socket.close()
@@ -1304,6 +1414,8 @@ class StreamRuntime:
                 self._poll_stop.wait(0.25)
 
     def _should_pump_capture(self) -> bool:
+        if self._capture_suspended():
+            return False
         status = self.session.status
         cfg = self.session.config
         if status.phase != SessionPhase.RUNNING or not cfg.viewport_enabled:
@@ -1414,6 +1526,7 @@ class StreamRuntime:
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
         self._ready_not_ready_since = 0.0
+        self._ready_connecting_since = 0.0
         self._last_peer_session_instance = ""
         self._stale_main_event_consecutive = 0
         self._last_reconnect_request_ts = 0.0
@@ -1508,10 +1621,12 @@ class StreamRuntime:
 
     def _track_connection_state(self, helper_status: Optional[Dict[str, Any]]) -> None:
         if helper_status is None:
+            self._ready_connecting_since = 0.0
             return
 
         now = time.monotonic()
         webrtc_connected, control_connected = self._effective_connection_flags(helper_status, now)
+        ready = bool(self._ready_state is not None and self._ready_state.ready)
 
         _, webrtc_changed = self._webrtc_state.update(webrtc_connected, now, self._state_debounce_s)
         if webrtc_changed:
@@ -1557,6 +1672,41 @@ class StreamRuntime:
                 self._request_session_recovery("control_channel_timeout")
         elif control_connected:
             self._control_disconnected_since = 0.0
+
+        if (
+            ready
+            and not webrtc_connected
+            and not control_connected
+            and not self._webrtc_connected_once
+            and self._desired_running
+            and self.session.status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED)
+        ):
+            if self._ready_connecting_since <= 0.0:
+                self._ready_connecting_since = now
+                self.diagnostics.record(
+                    "warning",
+                    "pairing",
+                    "Ready=true but first transport connect is still pending",
+                    {"timeout_s": self._ready_connect_timeout_s},
+                )
+            elif self._ready_connect_timeout_s > 0.0:
+                elapsed = now - self._ready_connecting_since
+                if elapsed >= self._ready_connect_timeout_s:
+                    if self._watchdogs_suppressed(now):
+                        return
+                    self._ready_connecting_since = now
+                    self.diagnostics.record(
+                        "warning",
+                        "pairing",
+                        "Ready=true but first transport connect timed out; recovering",
+                        {
+                            "elapsed_s": round(elapsed, 3),
+                            "timeout_s": self._ready_connect_timeout_s,
+                        },
+                    )
+                    self._request_session_recovery("ready_connect_timeout", immediate=True)
+        else:
+            self._ready_connecting_since = 0.0
 
     def _publish_reconnect_request(self, reason: str, now_monotonic: Optional[float] = None) -> bool:
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)

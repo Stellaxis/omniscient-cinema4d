@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import tempfile
@@ -105,6 +106,34 @@ class NativeBoundaryTests(unittest.TestCase):
             rgba_second = boundary.capture_rgba(2, 2)
             self.assertEqual(rgba, rgba_second)
             self.assertIsNot(rgba, rgba_second)
+
+    def test_native_boundary_can_suspend_capture(self):
+        calls = []
+
+        class _FakeFn:
+            def __init__(self, callback):
+                self._callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._callback(*args)
+
+        class _FakeLib:
+            def __init__(self):
+                self.OmniscientNative_GetAbiVersion = _FakeFn(lambda: 1)
+                self.OmniscientNative_IsReady = _FakeFn(lambda: 1)
+                self.OmniscientNative_CaptureViewportRGBA = _FakeFn(lambda *_args: 0)
+                self.OmniscientNative_SuspendCaptureForMs = _FakeFn(lambda duration_ms: calls.append(int(duration_ms)) or 0)
+
+        with tempfile.NamedTemporaryFile() as handle:
+            boundary = NativeCaptureBoundary(
+                enabled=True,
+                library_path=handle.name,
+                cdll_loader=lambda _path: _FakeLib(),
+            )
+            self.assertTrue(boundary.suspend_capture_for_ms(250))
+            self.assertEqual(calls, [250])
 
     def test_native_boundary_ready_probe_is_advisory_by_default(self):
         class _FakeFn:
@@ -1106,6 +1135,291 @@ class C4DActionsCoalesceTests(unittest.TestCase):
             with mock.patch("stream.c4d_actions.c4d", _FakeC4D()):
                 self.assertTrue(actions.flush_redraw())
                 self.assertTrue(_FakeC4D.called)
+
+
+class ViewportModeTests(unittest.TestCase):
+    class _FakeTime:
+        def __init__(self, frame):
+            self._frame = frame
+
+        def GetFrame(self, fps):
+            del fps
+            return self._frame
+
+    class _FakeCamera:
+        def __init__(self, type_id, name=""):
+            self.type_id = type_id
+            self.name = name
+            self.values = {}
+            self.mg = None
+            self._next = None
+            self._down = None
+
+        def CheckType(self, type_id):
+            return self.type_id == type_id
+
+        def SetName(self, name):
+            self.name = name
+
+        def GetName(self):
+            return self.name
+
+        def SetMg(self, mg):
+            self.mg = mg
+
+        def GetMg(self):
+            return self.mg
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+        def __setitem__(self, key, value):
+            self.values[key] = value
+
+        def GetNext(self):
+            return self._next
+
+        def GetDown(self):
+            return self._down
+
+    class _FakeBaseDraw:
+        def __init__(self, editor_camera):
+            self.scene_camera = None
+            self.editor_camera = editor_camera
+            self.values = {}
+            self.mg = {"view": "editor"}
+
+        def HasCameraLink(self):
+            return self.scene_camera is not None
+
+        def GetSceneCamera(self, doc):
+            del doc
+            return self.scene_camera
+
+        def GetEditorCamera(self):
+            return self.editor_camera
+
+        def SetSceneCamera(self, camera):
+            self.scene_camera = camera
+
+        def GetMg(self):
+            return self.mg
+
+        def __getitem__(self, key):
+            return self.values.get(key)
+
+        def __setitem__(self, key, value):
+            self.values[key] = value
+
+    class _FakeDoc:
+        def __init__(self, c4d_module):
+            self._c4d = c4d_module
+            self._objects = []
+            self.editor_camera = ViewportModeTests._FakeCamera(c4d_module.Ocamera, name="EditorCamera")
+            self.editor_camera[c4d_module.CAMERAOBJECT_APERTURE] = 36.0
+            self.editor_camera[c4d_module.CAMERAOBJECT_FOV] = 0.91
+            self.base_draw = ViewportModeTests._FakeBaseDraw(self.editor_camera)
+
+        def GetActiveBaseDraw(self):
+            return self.base_draw
+
+        def SearchObject(self, name):
+            for obj in self._objects:
+                if obj.GetName() == name:
+                    return obj
+            return None
+
+        def InsertObject(self, obj):
+            if self._objects:
+                self._objects[-1]._next = obj
+            self._objects.append(obj)
+
+        def GetFirstObject(self):
+            return self._objects[0] if self._objects else None
+
+        def GetFps(self):
+            return 30
+
+        def GetMinTime(self):
+            return ViewportModeTests._FakeTime(0)
+
+        def GetMaxTime(self):
+            return ViewportModeTests._FakeTime(120)
+
+        def GetTime(self):
+            return ViewportModeTests._FakeTime(10)
+
+    class _FakeC4D:
+        Ocamera = 1001
+        CAMERAOBJECT_APERTURE = "aperture"
+        CAMERAOBJECT_FOV = "fov"
+        BASEDRAW_DATA_SDISPLAYACTIVE = "display"
+        BASEDRAW_SDISPLAY_GOURAUD = "gouraud"
+        BASEDRAW_SDISPLAY_NOSHADING = "noshading"
+        DRAWFLAGS_NO_THREAD = 1
+        DRAWFLAGS_NO_ANIMATION = 2
+        DRAWFLAGS_ONLY_ACTIVE_VIEW = 4
+
+        def __init__(self):
+            self._doc = ViewportModeTests._FakeDoc(self)
+            self.draw_views_calls = []
+
+            class _Documents:
+                def __init__(self, doc):
+                    self._doc = doc
+
+                def GetActiveDocument(self):
+                    return self._doc
+
+            self.documents = _Documents(self._doc)
+
+        def BaseObject(self, type_id):
+            return ViewportModeTests._FakeCamera(type_id)
+
+        def EventAdd(self):
+            return None
+
+        def DrawViews(self, flags):
+            self.draw_views_calls.append(int(flags))
+            return True
+
+    def test_ensure_scene_camera_exists_creates_omniscient_camera(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            self.assertTrue(actions.ensure_scene_camera_exists())
+
+        doc = fake_c4d.documents.GetActiveDocument()
+        created = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(created)
+        self.assertEqual(created.GetMg(), {"view": "editor"})
+        self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
+        self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
+        self.assertEqual(events, [])
+
+    def test_viewport_mode_camera_links_existing_scene_camera(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        existing = self._FakeCamera(fake_c4d.Ocamera, name="ExistingCamera")
+        doc.InsertObject(existing)
+        doc.base_draw.scene_camera = existing
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("viewport_mode", {"type": "viewport_mode", "mode": "camera"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertIs(doc.base_draw.scene_camera, existing)
+        self.assertEqual(len(fake_c4d.draw_views_calls), 1)
+        self.assertTrue(any(msg == "viewport_mode" and payload.get("mode") == "camera" for msg, payload in events))
+        self.assertTrue(any(msg == "timeline_state" and payload.get("mode") == "camera" for msg, payload in events))
+
+    def test_viewport_mode_camera_creates_scene_camera_when_missing(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("viewport_mode", {"type": "viewport_mode", "mode": "camera"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        created = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(created)
+        self.assertIs(doc.base_draw.scene_camera, created)
+        self.assertEqual(len(fake_c4d.draw_views_calls), 1)
+        self.assertTrue(any(msg == "viewport_mode" and payload.get("mode") == "camera" for msg, payload in events))
+        self.assertTrue(any(msg == "timeline_state" and payload.get("mode") == "camera" for msg, payload in events))
+
+    def test_viewport_mode_switch_resets_camera_input_state(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        actions._orbit_pivot = object()
+        actions._orbit_rot = object()
+        actions._orbit_distance = 42.0
+        actions._last_cam_fps_ts = 123.0
+        actions._last_viewport_input_mode = "joystick"
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("viewport_mode", {"type": "viewport_mode", "mode": "camera"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertIsNotNone(doc.base_draw.scene_camera)
+        self.assertIsNone(actions._orbit_pivot)
+        self.assertIsNone(actions._orbit_rot)
+        self.assertEqual(actions._last_cam_fps_ts, 0.0)
+        self.assertEqual(actions._last_viewport_input_mode, "")
+
+    def test_viewport_mode_viewport_clears_scene_camera_link(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        existing = self._FakeCamera(fake_c4d.Ocamera, name="ExistingCamera")
+        doc.InsertObject(existing)
+        doc.base_draw.scene_camera = existing
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("viewport_mode", {"type": "viewport_mode", "mode": "viewport"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertIsNone(doc.base_draw.scene_camera)
+        self.assertEqual(doc.base_draw.values[fake_c4d.BASEDRAW_DATA_SDISPLAYACTIVE], fake_c4d.BASEDRAW_SDISPLAY_GOURAUD)
+        self.assertEqual(len(fake_c4d.draw_views_calls), 1)
+        self.assertTrue(any(msg == "viewport_mode" and payload.get("mode") == "viewport" for msg, payload in events))
+        self.assertTrue(any(msg == "timeline_state" and payload.get("mode") == "viewport" for msg, payload in events))
+
+    def test_timeline_state_reflects_scene_camera_focal_length_changes(self):
+        events = []
+        actions = C4DActions(state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam[fake_c4d.CAMERAOBJECT_APERTURE] = 36.0
+        cam[fake_c4d.CAMERAOBJECT_FOV] = 2.0 * math.atan((36.0 * 0.5) / 85.0)
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._emit_timeline_state_for_doc(doc)
+
+        focal_events = [payload for msg, payload in events if msg == "focal_length"]
+        timeline_events = [payload for msg, payload in events if msg == "timeline_state"]
+        self.assertEqual(len(focal_events), 1)
+        self.assertEqual(len(timeline_events), 1)
+        self.assertAlmostEqual(focal_events[0]["focal_length"], 85.0, places=1)
+        self.assertAlmostEqual(timeline_events[0]["focal_length"], 85.0, places=1)
+
+    def test_ensure_scene_camera_does_not_read_camera_fields_from_non_camera_editor_view(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        doc.editor_camera = self._FakeCamera(9999, name="EditorViewObject")
+        doc.base_draw.editor_camera = doc.editor_camera
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            self.assertTrue(actions.ensure_scene_camera_exists())
+
+        created = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(created)
+        self.assertEqual(created.GetMg(), {"view": "editor"})
+        self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
+        self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
 
     def test_cam_pose_dispatch_aliases_to_cam_motion(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())

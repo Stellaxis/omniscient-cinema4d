@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 from collections import deque
 
@@ -120,6 +121,32 @@ class RuntimeDefaultsTests(unittest.TestCase):
         finally:
             runtime.shutdown()
 
+    def test_viewport_mode_transition_suspends_capture_before_dispatch(self):
+        runtime = StreamRuntime()
+        try:
+            calls = []
+            waited = []
+            posts = []
+            refreshes = []
+            runtime.actions.dispatch = lambda msg_type, payload: calls.append((msg_type, dict(payload or {}))) or self._DispatchResult()
+            runtime._wait_for_capture_idle = lambda timeout_s: waited.append(timeout_s) or True
+            runtime._post_main_thread_event = lambda: posts.append("posted")
+            runtime._schedule_viewport_switch_refresh = lambda delay_s: refreshes.append(delay_s)
+
+            runtime._dispatch_action({"type": "viewport_mode", "mode": "camera"})
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "viewport_mode")
+            self.assertEqual(waited, [runtime._viewport_switch_capture_idle_wait_s])
+            self.assertEqual(posts, ["posted"])
+            self.assertEqual(
+                refreshes,
+                [runtime._viewport_switch_capture_suspend_s + runtime._viewport_switch_refresh_delay_s],
+            )
+            self.assertTrue(runtime._capture_suspended())
+        finally:
+            runtime.shutdown()
+
     def test_sync_effective_pause_transition_flushes_buffers(self):
         runtime = StreamRuntime()
         try:
@@ -140,6 +167,26 @@ class RuntimeDefaultsTests(unittest.TestCase):
             runtime._sync_effective_pause_transition()
             self.assertEqual(transitions, ["cleared", "cleared"])
             self.assertFalse(runtime._effective_paused_last)
+        finally:
+            runtime.shutdown()
+
+    def test_ready_true_without_first_connection_recovers_after_timeout(self):
+        runtime = StreamRuntime()
+        try:
+            runtime._desired_running = True
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime._ready_state = type("Ready", (), {"ready": True})()
+            runtime._ready_connect_timeout_s = 0.01
+            calls = []
+            runtime._request_session_recovery = lambda reason, immediate=False: calls.append((reason, immediate)) or True
+
+            runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
+            self.assertGreater(runtime._ready_connecting_since, 0.0)
+
+            runtime._ready_connecting_since = time.monotonic() - 0.02
+            runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
+
+            self.assertEqual(calls, [("ready_connect_timeout", True)])
         finally:
             runtime.shutdown()
 
@@ -429,8 +476,8 @@ class ConfigApplyPolicyTests(unittest.TestCase):
                 return True
 
             runtime.session.configure_session = _configure
-            runtime._apply_stream_config({"fps": 45})
-            runtime._apply_stream_config({"fps": 45})
+            runtime._apply_stream_config({"fps": 75})
+            runtime._apply_stream_config({"fps": 75})
             self.assertEqual(len(calls), 1)
         finally:
             runtime.session.configure_session = original

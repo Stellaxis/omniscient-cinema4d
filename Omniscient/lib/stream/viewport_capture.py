@@ -327,6 +327,17 @@ class ViewportCapture:
             self._shm_writer.close()
             self._shm_writer = SharedMemoryWriter(normalized)
 
+    def suspend_native_capture_for_ms(self, duration_ms: int) -> bool:
+        with self._lock:
+            try:
+                suspended = bool(self._native_boundary.suspend_capture_for_ms(int(duration_ms)))
+            except Exception:
+                suspended = False
+            if suspended:
+                self._next_capture_deadline = 0.0
+                self._last_error = None
+            return suspended
+
     def start(self) -> bool:
         with self._lock:
             if self._running:

@@ -159,6 +159,7 @@ class NativeCaptureBoundary:
         self._api_version_fn: Optional[Any] = None
         self._perf_counter_fn: Optional[Any] = None
         self._reset_perf_counters_fn: Optional[Any] = None
+        self._suspend_capture_fn: Optional[Any] = None
         self._loaded_path = ""
         self._last_error: Optional[str] = None
         self._last_capture_rc: Optional[int] = None
@@ -254,6 +255,17 @@ class NativeCaptureBoundary:
                 return False
             try:
                 rc = int(fn())
+            except Exception:
+                return False
+            return rc == NATIVE_CAPTURE_OK
+
+    def suspend_capture_for_ms(self, duration_ms: int) -> bool:
+        with self._lock:
+            fn = self._suspend_capture_fn
+            if not callable(fn):
+                return False
+            try:
+                rc = int(fn(max(0, int(duration_ms))))
             except Exception:
                 return False
             return rc == NATIVE_CAPTURE_OK
@@ -518,6 +530,7 @@ class NativeCaptureBoundary:
         lifecycle_fn = getattr(library, "OmniscientNative_GetLifecycleState", None)
         perf_counter_fn = getattr(library, "OmniscientNative_GetPerfCounter", None)
         reset_perf_counters_fn = getattr(library, "OmniscientNative_ResetPerfCounters", None)
+        suspend_capture_fn = getattr(library, "OmniscientNative_SuspendCaptureForMs", None)
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
@@ -550,6 +563,9 @@ class NativeCaptureBoundary:
             if callable(reset_perf_counters_fn):
                 reset_perf_counters_fn.argtypes = []
                 reset_perf_counters_fn.restype = ctypes.c_int32
+            if callable(suspend_capture_fn):
+                suspend_capture_fn.argtypes = [ctypes.c_int32]
+                suspend_capture_fn.restype = ctypes.c_int32
             if callable(offscreen_fn):
                 offscreen_fn.argtypes = [
                     ctypes.c_int32,
@@ -592,6 +608,9 @@ class NativeCaptureBoundary:
         self._perf_counter_fn = perf_counter_fn if callable(perf_counter_fn) else None
         self._reset_perf_counters_fn = (
             reset_perf_counters_fn if callable(reset_perf_counters_fn) else None
+        )
+        self._suspend_capture_fn = (
+            suspend_capture_fn if callable(suspend_capture_fn) else None
         )
         self._offscreen_fn = offscreen_fn if callable(offscreen_fn) else None
         return True
