@@ -1138,9 +1138,41 @@ class C4DActionsCoalesceTests(unittest.TestCase):
 
 
 class ViewportModeTests(unittest.TestCase):
+    class _FakeVector:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self.x = float(x)
+            self.y = float(y)
+            self.z = float(z)
+
+        def __getitem__(self, index):
+            return (self.x, self.y, self.z)[int(index)]
+
+        def __eq__(self, other):
+            return (
+                isinstance(other, ViewportModeTests._FakeVector)
+                and abs(self.x - other.x) <= 1e-6
+                and abs(self.y - other.y) <= 1e-6
+                and abs(self.z - other.z) <= 1e-6
+            )
+
+    class _FakeMatrix:
+        def __init__(self, off=None, hpb=None, label=""):
+            self.off = off if off is not None else ViewportModeTests._FakeVector()
+            self.hpb = hpb if hpb is not None else ViewportModeTests._FakeVector()
+            self.label = label
+
+        def __eq__(self, other):
+            return (
+                isinstance(other, ViewportModeTests._FakeMatrix)
+                and self.off == other.off
+                and self.hpb == other.hpb
+                and self.label == other.label
+            )
+
     class _FakeTime:
-        def __init__(self, frame):
-            self._frame = frame
+        def __init__(self, frame, fps=30):
+            self._frame = int(frame)
+            self._fps = int(fps)
 
         def GetFrame(self, fps):
             del fps
@@ -1154,6 +1186,7 @@ class ViewportModeTests(unittest.TestCase):
             self.mg = None
             self._next = None
             self._down = None
+            self.tracks = {}
 
         def CheckType(self, type_id):
             return self.type_id == type_id
@@ -1182,12 +1215,25 @@ class ViewportModeTests(unittest.TestCase):
         def GetDown(self):
             return self._down
 
+        def FindCTrack(self, track_id):
+            return self.tracks.get(track_id)
+
+        def InsertTrackSorted(self, track):
+            self.tracks[track.track_id] = track
+
+        def RemoveTrack(self, track):
+            self.tracks.pop(track.track_id, None)
+
     class _FakeBaseDraw:
         def __init__(self, editor_camera):
             self.scene_camera = None
             self.editor_camera = editor_camera
             self.values = {}
-            self.mg = {"view": "editor"}
+            self.mg = ViewportModeTests._FakeMatrix(
+                off=ViewportModeTests._FakeVector(1.0, 2.0, 3.0),
+                hpb=ViewportModeTests._FakeVector(0.1, 0.2, 0.3),
+                label="editor",
+            )
 
         def HasCameraLink(self):
             return self.scene_camera is not None
@@ -1219,6 +1265,9 @@ class ViewportModeTests(unittest.TestCase):
             self.editor_camera[c4d_module.CAMERAOBJECT_APERTURE] = 36.0
             self.editor_camera[c4d_module.CAMERAOBJECT_FOV] = 0.91
             self.base_draw = ViewportModeTests._FakeBaseDraw(self.editor_camera)
+            self._fps = 30
+            self._current_frame = 10
+            self.run_animation_calls = []
 
         def GetActiveBaseDraw(self):
             return self.base_draw
@@ -1238,21 +1287,62 @@ class ViewportModeTests(unittest.TestCase):
             return self._objects[0] if self._objects else None
 
         def GetFps(self):
-            return 30
+            return self._fps
 
         def GetMinTime(self):
-            return ViewportModeTests._FakeTime(0)
+            return ViewportModeTests._FakeTime(0, self._fps)
 
         def GetMaxTime(self):
-            return ViewportModeTests._FakeTime(120)
+            return ViewportModeTests._FakeTime(120, self._fps)
 
         def GetTime(self):
-            return ViewportModeTests._FakeTime(10)
+            return ViewportModeTests._FakeTime(self._current_frame, self._fps)
+
+        def SetTime(self, value):
+            self._current_frame = int(value.GetFrame(self._fps))
+
+    class _FakeKey:
+        def __init__(self, curve, frame):
+            self._curve = curve
+            self._frame = int(frame)
+            self.interpolation = None
+
+        def SetValue(self, curve, value):
+            curve.values[self._frame] = float(value)
+
+        def SetInterpolation(self, curve, interpolation):
+            del curve
+            self.interpolation = interpolation
+
+    class _FakeCurve:
+        def __init__(self):
+            self.values = {}
+
+        def AddKey(self, time_value):
+            frame = int(time_value.GetFrame(30))
+            return {"key": ViewportModeTests._FakeKey(self, frame), "nidx": frame}
+
+        def SetKeyDefault(self, doc, key_index):
+            del doc, key_index
+
+    class _FakeTrack:
+        def __init__(self, camera, track_id):
+            self.camera = camera
+            self.track_id = track_id
+            self.curve = ViewportModeTests._FakeCurve()
+
+        def GetCurve(self):
+            return self.curve
 
     class _FakeC4D:
         Ocamera = 1001
         CAMERAOBJECT_APERTURE = "aperture"
         CAMERAOBJECT_FOV = "fov"
+        ID_BASEOBJECT_POSITION = "pos"
+        ID_BASEOBJECT_ROTATION = "rot"
+        DTYPE_VECTOR = "vector"
+        DTYPE_REAL = "real"
+        CINTERPOLATION_LINEAR = "linear"
         BASEDRAW_DATA_SDISPLAYACTIVE = "display"
         BASEDRAW_SDISPLAY_GOURAUD = "gouraud"
         BASEDRAW_SDISPLAY_NOSHADING = "noshading"
@@ -1271,10 +1361,31 @@ class ViewportModeTests(unittest.TestCase):
                 def GetActiveDocument(self):
                     return self._doc
 
+                def RunAnimation(self, doc, stop, forward):
+                    doc.run_animation_calls.append((bool(stop), bool(forward)))
+                    return True
+
             self.documents = _Documents(self._doc)
+            self.utils = type(
+                "_Utils",
+                (),
+                {"MatrixToHPB": staticmethod(lambda matrix: getattr(matrix, "hpb", ViewportModeTests._FakeVector()))},
+            )()
 
         def BaseObject(self, type_id):
             return ViewportModeTests._FakeCamera(type_id)
+
+        def BaseTime(self, frame, fps):
+            return ViewportModeTests._FakeTime(frame, fps)
+
+        def DescLevel(self, desc_id, dtype, parent):
+            return (desc_id, dtype, parent)
+
+        def DescID(self, *levels):
+            return tuple(levels)
+
+        def CTrack(self, camera, track_id):
+            return ViewportModeTests._FakeTrack(camera, track_id)
 
         def EventAdd(self):
             return None
@@ -1295,7 +1406,7 @@ class ViewportModeTests(unittest.TestCase):
         doc = fake_c4d.documents.GetActiveDocument()
         created = doc.SearchObject("OmniscientCamera")
         self.assertIsNotNone(created)
-        self.assertEqual(created.GetMg(), {"view": "editor"})
+        self.assertEqual(created.GetMg(), doc.base_draw.GetMg())
         self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
         self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
         self.assertEqual(events, [])
@@ -1417,9 +1528,84 @@ class ViewportModeTests(unittest.TestCase):
 
         created = doc.SearchObject("OmniscientCamera")
         self.assertIsNotNone(created)
-        self.assertEqual(created.GetMg(), {"view": "editor"})
+        self.assertEqual(created.GetMg(), doc.base_draw.GetMg())
         self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
         self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
+
+    def test_camera_record_start_autoplays_and_creates_scene_camera(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("camera_record", {"type": "camera_record", "action": "start"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertTrue(actions._timeline_recording)
+        self.assertTrue(actions._timeline_playing)
+        self.assertIsNotNone(doc.SearchObject("OmniscientCamera"))
+        self.assertEqual(doc.run_animation_calls, [(False, True)])
+        timeline_events = [payload for msg, payload in events if msg == "timeline_state"]
+        self.assertTrue(timeline_events)
+        self.assertTrue(timeline_events[-1]["recording"])
+        self.assertTrue(timeline_events[-1]["playing"])
+
+    def test_timeline_snapshot_records_camera_keys(self):
+        events = []
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        doc.base_draw.mg = self._FakeMatrix(
+            off=self._FakeVector(11.0, 22.0, 33.0),
+            hpb=self._FakeVector(0.4, 0.5, 0.6),
+            label="record",
+        )
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._timeline_recording = True
+            actions._timeline_playing = True
+            actions.queue_timeline_snapshot()
+            queue.drain()
+
+        cam = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(cam)
+        self.assertEqual(len(cam.tracks), 6)
+        for track in cam.tracks.values():
+            self.assertIn(doc.GetTime().GetFrame(doc.GetFps()), track.GetCurve().values)
+        timeline_events = [payload for msg, payload in events if msg == "timeline_state"]
+        self.assertTrue(timeline_events)
+        self.assertTrue(timeline_events[-1]["recording"])
+
+    def test_camera_record_start_clears_existing_position_and_rotation_tracks(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        existing = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(existing)
+        doc.base_draw.scene_camera = existing
+
+        stale_pos_track = fake_c4d.CTrack(existing, fake_c4d.DescID(
+            fake_c4d.DescLevel(fake_c4d.ID_BASEOBJECT_POSITION, fake_c4d.DTYPE_VECTOR, 0),
+            fake_c4d.DescLevel(1000, fake_c4d.DTYPE_REAL, 0),
+        ))
+        stale_rot_track = fake_c4d.CTrack(existing, fake_c4d.DescID(
+            fake_c4d.DescLevel(fake_c4d.ID_BASEOBJECT_ROTATION, fake_c4d.DTYPE_VECTOR, 0),
+            fake_c4d.DescLevel(1000, fake_c4d.DTYPE_REAL, 0),
+        ))
+        existing.InsertTrackSorted(stale_pos_track)
+        existing.InsertTrackSorted(stale_rot_track)
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("camera_record", {"type": "camera_record", "action": "start"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertEqual(existing.tracks, {})
 
     def test_cam_pose_dispatch_aliases_to_cam_motion(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())
