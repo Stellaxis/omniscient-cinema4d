@@ -84,10 +84,15 @@ class C4DActions:
         self.state_callback = state_callback
         self._timeline_playing = False
         self._timeline_recording = False
+        self._record_bake_every_frame = False
         self._record_next_frame = -1
         self._record_last_keyed_frame = -1
         self._record_last_keyframe_ts = 0.0
         self._record_last_keyed_pose_sig: Optional[Tuple[float, ...]] = None
+        self._record_playback_frame_gap_total = 0
+        self._record_duplicate_pose_skip_total = 0
+        self._recording_tick_enqueued = False
+        self._recording_tick_lock = threading.Lock()
         self._current_focal_mm = 35.0
         self._latency_telemetry_enabled = False
         self._redraw_pending = False
@@ -933,10 +938,21 @@ class C4DActions:
         return float(self._current_focal_mm)
 
     def _reset_camera_record_state(self) -> None:
+        self._record_bake_every_frame = False
         self._record_next_frame = -1
         self._record_last_keyed_frame = -1
         self._record_last_keyframe_ts = 0.0
         self._record_last_keyed_pose_sig = None
+        self._record_playback_frame_gap_total = 0
+        self._record_duplicate_pose_skip_total = 0
+
+    def _log_camera_record_summary(self, reason: str) -> None:
+        _log.info(
+            "Camera recording summary (%s): missing_frames=%s duplicate_pose_skips=%s",
+            str(reason or "unknown"),
+            int(self._record_playback_frame_gap_total),
+            int(self._record_duplicate_pose_skip_total),
+        )
 
     @staticmethod
     def _vector_components(value: Any) -> Tuple[float, float, float]:
@@ -1007,6 +1023,17 @@ class C4DActions:
                 return None
             if current_frame == self._record_last_keyed_frame:
                 return None
+            prev_keyed_frame = int(self._record_last_keyed_frame)
+            if prev_keyed_frame >= 0 and current_frame > (prev_keyed_frame + 1):
+                frame_gap = int(current_frame - prev_keyed_frame - 1)
+                self._record_playback_frame_gap_total += frame_gap
+                _log.warning(
+                    "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
+                    prev_keyed_frame,
+                    current_frame,
+                    frame_gap,
+                    int(self._record_playback_frame_gap_total),
+                )
             self._record_last_keyed_frame = current_frame
             self._record_next_frame = current_frame + 1
             self._record_last_keyframe_ts = float(now_mono)
@@ -1192,9 +1219,21 @@ class C4DActions:
         if cam is None:
             return False
         pose_sig = self._camera_pose_signature(cam)
-        if self._timeline_playing and pose_sig is not None and pose_sig == self._record_last_keyed_pose_sig:
+        if (
+            self._timeline_playing
+            and (not self._record_bake_every_frame)
+            and pose_sig is not None
+            and pose_sig == self._record_last_keyed_pose_sig
+        ):
+            self._record_duplicate_pose_skip_total += 1
+            _log.info(
+                "camera_record duplicate pose skip: frame=%s total_duplicate_pose_skips=%s",
+                int(frame),
+                int(self._record_duplicate_pose_skip_total),
+            )
             start, end = self._timeline_bounds(doc, self._doc_fps(doc))
             if int(frame) >= int(end):
+                self._log_camera_record_summary("timeline_end")
                 self._timeline_recording = False
                 self._timeline_playing = False
                 self._reset_camera_record_state()
@@ -1205,18 +1244,41 @@ class C4DActions:
             self._record_last_keyed_pose_sig = pose_sig
         start, end = self._timeline_bounds(doc, self._doc_fps(doc))
         if int(frame) >= int(end):
+            self._log_camera_record_summary("timeline_end")
             self._timeline_recording = False
             self._timeline_playing = False
             self._reset_camera_record_state()
             self._set_timeline_playback(doc, False)
         return keyed
 
+    def is_recording_playback_active(self) -> bool:
+        return bool(self._timeline_recording and self._timeline_playing)
+
+    def queue_recording_tick(self) -> bool:
+        with self._recording_tick_lock:
+            if self._recording_tick_enqueued:
+                return False
+            self._recording_tick_enqueued = True
+
+        def _apply() -> ActionResult:
+            try:
+                doc = self._active_doc()
+                if doc is None:
+                    return ActionResult(False, "No active document")
+                self._tick_camera_recording(doc, include_playback=True)
+                return ActionResult(True, "Applied recording tick")
+            finally:
+                with self._recording_tick_lock:
+                    self._recording_tick_enqueued = False
+
+        self.action_queue.submit(_apply)
+        return True
+
     def queue_timeline_snapshot(self) -> None:
         def _apply() -> ActionResult:
             doc = self._active_doc()
             if doc is None:
                 return ActionResult(False, "No active document")
-            self._tick_camera_recording(doc, include_playback=True)
             self._emit_timeline_state_for_doc(doc)
             return ActionResult(True, "Published timeline snapshot")
 
@@ -2183,6 +2245,7 @@ class C4DActions:
             self._timeline_recording = True
             self._timeline_playing = True
             self._reset_camera_record_state()
+            self._record_bake_every_frame = True
         elif action in ("stop", "pause"):
             self._timeline_recording = False
             self._timeline_playing = False
@@ -2198,6 +2261,7 @@ class C4DActions:
                     self._set_timeline_playback(doc, True)
                     self._sync_draw_views(c4d, animate=True)
                 elif action in ("stop", "pause"):
+                    self._log_camera_record_summary(action)
                     self._set_timeline_playback(doc, False)
                     self._sync_draw_views(c4d, animate=True)
                 self._emit_timeline_state_for_doc(doc)

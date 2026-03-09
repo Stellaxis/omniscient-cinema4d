@@ -193,6 +193,26 @@ class RuntimeDefaultsTests(unittest.TestCase):
         finally:
             runtime.shutdown()
 
+    def test_recording_playback_tick_is_not_throttled_by_timeline_snapshot_interval(self):
+        runtime = StreamRuntime()
+        try:
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime._last_timeline_snapshot_ts = time.monotonic()
+            runtime._timeline_snapshot_interval_s = 999.0
+            recording_ticks = []
+            snapshots = []
+            runtime.actions.is_recording_playback_active = lambda: True
+            runtime.actions.queue_recording_tick = lambda: recording_ticks.append("tick") or True
+            runtime.actions.queue_timeline_snapshot = lambda: snapshots.append("snapshot")
+
+            runtime._queue_periodic_timeline_snapshot()
+            runtime._queue_periodic_timeline_snapshot()
+
+            self.assertEqual(recording_ticks, ["tick", "tick"])
+            self.assertEqual(snapshots, [])
+        finally:
+            runtime.shutdown()
+
     def test_control_only_defaults_to_disabled(self):
         key = "OMNISCIENT_C4D_CONTROL_ONLY"
         original = os.environ.get(key)
@@ -307,6 +327,17 @@ class CapturePumpPolicyTests(unittest.TestCase):
 
             runtime._helper_reachable = False
             self.assertFalse(runtime._should_pump_capture())
+        finally:
+            runtime.shutdown()
+
+    def test_worker_native_capture_disabled_during_recording_playback(self):
+        runtime = StreamRuntime()
+        try:
+            runtime._direct_native_capture_pump = True
+            runtime.session.supports_worker_native_capture = lambda: True
+            runtime.actions.is_recording_playback_active = lambda: True
+
+            self.assertFalse(runtime._use_worker_native_capture())
         finally:
             runtime.shutdown()
 

@@ -1553,7 +1553,7 @@ class ViewportModeTests(unittest.TestCase):
         self.assertTrue(timeline_events[-1]["recording"])
         self.assertTrue(timeline_events[-1]["playing"])
 
-    def test_timeline_snapshot_records_camera_keys(self):
+    def test_recording_tick_records_camera_keys(self):
         events = []
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue, state_callback=lambda msg_type, payload: events.append((msg_type, payload)))
@@ -1568,7 +1568,7 @@ class ViewportModeTests(unittest.TestCase):
         with mock.patch("stream.c4d_actions.c4d", fake_c4d):
             actions._timeline_recording = True
             actions._timeline_playing = True
-            actions.queue_timeline_snapshot()
+            actions.queue_recording_tick()
             queue.drain()
 
         cam = doc.SearchObject("OmniscientCamera")
@@ -1577,8 +1577,7 @@ class ViewportModeTests(unittest.TestCase):
         for track in cam.tracks.values():
             self.assertIn(doc.GetTime().GetFrame(doc.GetFps()), track.GetCurve().values)
         timeline_events = [payload for msg, payload in events if msg == "timeline_state"]
-        self.assertTrue(timeline_events)
-        self.assertTrue(timeline_events[-1]["recording"])
+        self.assertEqual(timeline_events, [])
 
     def test_camera_record_start_clears_existing_position_and_rotation_tracks(self):
         queue = MainThreadActionQueue()
@@ -1606,6 +1605,88 @@ class ViewportModeTests(unittest.TestCase):
             queue.drain()
 
         self.assertEqual(existing.tracks, {})
+
+    def test_camera_record_counts_real_playback_frame_gaps(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._timeline_recording = True
+            actions._timeline_playing = True
+            actions.queue_recording_tick()
+            queue.drain()
+            doc._current_frame = 14
+            doc.base_draw.mg = self._FakeMatrix(
+                off=self._FakeVector(21.0, 22.0, 23.0),
+                hpb=self._FakeVector(0.7, 0.8, 0.9),
+                label="gap",
+            )
+            actions.queue_recording_tick()
+            queue.drain()
+
+        self.assertEqual(actions._record_playback_frame_gap_total, 3)
+        self.assertEqual(actions._record_duplicate_pose_skip_total, 0)
+
+    def test_camera_record_counts_duplicate_pose_skips_separately(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._timeline_recording = True
+            actions._timeline_playing = True
+            actions.queue_recording_tick()
+            queue.drain()
+            doc._current_frame = 11
+            actions.queue_recording_tick()
+            queue.drain()
+
+        self.assertEqual(actions._record_playback_frame_gap_total, 0)
+        self.assertEqual(actions._record_duplicate_pose_skip_total, 1)
+
+    def test_queue_recording_tick_coalesces_until_main_thread_drain(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._timeline_recording = True
+            actions._timeline_playing = True
+            self.assertTrue(actions.queue_recording_tick())
+            self.assertFalse(actions.queue_recording_tick())
+            queue.drain()
+
+        cam = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(cam)
+        self.assertFalse(actions._recording_tick_enqueued)
+
+    def test_camera_record_start_bakes_duplicate_pose_frames(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("camera_record", {"type": "camera_record", "action": "start"})
+            self.assertTrue(result.success)
+            queue.drain()
+            self.assertTrue(actions.queue_recording_tick())
+            queue.drain()
+            doc._current_frame = 11
+            self.assertTrue(actions.queue_recording_tick())
+            queue.drain()
+
+        cam = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(cam)
+        self.assertTrue(actions._record_bake_every_frame)
+        self.assertEqual(actions._record_duplicate_pose_skip_total, 0)
+        for track in cam.tracks.values():
+            self.assertIn(10, track.GetCurve().values)
+            self.assertIn(11, track.GetCurve().values)
 
     def test_cam_pose_dispatch_aliases_to_cam_motion(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())

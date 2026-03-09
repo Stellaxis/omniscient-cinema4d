@@ -1459,6 +1459,10 @@ class StreamRuntime:
         if self.session.status.phase not in (SessionPhase.RUNNING, SessionPhase.PAUSED):
             return
 
+        if self.actions.is_recording_playback_active():
+            if self.actions.queue_recording_tick():
+                self.diagnostics.increment("recording_ticks_queued")
+
         now = time.monotonic()
         if (now - self._last_timeline_snapshot_ts) < self._timeline_snapshot_interval_s:
             return
@@ -2325,6 +2329,11 @@ class StreamRuntime:
     def _use_worker_native_capture(self) -> bool:
         if not self._direct_native_capture_pump:
             return False
+        try:
+            if self.actions.is_recording_playback_active():
+                return False
+        except Exception:
+            pass
         try:
             return bool(self.session.supports_worker_native_capture())
         except Exception:
