@@ -270,6 +270,8 @@ class ViewportCapture:
         self._native_active_logged = False
         self._native_last_failure_signature = ""
         self._worker_native_unavailable = False
+        self._worker_native_not_ready_streak = 0
+        self._native_capture_suspended_until_mono = 0.0
         self._last_color_source = "none"
         self._last_frame_luma_avg = 0.0
         self._last_frame_nonblack_ratio = 0.0
@@ -329,13 +331,15 @@ class ViewportCapture:
 
     def suspend_native_capture_for_ms(self, duration_ms: int) -> bool:
         with self._lock:
+            duration_ms = max(0, int(duration_ms))
             try:
-                suspended = bool(self._native_boundary.suspend_capture_for_ms(int(duration_ms)))
+                suspended = bool(self._native_boundary.suspend_capture_for_ms(duration_ms))
             except Exception:
                 suspended = False
             if suspended:
                 self._next_capture_deadline = 0.0
                 self._last_error = None
+                self._native_capture_suspended_until_mono = time.monotonic() + (float(duration_ms) / 1000.0)
             return suspended
 
     def start(self) -> bool:
@@ -355,6 +359,8 @@ class ViewportCapture:
             self._next_capture_deadline = 0.0
             self._last_error = None
             self._worker_native_unavailable = False
+            self._worker_native_not_ready_streak = 0
+            self._native_capture_suspended_until_mono = 0.0
             self._depth_unavailable_logged = False
             self._depth_fallback_logged = False
             return True
@@ -363,6 +369,8 @@ class ViewportCapture:
         with self._lock:
             self._running = False
             self._next_capture_deadline = 0.0
+            self._worker_native_not_ready_streak = 0
+            self._native_capture_suspended_until_mono = 0.0
             self._shm_writer.close()
 
     def is_running(self) -> bool:
@@ -699,8 +707,20 @@ class ViewportCapture:
 
         main_thread_no_draw = self._is_main_thread_and_no_draw_thread(c4d)
         rgba_top_down = self._capture_rgba_native(width, height)
+        native_last_rc_fn = getattr(self._native_boundary, "last_capture_rc", None)
+        native_last_rc = native_last_rc_fn() if callable(native_last_rc_fn) else None
         if rgba_top_down is not None:
             self._last_color_source = "native"
+        elif native_last_rc == NATIVE_CAPTURE_NOT_READY:
+            reused = self._build_reused_frame(
+                c4d_module=c4d,
+                doc=doc,
+                width=width,
+                height=height,
+                reason="native_not_ready",
+            )
+            if reused is not None:
+                return reused
         if rgba_top_down is None and not main_thread_no_draw:
             reused = self._build_reused_frame(
                 c4d_module=c4d,
@@ -894,15 +914,37 @@ class ViewportCapture:
         rgba_top_down = self._capture_rgba_native(width, height)
         if rgba_top_down is None:
             if self._native_boundary.last_capture_rc() == NATIVE_CAPTURE_NOT_READY:
-                # Worker-thread cached capture is unavailable in this host session
-                # (typically no cache producer registered). Fall back to main-thread
-                # capture pump to avoid freezing on a reused first frame.
+                suspended = time.monotonic() < float(self._native_capture_suspended_until_mono)
+                if suspended:
+                    return None
+                self._worker_native_not_ready_streak += 1
+                if (
+                    self._last_good_rgba
+                    and self._last_good_width == width
+                    and self._last_good_height == height
+                ):
+                    if self._worker_native_not_ready_streak == 1:
+                        logger.info(
+                            "Worker native cached capture hit transient rc=-11; reusing last good frame."
+                        )
+                    self._last_frame_reused = True
+                    return self._build_reused_frame(
+                        c4d_module=None,
+                        doc=None,
+                        width=width,
+                        height=height,
+                        reason="native_cached_only_not_ready",
+                    )
+                if self._worker_native_not_ready_streak < 3:
+                    return None
                 if not self._worker_native_unavailable:
                     logger.info(
-                        "Worker native cached capture is unavailable (rc=-11); falling back to main-thread capture."
+                        "Worker native cached capture is unavailable after repeated rc=-11; "
+                        "falling back to main-thread capture."
                     )
                 self._worker_native_unavailable = True
             return None
+        self._worker_native_not_ready_streak = 0
 
         expected_len = int(width) * int(height) * 4
         if len(rgba_top_down) != expected_len:

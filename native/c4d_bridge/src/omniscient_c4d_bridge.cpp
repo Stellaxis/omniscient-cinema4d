@@ -1075,11 +1075,11 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 	if (dst_size_bytes < (stride_bytes * height))
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
-	if (IsCaptureSuspended(MonotonicMilliseconds()))
-		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
 
 	const UInt32 captureFlags = static_cast<UInt32>(flags);
 	RecordCaptureRequest(width, height, captureFlags);
+	const uint64_t nowMs = MonotonicMilliseconds();
+	const Bool captureSuspended = IsCaptureSuspended(nowMs);
 	const uint64_t drawSerial = g_scenehookDrawSerial.load();
 	const Bool requireMatchingDrawSerial = g_scenehookCacheRequireDrawSerial.load();
 	const Bool preferFreshCapture = GeIsMainThreadAndNoDrawThread();
@@ -1159,6 +1159,12 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 			// The cached frame remains available as a fallback if direct capture fails.
 		}
 	}
+	if (captureSuspended)
+	{
+		if (cachedFrameAvailable && tryAnyCacheCopy())
+			return OMNISCIENT_NATIVE_CAPTURE_OK;
+		return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+	}
 	// Fresh capture requires lifecycle readiness and a legal thread context.
 	// Cached-frame copies above are safe and can run even while drawing.
 	if (!g_isReady.load())
@@ -1188,12 +1194,12 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		const Int32 minIntervalMs = g_drawThreadFreshCaptureIntervalMs.load();
 		if (minIntervalMs > 0)
 		{
-			const uint64_t nowMs = MonotonicMilliseconds();
+			const uint64_t freshCaptureNowMs = MonotonicMilliseconds();
 			const uint64_t lastCaptureMs = g_lastDrawThreadFreshCaptureTickMs.load();
 			if (
 				lastCaptureMs > 0
-				&& nowMs >= lastCaptureMs
-				&& (nowMs - lastCaptureMs) < static_cast<uint64_t>(minIntervalMs))
+				&& freshCaptureNowMs >= lastCaptureMs
+				&& (freshCaptureNowMs - lastCaptureMs) < static_cast<uint64_t>(minIntervalMs))
 			{
 				if (cachedFrameAvailable && tryAnyCacheCopy())
 					return OMNISCIENT_NATIVE_CAPTURE_OK;
@@ -1204,9 +1210,12 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 	const Int32 postDrawGuardMs = g_directCapturePostDrawGuardMs.load();
 	if (postDrawGuardMs > 0)
 	{
-		const uint64_t nowMs = MonotonicMilliseconds();
+		const uint64_t postDrawNowMs = MonotonicMilliseconds();
 		const uint64_t lastDrawMs = g_lastDrawCallTickMs.load();
-		if (lastDrawMs > 0 && nowMs >= lastDrawMs && (nowMs - lastDrawMs) < static_cast<uint64_t>(postDrawGuardMs))
+		if (
+			lastDrawMs > 0
+			&& postDrawNowMs >= lastDrawMs
+			&& (postDrawNowMs - lastDrawMs) < static_cast<uint64_t>(postDrawGuardMs))
 		{
 			if (cachedFrameAvailable && tryAnyCacheCopy())
 				return OMNISCIENT_NATIVE_CAPTURE_OK;
