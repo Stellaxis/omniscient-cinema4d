@@ -93,6 +93,11 @@ class C4DActions:
         self._record_duplicate_pose_skip_total = 0
         self._recording_tick_enqueued = False
         self._recording_tick_lock = threading.Lock()
+        self._camera_anim_override_active = False
+        self._camera_anim_override_cam_name = ""
+        self._camera_anim_override_track_states: Dict[Any, bool] = {}
+        self._camera_manual_active_until = 0.0
+        self._camera_manual_control_hold_s = 0.25
         self._current_focal_mm = 35.0
         self._latency_telemetry_enabled = False
         self._redraw_pending = False
@@ -716,6 +721,15 @@ class C4DActions:
         except Exception:
             pass
 
+    def _refresh_camera_view_after_control(self, *, animate: bool = False) -> None:
+        if c4d is None:
+            return
+        if self._timeline_recording and self._timeline_playing:
+            self._request_redraw()
+            return
+        self._sync_draw_views(c4d, animate=animate)
+        self._request_redraw()
+
     def _submit_coalesced_action(
         self,
         key: str,
@@ -945,6 +959,8 @@ class C4DActions:
         self._record_last_keyed_pose_sig = None
         self._record_playback_frame_gap_total = 0
         self._record_duplicate_pose_skip_total = 0
+        self._record_pending_backfill_frames = ()
+        self._camera_manual_active_until = 0.0
 
     def _log_camera_record_summary(self, reason: str) -> None:
         _log.info(
@@ -953,6 +969,20 @@ class C4DActions:
             int(self._record_playback_frame_gap_total),
             int(self._record_duplicate_pose_skip_total),
         )
+
+    def _finish_camera_recording_if_at_end(self, doc: Any, frame: int) -> bool:
+        if c4d is None or doc is None:
+            return False
+        _start, end = self._timeline_bounds(doc, self._doc_fps(doc))
+        if int(frame) < int(end):
+            return False
+        self._log_camera_record_summary("timeline_end")
+        self._set_camera_anim_override(doc, None, manual_active=False, now_mono=time.monotonic())
+        self._timeline_recording = False
+        self._timeline_playing = False
+        self._reset_camera_record_state()
+        self._set_timeline_playback(doc, False)
+        return True
 
     @staticmethod
     def _vector_components(value: Any) -> Tuple[float, float, float]:
@@ -1024,16 +1054,26 @@ class C4DActions:
             if current_frame == self._record_last_keyed_frame:
                 return None
             prev_keyed_frame = int(self._record_last_keyed_frame)
+            self._record_pending_backfill_frames = ()
             if prev_keyed_frame >= 0 and current_frame > (prev_keyed_frame + 1):
                 frame_gap = int(current_frame - prev_keyed_frame - 1)
-                self._record_playback_frame_gap_total += frame_gap
-                _log.warning(
-                    "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
-                    prev_keyed_frame,
-                    current_frame,
-                    frame_gap,
-                    int(self._record_playback_frame_gap_total),
-                )
+                if self._record_bake_every_frame:
+                    self._record_pending_backfill_frames = tuple(range(prev_keyed_frame + 1, current_frame))
+                    _log.info(
+                        "camera_record backfill: prev=%s curr=%s frames=%s",
+                        prev_keyed_frame,
+                        current_frame,
+                        list(self._record_pending_backfill_frames),
+                    )
+                else:
+                    self._record_playback_frame_gap_total += frame_gap
+                    _log.warning(
+                        "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
+                        prev_keyed_frame,
+                        current_frame,
+                        frame_gap,
+                        int(self._record_playback_frame_gap_total),
+                    )
             self._record_last_keyed_frame = current_frame
             self._record_next_frame = current_frame + 1
             self._record_last_keyframe_ts = float(now_mono)
@@ -1063,9 +1103,176 @@ class C4DActions:
             if track is None:
                 track = c4d.CTrack(cam, track_id)
                 cam.InsertTrackSorted(track)
+            self._apply_camera_anim_override_to_track(cam, track)
             return track.GetCurve()
         except Exception:
             return None
+
+    @staticmethod
+    def _camera_object_name(cam: Any) -> str:
+        if cam is None:
+            return ""
+        try:
+            return str(cam.GetName() or "")
+        except Exception:
+            return str(getattr(cam, "name", "") or "")
+
+    @staticmethod
+    def _track_identifier(track: Any) -> Any:
+        def _normalize(value: Any) -> Any:
+            if value is None:
+                return None
+            try:
+                hash(value)
+                return value
+            except Exception:
+                pass
+            try:
+                return repr(value)
+            except Exception:
+                return str(type(value).__name__)
+
+        if track is None:
+            return None
+        get_description_id = getattr(track, "GetDescriptionID", None)
+        if callable(get_description_id):
+            try:
+                track_id = get_description_id()
+                if track_id is not None:
+                    return _normalize(track_id)
+            except Exception:
+                pass
+        return _normalize(getattr(track, "track_id", None))
+
+    def _iter_camera_tracks(self, cam: Any) -> Tuple[Any, ...]:
+        if cam is None:
+            return ()
+        tracks = getattr(cam, "tracks", None)
+        if isinstance(tracks, dict):
+            return tuple(tracks.values())
+        first_track = getattr(cam, "GetFirstCTrack", None)
+        if not callable(first_track):
+            return ()
+        out = []
+        try:
+            track = first_track()
+            while track is not None:
+                out.append(track)
+                get_next = getattr(track, "GetNext", None)
+                track = get_next() if callable(get_next) else None
+        except Exception:
+            return tuple(out)
+        return tuple(out)
+
+    def _get_track_animation_enabled(self, track: Any) -> Optional[bool]:
+        if c4d is None or track is None:
+            return None
+        track_animoff_id = getattr(c4d, "ID_CTRACK_ANIMOFF", None)
+        if track_animoff_id is None:
+            return None
+        try:
+            return bool(track[track_animoff_id])
+        except Exception:
+            values = getattr(track, "values", None)
+            if isinstance(values, dict) and track_animoff_id in values:
+                return bool(values.get(track_animoff_id))
+        return None
+
+    def _set_track_animation_enabled(self, track: Any, enabled: bool) -> bool:
+        if c4d is None or track is None:
+            return False
+        track_animoff_id = getattr(c4d, "ID_CTRACK_ANIMOFF", None)
+        if track_animoff_id is None:
+            return False
+        try:
+            track[track_animoff_id] = bool(enabled)
+            return True
+        except Exception:
+            values = getattr(track, "values", None)
+            if isinstance(values, dict):
+                values[track_animoff_id] = bool(enabled)
+                return True
+        return False
+
+    def _apply_camera_anim_override_to_track(self, cam: Any, track: Any) -> None:
+        if not self._camera_anim_override_active:
+            return
+        if self._camera_object_name(cam) != self._camera_anim_override_cam_name:
+            return
+        track_id = self._track_identifier(track)
+        if track_id is None:
+            return
+        if track_id not in self._camera_anim_override_track_states:
+            current_enabled = self._get_track_animation_enabled(track)
+            self._camera_anim_override_track_states[track_id] = True if current_enabled is None else bool(current_enabled)
+        self._set_track_animation_enabled(track, False)
+
+    def _restore_camera_anim_override(self, doc: Any, cam: Any) -> bool:
+        if not self._camera_anim_override_active:
+            return False
+        target = cam
+        if target is None and doc is not None:
+            try:
+                target = doc.SearchObject(self._camera_anim_override_cam_name)
+            except Exception:
+                target = None
+        restored = False
+        state_by_track = dict(self._camera_anim_override_track_states)
+        for track in self._iter_camera_tracks(target):
+            track_id = self._track_identifier(track)
+            if track_id not in state_by_track:
+                continue
+            self._set_track_animation_enabled(track, bool(state_by_track[track_id]))
+            restored = True
+        self._camera_anim_override_active = False
+        self._camera_anim_override_cam_name = ""
+        self._camera_anim_override_track_states = {}
+        self._camera_manual_active_until = 0.0
+        if restored and doc is not None:
+            fps = self._doc_fps(doc)
+            try:
+                current_frame = int(doc.GetTime().GetFrame(fps))
+            except Exception:
+                current_frame = 0
+            self._set_document_frame(doc, current_frame, fps)
+            self._sync_draw_views(c4d, animate=True)
+            self._request_redraw()
+        return restored
+
+    def _set_camera_anim_override(self, doc: Any, cam: Any, *, manual_active: bool, now_mono: float) -> None:
+        if c4d is None:
+            return
+        if not (self._timeline_recording and self._timeline_playing):
+            self._restore_camera_anim_override(doc, cam)
+            return
+        if manual_active:
+            self._camera_manual_active_until = max(
+                float(self._camera_manual_active_until or 0.0),
+                float(now_mono) + float(self._camera_manual_control_hold_s),
+            )
+        override_should_be_active = bool(
+            self._camera_manual_active_until and float(now_mono) < float(self._camera_manual_active_until)
+        )
+        if not override_should_be_active:
+            self._restore_camera_anim_override(doc, cam)
+            return
+        cam_name = self._camera_object_name(cam)
+        if self._camera_anim_override_active and self._camera_anim_override_cam_name == cam_name:
+            for track in self._iter_camera_tracks(cam):
+                self._apply_camera_anim_override_to_track(cam, track)
+            return
+        if self._camera_anim_override_active:
+            self._restore_camera_anim_override(doc, None)
+        self._camera_anim_override_active = True
+        self._camera_anim_override_cam_name = cam_name
+        self._camera_anim_override_track_states = {}
+        for track in self._iter_camera_tracks(cam):
+            track_id = self._track_identifier(track)
+            if track_id is None:
+                continue
+            current_enabled = self._get_track_animation_enabled(track)
+            self._camera_anim_override_track_states[track_id] = True if current_enabled is None else bool(current_enabled)
+            self._set_track_animation_enabled(track, False)
 
     def _remove_vector_track(self, cam: Any, desc_id: Any, component_index: int) -> bool:
         if c4d is None or cam is None:
@@ -1212,12 +1419,18 @@ class C4DActions:
         if c4d is None or doc is None or not self._timeline_recording:
             return False
         now_mono = time.monotonic()
+        self._set_camera_anim_override(doc, self._find_camera(doc), manual_active=False, now_mono=now_mono)
         frame = self._camera_record_next_frame_if_due(doc, now_mono, include_playback=include_playback)
         if frame is None:
             return False
         cam = self._prepare_record_camera(doc)
         if cam is None:
             return False
+        backfill_frames = tuple(getattr(self, "_record_pending_backfill_frames", ()) or ())
+        self._record_pending_backfill_frames = ()
+        if self._timeline_playing and self._record_bake_every_frame and backfill_frames:
+            for missed_frame in backfill_frames:
+                self._insert_camera_record_keyframes(doc, cam, frame=int(missed_frame))
         pose_sig = self._camera_pose_signature(cam)
         if (
             self._timeline_playing
@@ -1231,24 +1444,50 @@ class C4DActions:
                 int(frame),
                 int(self._record_duplicate_pose_skip_total),
             )
-            start, end = self._timeline_bounds(doc, self._doc_fps(doc))
-            if int(frame) >= int(end):
-                self._log_camera_record_summary("timeline_end")
-                self._timeline_recording = False
-                self._timeline_playing = False
-                self._reset_camera_record_state()
-                self._set_timeline_playback(doc, False)
+            self._finish_camera_recording_if_at_end(doc, int(frame))
             return False
         keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(frame))
         if keyed:
             self._record_last_keyed_pose_sig = pose_sig
-        start, end = self._timeline_bounds(doc, self._doc_fps(doc))
-        if int(frame) >= int(end):
-            self._log_camera_record_summary("timeline_end")
-            self._timeline_recording = False
-            self._timeline_playing = False
-            self._reset_camera_record_state()
-            self._set_timeline_playback(doc, False)
+        self._finish_camera_recording_if_at_end(doc, int(frame))
+        return keyed
+
+    def _record_live_playback_frame(self, doc: Any, cam: Any) -> bool:
+        if c4d is None or doc is None or cam is None:
+            return False
+        if not (self._timeline_recording and self._timeline_playing):
+            return False
+        fps = self._doc_fps(doc)
+        try:
+            current_frame = int(doc.GetTime().GetFrame(fps))
+        except Exception:
+            return False
+
+        prev_keyed_frame = int(self._record_last_keyed_frame)
+        if prev_keyed_frame == current_frame:
+            return False
+        if prev_keyed_frame >= 0 and current_frame > (prev_keyed_frame + 1):
+            frame_gap = int(current_frame - prev_keyed_frame - 1)
+            if self._record_bake_every_frame:
+                for missed_frame in range(prev_keyed_frame + 1, current_frame):
+                    self._insert_camera_record_keyframes(doc, cam, frame=int(missed_frame))
+            else:
+                self._record_playback_frame_gap_total += frame_gap
+                _log.warning(
+                    "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
+                    prev_keyed_frame,
+                    current_frame,
+                    frame_gap,
+                    int(self._record_playback_frame_gap_total),
+                )
+
+        keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(current_frame))
+        if keyed:
+            self._record_last_keyed_frame = int(current_frame)
+            self._record_next_frame = int(current_frame) + 1
+            self._record_last_keyframe_ts = time.monotonic()
+            self._record_last_keyed_pose_sig = self._camera_pose_signature(cam)
+        self._finish_camera_recording_if_at_end(doc, int(current_frame))
         return keyed
 
     def is_recording_playback_active(self) -> bool:
@@ -1312,6 +1551,8 @@ class C4DActions:
             vm = self._matrix_from_simd_dict(view_matrix)
             if vm is None:
                 return ActionResult(False, "cam_motion viewMatrix malformed")
+            now_mono = time.monotonic()
+            self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
 
             # Current AR rotation in C4D space
             current_rot = self._ios_rot_to_c4d(~vm)
@@ -1323,7 +1564,6 @@ class C4DActions:
                 if ivm is not None:
                     initial_rot = self._ios_rot_to_c4d(~ivm)
                     initial_hpb = c4d.utils.MatrixToHPB(initial_rot)
-                    now_mono = time.monotonic()
 
                     # Detect AR session restarts via originId
                     try:
@@ -1448,14 +1688,14 @@ class C4DActions:
                     new_mg.v3 = final_rot.v3
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
+                    self._record_live_playback_frame(doc, cam)
                     with self._ar_state_lock:
                         self._ar_cam_pos = c4d.Vector(new_off)
                         self._filtered_rotation = final_rot
                         self._filtered_translation_delta = filtered_delta
                         self._filter_last_ts = float(now_mono)
                     self._invalidate_orbit()
-                    self._sync_draw_views(c4d)
-                    self._request_redraw()
+                    self._refresh_camera_view_after_control()
                     if self._timeline_recording and not self._timeline_playing:
                         self._tick_camera_recording(doc, include_playback=False)
                     self._emit_control_trace_applied(current_payload)
@@ -1467,9 +1707,9 @@ class C4DActions:
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
+            self._record_live_playback_frame(doc, cam)
             self._invalidate_orbit()
-            self._sync_draw_views(c4d)
-            self._request_redraw()
+            self._refresh_camera_view_after_control()
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
@@ -1775,6 +2015,7 @@ class C4DActions:
                     self._reset_orbit_state()
             self._last_cam_fps_ts = now_mono
             dt = max(0.0, min(dt, 0.1))
+            self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
             # viewportInputMode is sticky: if the client sends it once on
             # gesture begin but omits it in subsequent delta updates, the
             # coalescer may replace the payload and lose the field.  Keep
@@ -1941,7 +2182,8 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-                self._sync_draw_views(c4d)
+                self._record_live_playback_frame(doc, cam)
+                self._refresh_camera_view_after_control()
 
                 # Update stored orbit state
                 self._orbit_rot = rot
@@ -2031,13 +2273,13 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-                self._sync_draw_views(c4d)
+                self._record_live_playback_frame(doc, cam)
+                self._refresh_camera_view_after_control()
 
                 self._orbit_rot = rot
                 self._orbit_pivot = pivot
                 self._orbit_distance = rel.GetLength()
 
-            self._request_redraw()
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
@@ -2258,10 +2500,24 @@ class C4DActions:
                     cam = self._prepare_record_camera(doc)
                     if cam is not None:
                         self._clear_camera_record_tracks(cam)
+                        start_frame = 0
+                        start_fps = self._doc_fps(doc)
+                        try:
+                            start_frame = int(doc.GetTime().GetFrame(start_fps))
+                        except Exception:
+                            start_frame = 0
+                        keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(start_frame))
+                        if keyed:
+                            self._record_last_keyed_frame = int(start_frame)
+                            self._record_next_frame = int(start_frame) + 1
+                            self._record_last_keyframe_ts = time.monotonic()
+                            self._record_last_keyed_pose_sig = self._camera_pose_signature(cam)
                     self._set_timeline_playback(doc, True)
+                    self.queue_recording_tick()
                     self._sync_draw_views(c4d, animate=True)
                 elif action in ("stop", "pause"):
                     self._log_camera_record_summary(action)
+                    self._set_camera_anim_override(doc, None, manual_active=False, now_mono=time.monotonic())
                     self._set_timeline_playback(doc, False)
                     self._sync_draw_views(c4d, animate=True)
                 self._emit_timeline_state_for_doc(doc)

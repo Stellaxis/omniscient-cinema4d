@@ -135,6 +135,70 @@ class NativeBoundaryTests(unittest.TestCase):
             self.assertTrue(boundary.suspend_capture_for_ms(250))
             self.assertEqual(calls, [250])
 
+    def test_transient_not_ready_during_native_suspend_does_not_disable_worker_capture(self):
+        capture = ViewportCapture()
+
+        class _SuspendedBoundary:
+            def is_enabled(self):
+                return True
+
+            def suspend_capture_for_ms(self, _duration_ms):
+                return True
+
+            def capture_rgba(self, _width, _height, flags=0):
+                self._flags = flags
+                return None
+
+            def last_capture_rc(self):
+                return -11
+
+            def last_error(self):
+                return "native boundary is not ready"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        capture._native_boundary = _SuspendedBoundary()
+        capture._last_good_rgba = bytes([0, 0, 0, 255])
+        capture._last_good_width = 1
+        capture._last_good_height = 1
+        self.assertTrue(capture.suspend_native_capture_for_ms(200))
+        self.assertIsNone(capture.capture_tick_native_cached_only(force=True))
+        self.assertFalse(capture._worker_native_unavailable)
+
+    def test_single_not_ready_reuses_last_good_frame_without_disabling_worker_capture(self):
+        capture = ViewportCapture()
+        capture.configure(1, 1, target_fps=30)
+        self.assertTrue(capture.start())
+
+        class _TransientBoundary:
+            def is_enabled(self):
+                return True
+
+            def capture_rgba(self, _width, _height, flags=0):
+                self._flags = flags
+                return None
+
+            def last_capture_rc(self):
+                return -11
+
+            def last_error(self):
+                return "native boundary is not ready"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        capture._native_boundary = _TransientBoundary()
+        capture._last_good_rgba = bytes([1, 2, 3, 255])
+        capture._last_good_width = 1
+        capture._last_good_height = 1
+        frame = capture._capture_frame_native_cached_only(1, 1)
+        self.assertIsNotNone(frame)
+        self.assertTrue(frame.metadata.get("colorFrameReused"))
+        self.assertEqual(frame.metadata.get("colorReuseReason"), "native_cached_only_not_ready")
+        self.assertFalse(capture._worker_native_unavailable)
+        self.assertEqual(capture._worker_native_not_ready_streak, 1)
+
     def test_native_boundary_ready_probe_is_advisory_by_default(self):
         class _FakeFn:
             def __init__(self, callback):
@@ -866,6 +930,51 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
             else:
                 sys.modules["c4d"] = existing
 
+    def test_capture_frame_reuses_last_good_frame_on_native_not_ready(self):
+        capture = ViewportCapture()
+        capture._width = 2
+        capture._height = 2
+        capture._depth_enabled = False
+        capture._last_good_rgba = bytes([7, 8, 9, 255] * 4)
+        capture._last_good_width = 2
+        capture._last_good_height = 2
+        capture._capture_rgba_bitmap = lambda *_args: self.fail("bitmap fallback should not run")
+
+        class _Boundary:
+            def last_capture_rc(self):
+                return -11
+
+        capture._native_boundary = _Boundary()
+        capture._capture_rgba_native = lambda *_args: None
+
+        class _Docs:
+            @staticmethod
+            def GetActiveDocument():
+                return object()
+
+        class _Threading:
+            @staticmethod
+            def GeIsMainThreadAndNoDrawThread():
+                return True
+
+        class _FakeC4D:
+            documents = _Docs()
+            threading = _Threading()
+
+        existing = sys.modules.get("c4d")
+        try:
+            sys.modules["c4d"] = _FakeC4D()
+            frame = capture._capture_frame()
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.rgba_bytes, capture._last_good_rgba)
+            self.assertTrue(frame.metadata.get("colorFrameReused"))
+            self.assertEqual(frame.metadata.get("colorReuseReason"), "native_not_ready")
+        finally:
+            if existing is None:
+                sys.modules.pop("c4d", None)
+            else:
+                sys.modules["c4d"] = existing
+
     def test_capture_frame_tracks_identical_frame_streak(self):
         capture = ViewportCapture()
         capture._width = 2
@@ -1330,9 +1439,19 @@ class ViewportModeTests(unittest.TestCase):
             self.camera = camera
             self.track_id = track_id
             self.curve = ViewportModeTests._FakeCurve()
+            self.values = {ViewportModeTests._FakeC4D.ID_CTRACK_ANIMOFF: True}
 
         def GetCurve(self):
             return self.curve
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+        def __setitem__(self, key, value):
+            self.values[key] = value
+
+        def GetDescriptionID(self):
+            return self.track_id
 
     class _FakeC4D:
         Ocamera = 1001
@@ -1342,6 +1461,7 @@ class ViewportModeTests(unittest.TestCase):
         ID_BASEOBJECT_ROTATION = "rot"
         DTYPE_VECTOR = "vector"
         DTYPE_REAL = "real"
+        ID_CTRACK_ANIMOFF = "track_animoff"
         CINTERPOLATION_LINEAR = "linear"
         BASEDRAW_DATA_SDISPLAYACTIVE = "display"
         BASEDRAW_SDISPLAY_GOURAUD = "gouraud"
@@ -1553,6 +1673,30 @@ class ViewportModeTests(unittest.TestCase):
         self.assertTrue(timeline_events[-1]["recording"])
         self.assertTrue(timeline_events[-1]["playing"])
 
+    def test_camera_record_start_bakes_current_frame_immediately(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        current_frame = doc.GetTime().GetFrame(doc.GetFps())
+        doc.base_draw.mg = self._FakeMatrix(
+            off=self._FakeVector(3.0, 4.0, 5.0),
+            hpb=self._FakeVector(0.1, 0.2, 0.3),
+            label="record_start",
+        )
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("camera_record", {"type": "camera_record", "action": "start"})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        cam = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(cam)
+        self.assertGreaterEqual(actions._record_last_keyed_frame, current_frame)
+        self.assertGreaterEqual(actions._record_next_frame, current_frame + 1)
+        for track in cam.tracks.values():
+            self.assertIn(current_frame, track.GetCurve().values)
+
     def test_recording_tick_records_camera_keys(self):
         events = []
         queue = MainThreadActionQueue()
@@ -1604,7 +1748,10 @@ class ViewportModeTests(unittest.TestCase):
             self.assertTrue(result.success)
             queue.drain()
 
-        self.assertEqual(existing.tracks, {})
+        self.assertEqual(len(existing.tracks), 6)
+        current_frame = doc.GetTime().GetFrame(doc.GetFps())
+        for track in existing.tracks.values():
+            self.assertEqual(set(track.GetCurve().values.keys()), {current_frame})
 
     def test_camera_record_counts_real_playback_frame_gaps(self):
         queue = MainThreadActionQueue()
@@ -1687,6 +1834,197 @@ class ViewportModeTests(unittest.TestCase):
         for track in cam.tracks.values():
             self.assertIn(10, track.GetCurve().values)
             self.assertIn(11, track.GetCurve().values)
+
+    def test_camera_record_bake_every_frame_backfills_playback_gaps(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions.dispatch("camera_record", {"type": "camera_record", "action": "start"})
+            queue.drain()
+            doc._current_frame = 13
+            self.assertTrue(actions.queue_recording_tick())
+            queue.drain()
+
+        cam = doc.SearchObject("OmniscientCamera")
+        self.assertIsNotNone(cam)
+        self.assertEqual(actions._record_playback_frame_gap_total, 0)
+        for track in cam.tracks.values():
+            for frame in (10, 11, 12, 13):
+                self.assertIn(frame, track.GetCurve().values)
+
+    def test_recording_playback_control_refresh_skips_sync_draw(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._refresh_camera_view_after_control()
+
+        self.assertEqual(len(fake_c4d.draw_views_calls), 0)
+        self.assertTrue(actions._redraw_pending)
+
+    def test_live_playback_recording_immediately_keys_current_frame(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(
+            self._FakeMatrix(
+                off=self._FakeVector(4.0, 5.0, 6.0),
+                hpb=self._FakeVector(0.1, 0.2, 0.3),
+                label="live_playback",
+            )
+        )
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        doc._current_frame = 3
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._record_bake_every_frame = True
+        actions._record_last_keyed_frame = 0
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            keyed = actions._record_live_playback_frame(doc, cam)
+
+        self.assertTrue(keyed)
+        self.assertEqual(actions._record_playback_frame_gap_total, 0)
+        self.assertEqual(actions._record_last_keyed_frame, 3)
+        self.assertEqual(actions._record_next_frame, 4)
+        for track in cam.tracks.values():
+            for frame in (1, 2, 3):
+                self.assertIn(frame, track.GetCurve().values)
+
+    def test_live_playback_recording_stops_at_timeline_end(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(
+            self._FakeMatrix(
+                off=self._FakeVector(7.0, 8.0, 9.0),
+                hpb=self._FakeVector(0.4, 0.5, 0.6),
+                label="timeline_end",
+            )
+        )
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        doc._current_frame = 120
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._record_bake_every_frame = True
+        actions._record_last_keyed_frame = 119
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            keyed = actions._record_live_playback_frame(doc, cam)
+
+        self.assertTrue(keyed)
+        self.assertFalse(actions._timeline_recording)
+        self.assertFalse(actions._timeline_playing)
+        self.assertIn((True, True), doc.run_animation_calls)
+
+    def test_live_playback_recording_skips_rekeying_same_frame(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(
+            self._FakeMatrix(
+                off=self._FakeVector(10.0, 11.0, 12.0),
+                hpb=self._FakeVector(0.2, 0.3, 0.4),
+                label="same_frame",
+            )
+        )
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        doc._current_frame = 12
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._record_bake_every_frame = True
+        actions._record_last_keyed_frame = 12
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            keyed = actions._record_live_playback_frame(doc, cam)
+
+        self.assertFalse(keyed)
+        self.assertEqual(cam.tracks, {})
+
+    def test_recording_playback_control_disables_camera_track_animation(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._ensure_vector_track(cam, fake_c4d.ID_BASEOBJECT_POSITION, 0)
+        actions._ensure_vector_track(cam, fake_c4d.ID_BASEOBJECT_ROTATION, 0)
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._set_camera_anim_override(doc, cam, manual_active=True, now_mono=1.0)
+
+        for track in cam.tracks.values():
+            self.assertFalse(track[fake_c4d.ID_CTRACK_ANIMOFF])
+
+    def test_recording_tick_restores_camera_track_animation_after_manual_control_expires(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(
+            self._FakeMatrix(
+                off=self._FakeVector(1.0, 2.0, 3.0),
+                hpb=self._FakeVector(0.1, 0.2, 0.3),
+                label="restore_override",
+            )
+        )
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._ensure_vector_track(cam, fake_c4d.ID_BASEOBJECT_POSITION, 0)
+        actions._ensure_vector_track(cam, fake_c4d.ID_BASEOBJECT_ROTATION, 0)
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._set_camera_anim_override(doc, cam, manual_active=True, now_mono=1.0)
+            actions._camera_manual_active_until = 0.0
+            actions._tick_camera_recording(doc, include_playback=True)
+
+        for track in cam.tracks.values():
+            self.assertTrue(track[fake_c4d.ID_CTRACK_ANIMOFF])
+        self.assertFalse(actions._camera_anim_override_active)
+
+    def test_camera_anim_override_handles_unhashable_track_ids(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+
+        class _UnhashableDescID:
+            def __repr__(self):
+                return "UnhashableDescID(posx)"
+
+            __hash__ = None
+
+        unhashable_id = _UnhashableDescID()
+        track = self._FakeTrack(cam, unhashable_id)
+        cam.tracks = {0: track}
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._set_camera_anim_override(doc, cam, manual_active=True, now_mono=1.0)
+            actions._camera_manual_active_until = 0.0
+            restored = actions._restore_camera_anim_override(doc, cam)
+
+        self.assertTrue(restored)
+        self.assertTrue(track[fake_c4d.ID_CTRACK_ANIMOFF])
 
     def test_cam_pose_dispatch_aliases_to_cam_motion(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())

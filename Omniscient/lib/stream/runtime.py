@@ -314,7 +314,7 @@ class StreamRuntime:
             "OMNISCIENT_C4D_RECEIVER_RESYNC_COOLDOWN_S", 2.5, min_value=0.0
         )
         self._direct_native_capture_pump = (
-            str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "1")).strip().lower()
+            str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "0")).strip().lower()
             in ("1", "true", "yes", "on")
         )
         self._stream_overlay_suppress = (
@@ -353,6 +353,13 @@ class StreamRuntime:
         except (TypeError, ValueError):
             interval = 0.033
         self._timeline_snapshot_interval_s = max(0.033, interval)
+        try:
+            recording_interval = float(
+                os.environ.get("OMNISCIENT_C4D_RECORDING_TIMELINE_POLL_INTERVAL", "0.25")
+            )
+        except (TypeError, ValueError):
+            recording_interval = 0.25
+        self._recording_timeline_snapshot_interval_s = max(0.1, recording_interval)
 
         self.pairing_info: Optional[PairingInfo] = None
 
@@ -506,6 +513,8 @@ class StreamRuntime:
 
         if msg_type == "viewport_mode":
             self._prepare_viewport_mode_transition(payload)
+        elif msg_type == "camera_record":
+            self._prepare_camera_record_transition(payload)
 
         result = self.actions.dispatch(msg_type, payload)
         if not result.success:
@@ -599,6 +608,29 @@ class StreamRuntime:
         if suspend_s > 0.0:
             self._suspend_capture(suspend_s)
             self._schedule_viewport_switch_refresh(suspend_s + float(self._viewport_switch_refresh_delay_s))
+
+    def _prepare_camera_record_transition(self, payload: Dict[str, Any]) -> None:
+        action = str(payload.get("action", "")).strip().lower()
+        if action != "start":
+            return
+        suspend_s = float(self._viewport_switch_capture_suspend_s)
+        wait_s = float(self._viewport_switch_capture_idle_wait_s)
+        if suspend_s > 0.0:
+            self._suspend_capture(suspend_s)
+            suspend_ms = max(1, int(round(suspend_s * 1000.0)))
+            if not self.session.suspend_native_capture_for_ms(suspend_ms):
+                logger.warning(
+                    "Camera record start could not suspend native capture bridge "
+                    "(action=%s duration_ms=%d).",
+                    action,
+                    suspend_ms,
+                )
+        if wait_s > 0.0 and not self._wait_for_capture_idle(wait_s):
+            logger.warning(
+                "Camera record start proceeding while capture tick is still active "
+                "(wait_ms=%.0f).",
+                wait_s * 1000.0,
+            )
 
     def _schedule_viewport_switch_refresh(self, delay_s: float) -> None:
         delay = max(0.0, float(delay_s))
@@ -1459,12 +1491,19 @@ class StreamRuntime:
         if self.session.status.phase not in (SessionPhase.RUNNING, SessionPhase.PAUSED):
             return
 
+        recording_playback_active = False
         if self.actions.is_recording_playback_active():
+            recording_playback_active = True
             if self.actions.queue_recording_tick():
                 self.diagnostics.increment("recording_ticks_queued")
 
         now = time.monotonic()
-        if (now - self._last_timeline_snapshot_ts) < self._timeline_snapshot_interval_s:
+        snapshot_interval_s = (
+            self._recording_timeline_snapshot_interval_s
+            if recording_playback_active
+            else self._timeline_snapshot_interval_s
+        )
+        if (now - self._last_timeline_snapshot_ts) < snapshot_interval_s:
             return
         self._last_timeline_snapshot_ts = now
 

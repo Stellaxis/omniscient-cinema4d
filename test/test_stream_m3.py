@@ -150,6 +150,23 @@ class RuntimeDefaultsTests(unittest.TestCase):
         finally:
             runtime.shutdown()
 
+    def test_camera_record_start_suspends_capture_before_dispatch(self):
+        runtime = StreamRuntime()
+        try:
+            calls = []
+            waited = []
+            runtime.actions.dispatch = lambda msg_type, payload: calls.append((msg_type, dict(payload or {}))) or self._DispatchResult()
+            runtime._wait_for_capture_idle = lambda timeout_s: waited.append(timeout_s) or True
+
+            runtime._dispatch_action({"type": "camera_record", "action": "start"})
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "camera_record")
+            self.assertEqual(waited, [runtime._viewport_switch_capture_idle_wait_s])
+            self.assertTrue(runtime._capture_suspended())
+        finally:
+            runtime.shutdown()
+
     def test_sync_effective_pause_transition_flushes_buffers(self):
         runtime = StreamRuntime()
         try:
@@ -210,6 +227,32 @@ class RuntimeDefaultsTests(unittest.TestCase):
 
             self.assertEqual(recording_ticks, ["tick", "tick"])
             self.assertEqual(snapshots, [])
+        finally:
+            runtime.shutdown()
+
+    def test_recording_playback_uses_slower_timeline_snapshot_interval(self):
+        runtime = StreamRuntime()
+        try:
+            runtime.session.status.phase = SessionPhase.RUNNING
+            runtime._timeline_snapshot_interval_s = 0.033
+            runtime._recording_timeline_snapshot_interval_s = 0.25
+            runtime._last_timeline_snapshot_ts = time.monotonic() - 0.1
+            recording_ticks = []
+            snapshots = []
+            runtime.actions.is_recording_playback_active = lambda: True
+            runtime.actions.queue_recording_tick = lambda: recording_ticks.append("tick") or True
+            runtime.actions.queue_timeline_snapshot = lambda: snapshots.append("snapshot")
+
+            runtime._queue_periodic_timeline_snapshot()
+
+            self.assertEqual(recording_ticks, ["tick"])
+            self.assertEqual(snapshots, [])
+
+            runtime._last_timeline_snapshot_ts = time.monotonic() - 0.3
+            runtime._queue_periodic_timeline_snapshot()
+
+            self.assertEqual(recording_ticks, ["tick", "tick"])
+            self.assertEqual(snapshots, ["snapshot"])
         finally:
             runtime.shutdown()
 
@@ -338,6 +381,13 @@ class CapturePumpPolicyTests(unittest.TestCase):
             runtime.actions.is_recording_playback_active = lambda: True
 
             self.assertFalse(runtime._use_worker_native_capture())
+        finally:
+            runtime.shutdown()
+
+    def test_worker_native_capture_pump_is_disabled_by_default(self):
+        runtime = StreamRuntime()
+        try:
+            self.assertFalse(runtime._direct_native_capture_pump)
         finally:
             runtime.shutdown()
 
