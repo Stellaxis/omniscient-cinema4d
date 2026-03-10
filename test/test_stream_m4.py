@@ -52,6 +52,7 @@ class DefaultPolicyTests(unittest.TestCase):
             self.assertEqual(capture._auto_downscale_min_short_edge, 180)
             self.assertFalse(capture._reuse_last_good_on_black)
             self.assertFalse(capture._reject_black_frames)
+            self.assertEqual(capture._native_stale_redraw_streak, 4)
             self.assertFalse(capture._native_auto_enable_on_black)
             self.assertFalse(capture._native_black_retry_redraw)
         finally:
@@ -73,6 +74,10 @@ class DefaultPolicyTests(unittest.TestCase):
             content,
         )
         self.assertIn("`OMNISCIENT_C4D_REJECT_BLACK_FRAMES`: `0` by default.", content)
+        self.assertIn(
+            "`OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK`: consecutive identical native frames during active control before a forced refresh (default `4`, set `0` to disable).",
+            content,
+        )
         self.assertIn("`OMNISCIENT_C4D_NATIVE_AUTO_ENABLE_ON_BLACK`: `0` by default", content)
 
 

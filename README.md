@@ -94,6 +94,7 @@ Optional environment variables:
 - `OMNISCIENT_C4D_REJECT_BLACK_FRAMES`: `0` by default. Set `1` to treat all-black frames as capture failures.
 - `OMNISCIENT_C4D_BLACK_LUMA_THRESHOLD`: black-frame luma threshold for sampled detection (default `0.001`).
 - `OMNISCIENT_C4D_BLACK_NONBLACK_RATIO_THRESHOLD`: black-frame sampled non-black ratio threshold (default `0.0`).
+- `OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK`: consecutive identical native frames during active control before a forced refresh (default `4`, set `0` to disable).
 - `OMNISCIENT_C4D_TIMELINE_POLL_INTERVAL`: timeline state poll cadence in seconds (default `0.25`).
 
 Native boundary source:

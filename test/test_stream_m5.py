@@ -199,6 +199,34 @@ class NativeBoundaryTests(unittest.TestCase):
         self.assertFalse(capture._worker_native_unavailable)
         self.assertEqual(capture._worker_native_not_ready_streak, 1)
 
+    def test_worker_native_cached_only_falls_back_to_main_thread_on_stale_identical_frames(self):
+        capture = ViewportCapture()
+        capture._native_stale_redraw_streak = 1
+
+        class _Boundary:
+            def is_enabled(self):
+                return True
+
+            def last_capture_rc(self):
+                return 0
+
+            def last_error(self):
+                return None
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        capture._native_boundary = _Boundary()
+        capture.update_control_trace({"controlEventId": 1})
+        capture._capture_rgba_native = lambda _width, _height: bytes([9, 8, 7, 255])
+
+        frame1 = capture._capture_frame_native_cached_only(1, 1)
+        frame2 = capture._capture_frame_native_cached_only(1, 1)
+
+        self.assertIsNotNone(frame1)
+        self.assertIsNone(frame2)
+        self.assertTrue(capture._worker_native_unavailable)
+
     def test_native_boundary_ready_probe_is_advisory_by_default(self):
         class _FakeFn:
             def __init__(self, callback):
@@ -1068,6 +1096,7 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
         try:
             sys.modules["c4d"] = _FakeC4D()
             frame1 = capture._capture_frame()
+            capture.update_control_trace({"controlEventId": 1})
             frame2 = capture._capture_frame()
             self.assertIsNotNone(frame1)
             self.assertIsNotNone(frame2)

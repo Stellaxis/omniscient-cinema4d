@@ -238,7 +238,7 @@ class ViewportCapture:
         self._native_force_redraw_counter = 0
         self._native_black_skip_renderdoc = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_SKIP_RENDERDOC", "1")
         self._native_disable_after_failures = _env_int("OMNISCIENT_C4D_NATIVE_DISABLE_AFTER_FAILURES", 0, minimum=0)
-        self._native_stale_redraw_streak = _env_int("OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK", 0, minimum=0)
+        self._native_stale_redraw_streak = _env_int("OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK", 4, minimum=0)
         self._native_stale_redraw_cooldown_s = _env_float(
             "OMNISCIENT_C4D_NATIVE_STALE_REDRAW_COOLDOWN", 0.75, minimum=0.0
         )
@@ -961,6 +961,9 @@ class ViewportCapture:
                 self._max_identical_frame_streak = int(self._identical_frame_streak)
         else:
             self._identical_frame_streak = 0
+
+        if self._maybe_disable_worker_native_on_stale_identical():
+            return None
 
         luma_avg, nonblack_ratio = self._sample_rgba_signal(
             rgba_top_down,
@@ -1806,6 +1809,7 @@ class ViewportCapture:
             threshold <= 0
             or not identical_frame
             or self._identical_frame_streak < threshold
+            or not self._has_recent_control_trace()
             or not self._native_boundary.is_enabled()
             or self._native_capture_disabled
         ):
@@ -1837,6 +1841,23 @@ class ViewportCapture:
             threshold,
         )
         return refreshed, False
+
+    def _maybe_disable_worker_native_on_stale_identical(self) -> bool:
+        threshold = int(self._native_stale_redraw_streak)
+        if (
+            threshold <= 0
+            or self._identical_frame_streak < threshold
+            or not self._has_recent_control_trace()
+            or self._worker_native_unavailable
+        ):
+            return False
+        self._worker_native_unavailable = True
+        logger.warning(
+            "Worker native cached capture observed %d identical frame(s) during active control; "
+            "falling back to main-thread native capture.",
+            int(self._identical_frame_streak),
+        )
+        return True
 
     def _maybe_refresh_stale_screen_capture(
         self,
@@ -2271,6 +2292,9 @@ class ViewportCapture:
             return False
         # Confirm via full scan only when sampled signal indicates a likely black frame.
         return self._looks_all_black_rgb(rgba)
+
+    def _has_recent_control_trace(self) -> bool:
+        return bool(self._control_trace_overlay())
 
     @staticmethod
     def _looks_all_black_rgb(rgba: bytes) -> bool:
