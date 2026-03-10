@@ -2133,6 +2133,40 @@ class ViewportModeTests(unittest.TestCase):
         self.assertTrue(second.success)
         self.assertEqual(queue.size(), 2)
 
+    def test_cam_motion_is_ignored_during_plain_timeline_playback(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._timeline_playing = True
+        actions._cam_motion_pending = {"type": "cam_motion"}
+        actions._cam_motion_accumulated_delta = [1.0, 2.0, 3.0]
+        actions._cam_motion_enqueued = True
+
+        result = actions._handle_cam_motion({"type": "cam_motion", "viewMatrix": {"col0": [1, 0, 0, 0]}})
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.message, "Ignored cam_motion during timeline playback")
+        self.assertEqual(queue.size(), 0)
+        self.assertIsNone(actions._cam_motion_pending)
+        self.assertEqual(actions._cam_motion_accumulated_delta, [0.0, 0.0, 0.0])
+        self.assertFalse(actions._cam_motion_enqueued)
+
+    def test_cam_fps_is_ignored_during_plain_timeline_playback(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._timeline_playing = True
+        actions._last_cam_fps_ts = 123.0
+        actions._coalesced_payloads["cam_fps"] = {"type": "cam_fps"}
+        actions._coalesced_enqueued["cam_fps"] = True
+
+        result = actions._handle_cam_fps({"type": "cam_fps", "move": [0, 0, 0], "look": [1, 0]})
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.message, "Ignored cam_fps during timeline playback")
+        self.assertEqual(queue.size(), 0)
+        self.assertEqual(actions._coalesced_payloads, {})
+        self.assertEqual(actions._coalesced_enqueued, {})
+        self.assertEqual(actions._last_cam_fps_ts, 0.0)
+
     def test_recording_playback_control_disables_camera_track_animation(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())
         fake_c4d = self._FakeC4D()

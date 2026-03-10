@@ -1658,6 +1658,9 @@ class C4DActions:
     def is_recording_playback_active(self) -> bool:
         return bool(self._timeline_recording and self._timeline_playing)
 
+    def _is_plain_timeline_playback_active(self) -> bool:
+        return bool(self._timeline_playing and not self._timeline_recording)
+
     def queue_recording_tick(self) -> bool:
         with self._recording_tick_lock:
             if self._recording_tick_enqueued:
@@ -1697,6 +1700,9 @@ class C4DActions:
         - Per-message deltaTranslation in world space
         """
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
+            if self._is_plain_timeline_playback_active():
+                self.clear_live_control_buffers()
+                return ActionResult(True, "Ignored cam_motion during timeline playback")
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
@@ -1879,6 +1885,10 @@ class C4DActions:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_motion (simple)")
+
+        if self._is_plain_timeline_playback_active():
+            self.clear_live_control_buffers()
+            return ActionResult(True, "Ignored cam_motion during timeline playback")
 
         if self._timeline_recording and self._timeline_playing:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
@@ -2145,6 +2155,9 @@ class C4DActions:
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
+            if self._is_plain_timeline_playback_active():
+                self.clear_live_control_buffers()
+                return ActionResult(True, "Ignored cam_fps during timeline playback")
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
@@ -2453,6 +2466,10 @@ class C4DActions:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
+
+        if self._is_plain_timeline_playback_active():
+            self.clear_live_control_buffers()
+            return ActionResult(True, "Ignored cam_fps during timeline playback")
 
         if self._timeline_recording and self._timeline_playing:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
