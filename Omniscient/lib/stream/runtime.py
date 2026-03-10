@@ -8,12 +8,14 @@ import logging
 import math
 import os
 import socket
+import struct
 import sys
 import threading
 import time
 import traceback
 import urllib.parse
 import webbrowser
+import zlib
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional
 
@@ -39,6 +41,11 @@ DEFAULT_SIGNALING_URL = "https://omniscient-app.com"
 LIVE_CONTROL_TYPES_WHILE_PAUSED = frozenset(
     ("cam_fps", "cam_motion", "cam_pose", "timeline", "camera_record")
 )
+SCAN_MESH_CHUNK_MAGIC = 0x4F4D5343  # "OMSC"
+SCAN_MESH_CHUNK_VERSION = 1
+SCAN_MESH_CHUNK_KIND_SCAN = 1
+SCAN_MESH_CHUNK_HEADER_BYTES = 20
+SCAN_MESH_CHUNK_MAX_COUNT = 4096
 
 
 @dataclass
@@ -178,6 +185,11 @@ class StreamRuntime:
         self._last_mainthread_event_handles = 0
         self._stale_main_event_consecutive = 0
         self._last_control_udp_rx_ts = 0.0
+        self._scan_mesh_message_id: Optional[int] = None
+        self._scan_mesh_expected = 0
+        self._scan_mesh_total_len = 0
+        self._scan_mesh_parts: Dict[int, bytes] = {}
+        self._scan_mesh_started_ts = 0.0
         self._clock_sync_samples_ms: Deque[float] = deque(maxlen=120)
         self._remote_paused = False
         self._effective_paused_last: Optional[bool] = None
@@ -473,12 +485,96 @@ class StreamRuntime:
                 return launch
         return "omniscient-helper"
 
+    def _reset_scan_mesh_reassembly(self) -> None:
+        self._scan_mesh_message_id = None
+        self._scan_mesh_expected = 0
+        self._scan_mesh_total_len = 0
+        self._scan_mesh_parts = {}
+        self._scan_mesh_started_ts = 0.0
+
+    def _decode_scan_payload_bytes(self, compressed: bytes) -> bool:
+        try:
+            try:
+                decoded = zlib.decompress(compressed, -zlib.MAX_WBITS)
+            except Exception:
+                decoded = zlib.decompress(compressed)
+            payload = json.loads(decoded.decode("utf-8", errors="ignore"))
+        except Exception as exc:
+            logger.warning("VirtualCamera mesh decode error: %s", exc)
+            return False
+
+        if isinstance(payload, dict):
+            payload.setdefault("type", "scan")
+            handled = self.session.handle_control_message(payload)
+        elif isinstance(payload, list):
+            handled = self.session.handle_control_message({"type": "scan", "scans": payload})
+        else:
+            handled = False
+
+        if handled:
+            self._last_control_udp_rx_ts = time.monotonic()
+        return bool(handled)
+
+    def _handle_scan_mesh_packet(self, data: bytes) -> bool:
+        if len(data) < SCAN_MESH_CHUNK_HEADER_BYTES:
+            return False
+
+        try:
+            magic, version, kind, message_id, total_len, chunk_size, chunk_index, chunk_count = struct.unpack(
+                ">IBBIIHHH",
+                data[:SCAN_MESH_CHUNK_HEADER_BYTES],
+            )
+        except Exception:
+            return False
+
+        if magic != SCAN_MESH_CHUNK_MAGIC or version != SCAN_MESH_CHUNK_VERSION or kind != SCAN_MESH_CHUNK_KIND_SCAN:
+            return False
+        if chunk_count <= 0 or chunk_count > SCAN_MESH_CHUNK_MAX_COUNT or chunk_index >= chunk_count:
+            return False
+        if chunk_size <= 0 or total_len <= 0 or total_len > (chunk_size * chunk_count):
+            return False
+
+        payload_chunk = data[SCAN_MESH_CHUNK_HEADER_BYTES:]
+        if len(payload_chunk) > chunk_size:
+            return False
+        if chunk_index + 1 < chunk_count and len(payload_chunk) != chunk_size:
+            return False
+
+        now = time.monotonic()
+        if self._scan_mesh_message_id != message_id:
+            self._scan_mesh_message_id = int(message_id)
+            self._scan_mesh_expected = int(chunk_count)
+            self._scan_mesh_total_len = int(total_len)
+            self._scan_mesh_parts = {}
+            self._scan_mesh_started_ts = now
+        elif chunk_count != self._scan_mesh_expected or total_len != self._scan_mesh_total_len:
+            self._scan_mesh_expected = int(chunk_count)
+            self._scan_mesh_total_len = int(total_len)
+            self._scan_mesh_parts = {}
+            self._scan_mesh_started_ts = now
+
+        self._scan_mesh_parts[int(chunk_index)] = payload_chunk
+        if len(self._scan_mesh_parts) < self._scan_mesh_expected:
+            if (now - self._scan_mesh_started_ts) > 1.0:
+                self._reset_scan_mesh_reassembly()
+            return True
+
+        try:
+            combined = b"".join(self._scan_mesh_parts[idx] for idx in range(self._scan_mesh_expected))
+            if len(combined) != self._scan_mesh_total_len:
+                return False
+            return self._decode_scan_payload_bytes(combined)
+        finally:
+            self._reset_scan_mesh_reassembly()
+
     def _register_control_handlers(self) -> None:
         handled_types = (
             "cam_motion",
             "cam_pose",
             "cam_fps",
             "cam_stabilization",
+            "scan_anchor_start",
+            "scan",
             "timeline",
             "viewport_mode",
             "config",
@@ -2185,6 +2281,12 @@ class StreamRuntime:
                 continue
             except OSError:
                 break
+
+            if self._handle_scan_mesh_packet(data):
+                self.diagnostics.increment("control_messages_received")
+                if not self._should_pump_capture():
+                    self._post_main_thread_event()
+                continue
 
             try:
                 text = data.decode("utf-8")

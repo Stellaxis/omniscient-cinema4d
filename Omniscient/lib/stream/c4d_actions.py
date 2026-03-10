@@ -83,6 +83,11 @@ class MainThreadActionQueue:
 class C4DActions:
     """Dispatcher for C4D scene actions coming from remote control."""
 
+    _BLENDER_DEFAULT_CAMERA_POSITION_M = (0.0, 1.3, -1.0)
+    _BLENDER_DEFAULT_CAMERA_APERTURE_MM = 36.0
+    _BLENDER_DEFAULT_CAMERA_FOCAL_MM = 24.0
+    _SCAN_OBJECT_PREFIX = "OmniScan_"
+
     def __init__(
         self,
         action_queue: Optional[MainThreadActionQueue] = None,
@@ -187,6 +192,8 @@ class C4DActions:
         self._cam_motion_enqueued = False
         # Streaming-mode overlay suppression state.
         self._saved_overlay_state: Optional[Dict[int, Any]] = None
+        self._scan_anchor_positions: Dict[int, Tuple[float, float, float]] = {}
+        self._scan_active_anchor_id: Optional[int] = None
 
     # -- Streaming-mode viewport overlay suppression ---------------------------
 
@@ -533,6 +540,34 @@ class C4DActions:
             except Exception:
                 pass
 
+    def _apply_default_scene_camera_pose(self, doc, cam) -> None:
+        """Match Blender's fallback OmniscientCamera when C4D creates one from scratch."""
+        if c4d is None or doc is None or cam is None:
+            return
+        try:
+            doc_units_per_meter = self._doc_units_per_meter(doc)
+            pos_m = self._BLENDER_DEFAULT_CAMERA_POSITION_M
+            mg = c4d.Matrix()
+            mg.off = c4d.Vector(
+                float(pos_m[0]) * doc_units_per_meter,
+                float(pos_m[1]) * doc_units_per_meter,
+                float(pos_m[2]) * doc_units_per_meter,
+            )
+            cam.SetMg(mg)
+        except Exception:
+            pass
+
+        aperture = float(self._BLENDER_DEFAULT_CAMERA_APERTURE_MM)
+        focal = float(self._BLENDER_DEFAULT_CAMERA_FOCAL_MM)
+        try:
+            cam[c4d.CAMERAOBJECT_APERTURE] = aperture
+        except Exception:
+            pass
+        try:
+            cam[c4d.CAMERAOBJECT_FOV] = 2.0 * atan((aperture * 0.5) / focal)
+        except Exception:
+            pass
+
     def _ensure_scene_camera(self, doc, bd) -> Optional[Any]:
         if doc is None or c4d is None:
             return None
@@ -552,13 +587,248 @@ class C4DActions:
             cam.SetName("OmniscientCamera")
         except Exception:
             pass
-        self._copy_view_to_camera(doc, bd, cam)
+        self._apply_default_scene_camera_pose(doc, cam)
         try:
             doc.InsertObject(cam)
         except Exception:
             return None
         self._invalidate_camera_cache()
         return cam
+
+    @classmethod
+    def _scan_object_name(cls, anchor_id: str) -> str:
+        return "{0}{1}".format(cls._SCAN_OBJECT_PREFIX, anchor_id)
+
+    def _iter_scan_object_names(self, doc) -> List[str]:
+        if doc is None:
+            return []
+        names: List[str] = []
+        try:
+            first = doc.GetFirstObject()
+        except Exception:
+            first = None
+        for obj in self._walk_scene_objects(first):
+            try:
+                name = str(obj.GetName() or "")
+            except Exception:
+                continue
+            if name.startswith(self._SCAN_OBJECT_PREFIX):
+                names.append(name)
+        return names
+
+    def _capture_scan_anchor_position(self, doc) -> Optional[Any]:
+        if c4d is None or doc is None:
+            return None
+        cam = self._find_camera(doc)
+        if cam is None:
+            try:
+                bd = doc.GetActiveBaseDraw() or doc.GetRenderBaseDraw()
+            except Exception:
+                bd = None
+            if bd is not None:
+                cam = self._ensure_scene_camera(doc, bd)
+        if cam is None:
+            return None
+        try:
+            mg = cam.GetMg()
+            if mg is not None:
+                return c4d.Vector(mg.off)
+        except Exception:
+            pass
+        return None
+
+    def _scan_anchor_vector(self, doc, scan_anchor_id: Optional[int]) -> Optional[Any]:
+        if c4d is None or doc is None:
+            return None
+        if scan_anchor_id is not None:
+            stored = self._scan_anchor_positions.get(int(scan_anchor_id))
+            if stored is not None:
+                return c4d.Vector(float(stored[0]), float(stored[1]), float(stored[2]))
+        captured = self._capture_scan_anchor_position(doc)
+        if captured is not None and scan_anchor_id is not None:
+            self._scan_anchor_positions[int(scan_anchor_id)] = (
+                float(captured.x),
+                float(captured.y),
+                float(captured.z),
+            )
+        return captured
+
+    def _remove_scan_object(self, doc, anchor_id: str) -> None:
+        if doc is None:
+            return
+        try:
+            obj = doc.SearchObject(self._scan_object_name(anchor_id))
+        except Exception:
+            obj = None
+        if obj is None:
+            return
+        try:
+            obj.Remove()
+        except Exception:
+            pass
+
+    def _clear_scan_objects(self, doc) -> None:
+        if doc is None:
+            return
+        for name in self._iter_scan_object_names(doc):
+            try:
+                obj = doc.SearchObject(name)
+            except Exception:
+                obj = None
+            if obj is None:
+                continue
+            try:
+                obj.Remove()
+            except Exception:
+                pass
+
+    def _build_scan_polygon_object(self, name: str, points, polygons):
+        if c4d is None:
+            return None
+        poly_ctor = getattr(c4d, "PolygonObject", None)
+        cpolygon_ctor = getattr(c4d, "CPolygon", None)
+        if not callable(poly_ctor) or not callable(cpolygon_ctor):
+            return None
+        try:
+            obj = poly_ctor(int(len(points)), int(len(polygons)))
+        except Exception:
+            return None
+        try:
+            obj.SetName(name)
+        except Exception:
+            pass
+        try:
+            obj.SetAllPoints(points)
+        except Exception:
+            return None
+        for idx, (a, b, c_idx) in enumerate(polygons):
+            try:
+                obj.SetPolygon(int(idx), cpolygon_ctor(int(a), int(b), int(c_idx), int(c_idx)))
+            except Exception:
+                return None
+        msg_update = getattr(c4d, "MSG_UPDATE", None)
+        if msg_update is not None:
+            try:
+                obj.Message(msg_update)
+            except Exception:
+                pass
+        return obj
+
+    def _upsert_scan_object(self, doc, anchor_id: str, points, polygons, anchor_pos) -> bool:
+        if c4d is None or doc is None:
+            return False
+        name = self._scan_object_name(anchor_id)
+        try:
+            existing = doc.SearchObject(name)
+        except Exception:
+            existing = None
+        new_obj = self._build_scan_polygon_object(name, points, polygons)
+        if new_obj is None:
+            return False
+        try:
+            mg = c4d.Matrix()
+            mg.off = c4d.Vector(anchor_pos)
+            new_obj.SetMg(mg)
+        except Exception:
+            try:
+                new_obj.SetMg(c4d.Matrix(off=c4d.Vector(anchor_pos)))
+            except Exception:
+                pass
+        try:
+            doc.InsertObject(new_obj)
+        except Exception:
+            return False
+        if existing is not None:
+            try:
+                existing.Remove()
+            except Exception:
+                pass
+        return True
+
+    def _apply_scan_payload(self, payload: Dict[str, Any]) -> ActionResult:
+        if c4d is None:
+            return ActionResult(False, "c4d module unavailable")
+        doc = self._active_doc()
+        if doc is None:
+            return ActionResult(False, "No active document")
+
+        scans = payload.get("scans")
+        if not isinstance(scans, list):
+            return ActionResult(False, "scan payload missing scans")
+
+        scan_anchor_id = payload.get("scanAnchorId")
+        try:
+            scan_anchor_id = int(scan_anchor_id) if scan_anchor_id is not None else None
+        except Exception:
+            scan_anchor_id = None
+        is_delta = self._parse_bool(payload.get("isDelta", False), False)
+        removed_anchor_ids = payload.get("removedAnchorIDs")
+        if not isinstance(removed_anchor_ids, list):
+            removed_anchor_ids = []
+
+        if scan_anchor_id is not None:
+            self._scan_active_anchor_id = int(scan_anchor_id)
+
+        if not is_delta and not scans:
+            self._clear_scan_objects(doc)
+            self._sync_draw_views(c4d)
+            self._request_redraw()
+            return ActionResult(True, "Cleared scan meshes")
+
+        anchor_pos = self._scan_anchor_vector(
+            doc,
+            scan_anchor_id if scan_anchor_id is not None else self._scan_active_anchor_id,
+        )
+        if anchor_pos is None:
+            return ActionResult(False, "No scan anchor position available")
+
+        updated_anchor_ids = set()
+        doc_units_per_meter = self._doc_units_per_meter(doc)
+        for raw_anchor_id in removed_anchor_ids:
+            if raw_anchor_id is None:
+                continue
+            self._remove_scan_object(doc, str(raw_anchor_id))
+
+        for scan in scans:
+            if not isinstance(scan, dict):
+                continue
+            anchor_id = str(scan.get("anchorID") or "_no_id_")
+            updated_anchor_ids.add(anchor_id)
+            raw_points = scan.get("vertices") or []
+            raw_faces = scan.get("faces") or []
+            points = []
+            for raw_point in raw_points:
+                if not isinstance(raw_point, (list, tuple)) or len(raw_point) < 3:
+                    continue
+                px = self._safe_float(raw_point[0]) * doc_units_per_meter
+                py = self._safe_float(raw_point[1]) * doc_units_per_meter
+                pz = self._safe_float(raw_point[2]) * doc_units_per_meter
+                points.append(c4d.Vector(px, py, -pz))
+            polygons = []
+            for idx in range(0, max(0, len(raw_faces) - 2), 3):
+                try:
+                    polygons.append((int(raw_faces[idx]), int(raw_faces[idx + 1]), int(raw_faces[idx + 2])))
+                except Exception:
+                    continue
+            if not points or not polygons:
+                self._remove_scan_object(doc, anchor_id)
+                continue
+            if not self._upsert_scan_object(doc, anchor_id, points, polygons, anchor_pos):
+                return ActionResult(False, "Failed to apply scan anchor {0}".format(anchor_id))
+
+        if not is_delta:
+            for name in self._iter_scan_object_names(doc):
+                anchor_id = name[len(self._SCAN_OBJECT_PREFIX):]
+                if anchor_id not in updated_anchor_ids:
+                    self._remove_scan_object(doc, anchor_id)
+
+        self._sync_draw_views(c4d)
+        self._request_redraw()
+        return ActionResult(
+            True,
+            "Applied scan payload",
+            data={"anchors": int(len(updated_anchor_ids)), "removed": int(len(removed_anchor_ids))},
+        )
 
     def ensure_scene_camera_exists(self) -> bool:
         if c4d is None:
@@ -2628,6 +2898,41 @@ class C4DActions:
 
         self.action_queue.submit(_apply)
         return ActionResult(True, "Queued viewport_mode")
+
+    def _handle_scan_anchor_start(self, payload: Dict[str, Any]) -> ActionResult:
+        try:
+            scan_anchor_id = int(payload.get("scanAnchorId"))
+        except Exception:
+            return ActionResult(False, "scan_anchor_start missing scanAnchorId")
+
+        def _apply() -> ActionResult:
+            if c4d is None:
+                return ActionResult(False, "c4d module unavailable")
+            doc = self._active_doc()
+            if doc is None:
+                return ActionResult(False, "No active document")
+            anchor_pos = self._scan_anchor_vector(doc, scan_anchor_id)
+            if anchor_pos is None:
+                return ActionResult(False, "Failed to capture scan anchor position")
+            self._scan_active_anchor_id = int(scan_anchor_id)
+            self._scan_anchor_positions[int(scan_anchor_id)] = (
+                float(anchor_pos.x),
+                float(anchor_pos.y),
+                float(anchor_pos.z),
+            )
+            return ActionResult(True, "Applied scan_anchor_start")
+
+        self.action_queue.submit(_apply)
+        return ActionResult(True, "Queued scan_anchor_start")
+
+    def _handle_scan(self, payload: Dict[str, Any]) -> ActionResult:
+        payload_copy = dict(payload or {})
+
+        def _apply() -> ActionResult:
+            return self._apply_scan_payload(payload_copy)
+
+        self.action_queue.submit(_apply)
+        return ActionResult(True, "Queued scan")
 
     def _handle_config(self, payload: Dict[str, Any]) -> ActionResult:
         return ActionResult(True, "Accepted config")

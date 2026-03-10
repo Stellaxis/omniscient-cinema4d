@@ -1278,6 +1278,10 @@ class C4DActionsCoalesceTests(unittest.TestCase):
 class ViewportModeTests(unittest.TestCase):
     class _FakeVector:
         def __init__(self, x=0.0, y=0.0, z=0.0):
+            if hasattr(x, "x") and hasattr(x, "y") and hasattr(x, "z") and y == 0.0 and z == 0.0:
+                y = getattr(x, "y")
+                z = getattr(x, "z")
+                x = getattr(x, "x")
             self.x = float(x)
             self.y = float(y)
             self.z = float(z)
@@ -1297,6 +1301,9 @@ class ViewportModeTests(unittest.TestCase):
         def __init__(self, off=None, hpb=None, label=""):
             self.off = off if off is not None else ViewportModeTests._FakeVector()
             self.hpb = hpb if hpb is not None else ViewportModeTests._FakeVector()
+            self.v1 = ViewportModeTests._FakeVector(1.0, 0.0, 0.0)
+            self.v2 = ViewportModeTests._FakeVector(0.0, 1.0, 0.0)
+            self.v3 = ViewportModeTests._FakeVector(0.0, 0.0, 1.0)
             self.label = label
 
         def __eq__(self, other):
@@ -1325,6 +1332,7 @@ class ViewportModeTests(unittest.TestCase):
             self._next = None
             self._down = None
             self.tracks = {}
+            self._doc = None
 
         def CheckType(self, type_id):
             return self.type_id == type_id
@@ -1361,6 +1369,17 @@ class ViewportModeTests(unittest.TestCase):
 
         def RemoveTrack(self, track):
             self.tracks.pop(track.track_id, None)
+
+        def Remove(self):
+            if self._doc is None:
+                return
+            objects = list(self._doc._objects)
+            if self in objects:
+                objects.remove(self)
+            for idx, obj in enumerate(objects):
+                obj._next = objects[idx + 1] if idx + 1 < len(objects) else None
+            self._doc._objects = objects
+            self._doc = None
 
     class _FakeBaseDraw:
         def __init__(self, editor_camera):
@@ -1417,6 +1436,7 @@ class ViewportModeTests(unittest.TestCase):
             return None
 
         def InsertObject(self, obj):
+            obj._doc = self
             if self._objects:
                 self._objects[-1]._next = obj
             self._objects.append(obj)
@@ -1520,6 +1540,8 @@ class ViewportModeTests(unittest.TestCase):
                 (),
                 {"MatrixToHPB": staticmethod(lambda matrix: getattr(matrix, "hpb", ViewportModeTests._FakeVector()))},
             )()
+            self.Matrix = ViewportModeTests._FakeMatrix
+            self.Vector = ViewportModeTests._FakeVector
 
         def BaseObject(self, type_id):
             return ViewportModeTests._FakeCamera(type_id)
@@ -1555,9 +1577,13 @@ class ViewportModeTests(unittest.TestCase):
         doc = fake_c4d.documents.GetActiveDocument()
         created = doc.SearchObject("OmniscientCamera")
         self.assertIsNotNone(created)
-        self.assertEqual(created.GetMg(), doc.base_draw.GetMg())
-        self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
-        self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
+        self.assertEqual(created.GetMg().off, self._FakeVector(0.0, 130.0, -100.0))
+        self.assertAlmostEqual(created[fake_c4d.CAMERAOBJECT_APERTURE], 36.0, places=6)
+        self.assertAlmostEqual(
+            created[fake_c4d.CAMERAOBJECT_FOV],
+            2.0 * math.atan((36.0 * 0.5) / 24.0),
+            places=6,
+        )
         self.assertEqual(events, [])
 
     def test_viewport_mode_camera_links_existing_scene_camera(self):
@@ -1677,9 +1703,74 @@ class ViewportModeTests(unittest.TestCase):
 
         created = doc.SearchObject("OmniscientCamera")
         self.assertIsNotNone(created)
-        self.assertEqual(created.GetMg(), doc.base_draw.GetMg())
-        self.assertNotIn(fake_c4d.CAMERAOBJECT_APERTURE, created.values)
-        self.assertNotIn(fake_c4d.CAMERAOBJECT_FOV, created.values)
+        self.assertEqual(created.GetMg().off, self._FakeVector(0.0, 130.0, -100.0))
+        self.assertAlmostEqual(created[fake_c4d.CAMERAOBJECT_APERTURE], 36.0, places=6)
+        self.assertAlmostEqual(
+            created[fake_c4d.CAMERAOBJECT_FOV],
+            2.0 * math.atan((36.0 * 0.5) / 24.0),
+            places=6,
+        )
+
+    def test_scan_anchor_start_captures_current_camera_position(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(self._FakeMatrix(off=self._FakeVector(4.0, 5.0, 6.0)))
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("scan_anchor_start", {"type": "scan_anchor_start", "scanAnchorId": 3})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertEqual(actions._scan_active_anchor_id, 3)
+        self.assertEqual(actions._scan_anchor_positions[3], (4.0, 5.0, 6.0))
+
+    def test_scan_payload_converts_vertices_and_uses_anchor_position(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(self._FakeMatrix(off=self._FakeVector(10.0, 20.0, 30.0)))
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        captured = []
+        actions._upsert_scan_object = (
+            lambda doc_obj, anchor_id, points, polygons, anchor_pos: captured.append(
+                (doc_obj, anchor_id, list(points), list(polygons), anchor_pos)
+            ) or True
+        )
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions.dispatch("scan_anchor_start", {"type": "scan_anchor_start", "scanAnchorId": 5})
+            queue.drain()
+            result = actions.dispatch(
+                "scan",
+                {
+                    "type": "scan",
+                    "scanAnchorId": 5,
+                    "scans": [
+                        {
+                            "anchorID": "anchor-1",
+                            "vertices": [[1.0, 2.0, 3.0, 1.0], [4.0, 5.0, 6.0, 1.0]],
+                            "faces": [0, 1, 1],
+                        }
+                    ],
+                },
+            )
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertEqual(len(captured), 1)
+        _, anchor_id, points, polygons, anchor_pos = captured[0]
+        self.assertEqual(anchor_id, "anchor-1")
+        self.assertEqual(points, [self._FakeVector(100.0, 200.0, -300.0), self._FakeVector(400.0, 500.0, -600.0)])
+        self.assertEqual(polygons, [(0, 1, 1)])
+        self.assertEqual(anchor_pos, self._FakeVector(10.0, 20.0, 30.0))
 
     def test_camera_record_start_autoplays_and_creates_scene_camera(self):
         events = []

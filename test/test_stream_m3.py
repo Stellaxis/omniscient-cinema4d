@@ -1,7 +1,10 @@
 import os
+import json
+import struct
 import sys
 import time
 import unittest
+import zlib
 from collections import deque
 
 
@@ -91,6 +94,44 @@ class RuntimeDefaultsTests(unittest.TestCase):
             known = runtime.router.known_message_types()
             self.assertIn("cam_pose", known)
             self.assertIn("cam_stabilization", known)
+            self.assertIn("scan_anchor_start", known)
+            self.assertIn("scan", known)
+        finally:
+            runtime.shutdown()
+
+    def test_handle_scan_mesh_packet_routes_decoded_scan_payload(self):
+        runtime = StreamRuntime()
+        try:
+            captured = []
+            runtime.session.handle_control_message = lambda payload: captured.append(payload) or True
+            payload = {
+                "type": "scan",
+                "scanAnchorId": 7,
+                "scans": [
+                    {
+                        "anchorID": "anchor-1",
+                        "vertices": [[1.0, 2.0, 3.0, 1.0]],
+                        "faces": [0, 0, 0],
+                    }
+                ],
+            }
+            compressed = zlib.compress(json.dumps(payload).encode("utf-8"))
+            packet = struct.pack(
+                ">IBBIIHHH",
+                0x4F4D5343,
+                1,
+                1,
+                42,
+                len(compressed),
+                len(compressed),
+                0,
+                1,
+            ) + compressed
+
+            self.assertTrue(runtime._handle_scan_mesh_packet(packet))
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0]["type"], "scan")
+            self.assertEqual(captured[0]["scanAnchorId"], 7)
         finally:
             runtime.shutdown()
 
