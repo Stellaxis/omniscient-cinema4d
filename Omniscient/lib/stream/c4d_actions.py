@@ -10,7 +10,7 @@ import math
 from math import atan, exp as _exp, tan as _tan
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     import c4d  # type: ignore
@@ -25,6 +25,14 @@ class ActionResult:
     success: bool
     message: str = ""
     data: Optional[Dict[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class CameraPoseSample:
+    frame_pos: float
+    position: Tuple[float, float, float]
+    rotation: Tuple[float, float, float]
+    pose_sig: Tuple[float, ...]
 
 
 class MainThreadActionQueue:
@@ -91,6 +99,10 @@ class C4DActions:
         self._record_last_keyed_pose_sig: Optional[Tuple[float, ...]] = None
         self._record_playback_frame_gap_total = 0
         self._record_duplicate_pose_skip_total = 0
+        self._record_pose_samples: List[CameraPoseSample] = []
+        self._record_last_pose_sample: Optional[CameraPoseSample] = None
+        self._record_playback_start_epoch_ns = 0
+        self._record_start_frame = -1
         self._recording_tick_enqueued = False
         self._recording_tick_lock = threading.Lock()
         self._camera_anim_override_active = False
@@ -959,7 +971,10 @@ class C4DActions:
         self._record_last_keyed_pose_sig = None
         self._record_playback_frame_gap_total = 0
         self._record_duplicate_pose_skip_total = 0
-        self._record_pending_backfill_frames = ()
+        self._record_pose_samples = []
+        self._record_last_pose_sample = None
+        self._record_playback_start_epoch_ns = 0
+        self._record_start_frame = -1
         self._camera_manual_active_until = 0.0
 
     def _log_camera_record_summary(self, reason: str) -> None:
@@ -1003,6 +1018,12 @@ class C4DActions:
         return (0.0, 0.0, 0.0)
 
     def _camera_pose_signature(self, cam: Any) -> Optional[Tuple[float, ...]]:
+        sample = self._camera_pose_sample(cam)
+        if sample is None:
+            return None
+        return sample.pose_sig
+
+    def _camera_pose_sample(self, cam: Any, *, frame_pos: float = 0.0) -> Optional[CameraPoseSample]:
         if c4d is None or cam is None:
             return None
         try:
@@ -1020,7 +1041,128 @@ class C4DActions:
                 rot = self._vector_components(matrix_to_hpb(mg))
         except Exception:
             rot = (0.0, 0.0, 0.0)
-        return tuple(round(float(v), 6) for v in (pos + rot))
+        pose_sig = tuple(round(float(v), 6) for v in (pos + rot))
+        return CameraPoseSample(frame_pos=float(frame_pos), position=pos, rotation=rot, pose_sig=pose_sig)
+
+    def _recording_target_frame_position_for_payload(
+        self,
+        doc: Any,
+        payload: Optional[Dict[str, Any]],
+        current_frame: int,
+    ) -> float:
+        fps = self._doc_fps(doc)
+        start, end = self._timeline_bounds(doc, fps)
+        frame = float(current_frame)
+        if payload:
+            recv_epoch_ns = self._safe_int(payload.get("__omniscient_recv_epoch_ns"), 0)
+            if recv_epoch_ns > 0 and self._record_playback_start_epoch_ns > 0 and self._record_start_frame >= 0 and fps > 0:
+                elapsed_ns = max(0, int(recv_epoch_ns) - int(self._record_playback_start_epoch_ns))
+                frame_offset = (float(elapsed_ns) * float(fps)) / 1_000_000_000.0
+                frame = float(self._record_start_frame) + frame_offset
+        return max(float(start), min(float(frame), float(end)))
+
+    def _build_camera_pose_sample(
+        self,
+        *,
+        frame_pos: float,
+        position: Tuple[float, float, float],
+        rotation: Tuple[float, float, float],
+    ) -> CameraPoseSample:
+        pose_sig = tuple(round(float(v), 6) for v in (position + rotation))
+        return CameraPoseSample(
+            frame_pos=float(frame_pos),
+            position=tuple(float(v) for v in position),
+            rotation=tuple(float(v) for v in rotation),
+            pose_sig=pose_sig,
+        )
+
+    def _store_record_pose_sample(self, frame_pos: float, sample: Optional[CameraPoseSample]) -> None:
+        if sample is None:
+            return
+        timed_sample = self._build_camera_pose_sample(
+            frame_pos=float(frame_pos),
+            position=sample.position,
+            rotation=sample.rotation,
+        )
+        inserted = False
+        out: List[CameraPoseSample] = []
+        epsilon = 1e-6
+        for existing in self._record_pose_samples:
+            if abs(float(existing.frame_pos) - float(timed_sample.frame_pos)) <= epsilon:
+                if not inserted:
+                    out.append(timed_sample)
+                    inserted = True
+                continue
+            if (not inserted) and float(existing.frame_pos) > float(timed_sample.frame_pos):
+                out.append(timed_sample)
+                inserted = True
+            out.append(existing)
+        if not inserted:
+            out.append(timed_sample)
+        self._record_pose_samples = out
+
+    def _interpolate_pose_sample(
+        self,
+        before: CameraPoseSample,
+        after: CameraPoseSample,
+        *,
+        frame_pos: float,
+    ) -> CameraPoseSample:
+        span = float(after.frame_pos) - float(before.frame_pos)
+        if span <= 1e-6:
+            return after
+        alpha = max(0.0, min(1.0, (float(frame_pos) - float(before.frame_pos)) / span))
+        position = tuple(
+            float(before.position[idx]) + ((float(after.position[idx]) - float(before.position[idx])) * alpha)
+            for idx in range(3)
+        )
+        rotation = tuple(
+            self._normalized_angle_rad(
+                float(before.rotation[idx])
+                + (self._normalized_angle_rad(float(after.rotation[idx]) - float(before.rotation[idx])) * alpha)
+            )
+            for idx in range(3)
+        )
+        return self._build_camera_pose_sample(frame_pos=float(frame_pos), position=position, rotation=rotation)
+
+    def _resolve_record_pose_sample(self, frame: int, cam: Any) -> Optional[CameraPoseSample]:
+        frame_pos = float(frame)
+        epsilon = 1e-6
+        before = self._record_last_pose_sample
+        after = None
+        keep: List[CameraPoseSample] = []
+        for sample in self._record_pose_samples:
+            if float(sample.frame_pos) <= (frame_pos + epsilon):
+                before = sample
+                continue
+            if after is None:
+                after = sample
+            keep.append(sample)
+        self._record_pose_samples = keep
+        if before is not None:
+            self._record_last_pose_sample = before
+
+        if before is not None and abs(float(before.frame_pos) - frame_pos) <= epsilon:
+            return self._build_camera_pose_sample(
+                frame_pos=frame_pos,
+                position=before.position,
+                rotation=before.rotation,
+            )
+        if after is not None and abs(float(after.frame_pos) - frame_pos) <= epsilon:
+            return self._build_camera_pose_sample(
+                frame_pos=frame_pos,
+                position=after.position,
+                rotation=after.rotation,
+            )
+        if before is not None and after is not None:
+            return self._interpolate_pose_sample(before, after, frame_pos=frame_pos)
+        if before is not None:
+            return self._build_camera_pose_sample(frame_pos=frame_pos, position=before.position, rotation=before.rotation)
+        if after is not None:
+            return self._build_camera_pose_sample(frame_pos=frame_pos, position=after.position, rotation=after.rotation)
+        if self._record_bake_every_frame:
+            return self._camera_pose_sample(cam, frame_pos=frame_pos)
+        return None
 
     def _prepare_record_camera(self, doc: Any) -> Optional[Any]:
         if c4d is None or doc is None:
@@ -1051,32 +1193,8 @@ class C4DActions:
         if self._timeline_playing:
             if not include_playback:
                 return None
-            if current_frame == self._record_last_keyed_frame:
+            if current_frame <= self._record_last_keyed_frame:
                 return None
-            prev_keyed_frame = int(self._record_last_keyed_frame)
-            self._record_pending_backfill_frames = ()
-            if prev_keyed_frame >= 0 and current_frame > (prev_keyed_frame + 1):
-                frame_gap = int(current_frame - prev_keyed_frame - 1)
-                if self._record_bake_every_frame:
-                    self._record_pending_backfill_frames = tuple(range(prev_keyed_frame + 1, current_frame))
-                    _log.info(
-                        "camera_record backfill: prev=%s curr=%s frames=%s",
-                        prev_keyed_frame,
-                        current_frame,
-                        list(self._record_pending_backfill_frames),
-                    )
-                else:
-                    self._record_playback_frame_gap_total += frame_gap
-                    _log.warning(
-                        "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
-                        prev_keyed_frame,
-                        current_frame,
-                        frame_gap,
-                        int(self._record_playback_frame_gap_total),
-                    )
-            self._record_last_keyed_frame = current_frame
-            self._record_next_frame = current_frame + 1
-            self._record_last_keyframe_ts = float(now_mono)
             return current_frame
 
         if (float(now_mono) - float(self._record_last_keyframe_ts or 0.0)) < frame_interval:
@@ -1090,6 +1208,38 @@ class C4DActions:
         self._record_next_frame = frame + 1
         self._record_last_keyframe_ts = float(now_mono)
         return frame
+
+    def _flush_record_playback_samples(self, doc: Any, cam: Any, *, up_to_frame: int) -> bool:
+        if c4d is None or doc is None or cam is None:
+            return False
+        fps = self._doc_fps(doc)
+        start, end = self._timeline_bounds(doc, fps)
+        target_frame = max(int(start), min(int(up_to_frame), int(end)))
+        if target_frame <= int(self._record_last_keyed_frame):
+            return False
+
+        keyed_any = False
+        for frame in range(int(self._record_last_keyed_frame) + 1, target_frame + 1):
+            sample = self._resolve_record_pose_sample(int(frame), cam)
+            if sample is None:
+                if not self._record_bake_every_frame:
+                    self._record_playback_frame_gap_total += 1
+                    _log.warning(
+                        "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
+                        int(self._record_last_keyed_frame),
+                        int(frame),
+                        1,
+                        int(self._record_playback_frame_gap_total),
+                    )
+                    continue
+            keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(frame), sample=sample)
+            if keyed:
+                keyed_any = True
+                self._record_last_keyed_frame = int(frame)
+                self._record_next_frame = int(frame) + 1
+                self._record_last_keyframe_ts = time.monotonic()
+                self._record_last_keyed_pose_sig = sample.pose_sig
+        return keyed_any
 
     def _ensure_vector_track(self, cam: Any, desc_id: Any, component_index: int) -> Optional[Any]:
         if c4d is None or cam is None:
@@ -1385,25 +1535,22 @@ class C4DActions:
         except Exception:
             return False
 
-    def _insert_camera_record_keyframes(self, doc: Any, cam: Any, *, frame: int) -> bool:
+    def _insert_camera_record_keyframes(
+        self,
+        doc: Any,
+        cam: Any,
+        *,
+        frame: int,
+        sample: Optional[CameraPoseSample] = None,
+    ) -> bool:
         if c4d is None or doc is None or cam is None:
             return False
         fps = self._doc_fps(doc)
-        try:
-            mg = cam.GetMg()
-        except Exception:
+        pose_sample = sample if sample is not None else self._camera_pose_sample(cam)
+        if pose_sample is None:
             return False
-        if mg is None:
-            return False
-        position = self._vector_components(getattr(mg, "off", None))
-        rotation = (0.0, 0.0, 0.0)
-        try:
-            utils = getattr(c4d, "utils", None)
-            matrix_to_hpb = getattr(utils, "MatrixToHPB", None) if utils is not None else None
-            if callable(matrix_to_hpb):
-                rotation = self._vector_components(matrix_to_hpb(mg))
-        except Exception:
-            rotation = (0.0, 0.0, 0.0)
+        position = pose_sample.position
+        rotation = pose_sample.rotation
 
         ok_position = True
         ok_rotation = True
@@ -1426,11 +1573,41 @@ class C4DActions:
         cam = self._prepare_record_camera(doc)
         if cam is None:
             return False
-        backfill_frames = tuple(getattr(self, "_record_pending_backfill_frames", ()) or ())
-        self._record_pending_backfill_frames = ()
-        if self._timeline_playing and self._record_bake_every_frame and backfill_frames:
-            for missed_frame in backfill_frames:
-                self._insert_camera_record_keyframes(doc, cam, frame=int(missed_frame))
+        if self._timeline_playing:
+            if (not self._record_bake_every_frame) and not self._record_pose_samples:
+                prev_keyed_frame = int(self._record_last_keyed_frame)
+                if prev_keyed_frame >= 0 and int(frame) > (prev_keyed_frame + 1):
+                    frame_gap = int(frame) - prev_keyed_frame - 1
+                    self._record_playback_frame_gap_total += frame_gap
+                    _log.warning(
+                        "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
+                        prev_keyed_frame,
+                        int(frame),
+                        frame_gap,
+                        int(self._record_playback_frame_gap_total),
+                    )
+                pose_sig = self._camera_pose_signature(cam)
+                if pose_sig is not None and pose_sig == self._record_last_keyed_pose_sig:
+                    self._record_duplicate_pose_skip_total += 1
+                    _log.info(
+                        "camera_record duplicate pose skip: frame=%s total_duplicate_pose_skips=%s",
+                        int(frame),
+                        int(self._record_duplicate_pose_skip_total),
+                    )
+                    self._finish_camera_recording_if_at_end(doc, int(frame))
+                    return False
+                keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(frame))
+                if keyed:
+                    self._record_last_keyed_frame = int(frame)
+                    self._record_next_frame = int(frame) + 1
+                    self._record_last_keyframe_ts = time.monotonic()
+                    self._record_last_keyed_pose_sig = pose_sig
+                    self._record_last_pose_sample = self._camera_pose_sample(cam)
+                self._finish_camera_recording_if_at_end(doc, int(frame))
+                return keyed
+            keyed = self._flush_record_playback_samples(doc, cam, up_to_frame=int(frame))
+            self._finish_camera_recording_if_at_end(doc, int(frame))
+            return keyed
         pose_sig = self._camera_pose_signature(cam)
         if (
             self._timeline_playing
@@ -1452,7 +1629,7 @@ class C4DActions:
         self._finish_camera_recording_if_at_end(doc, int(frame))
         return keyed
 
-    def _record_live_playback_frame(self, doc: Any, cam: Any) -> bool:
+    def _record_live_playback_frame(self, doc: Any, cam: Any, payload: Optional[Dict[str, Any]] = None) -> bool:
         if c4d is None or doc is None or cam is None:
             return False
         if not (self._timeline_recording and self._timeline_playing):
@@ -1463,30 +1640,18 @@ class C4DActions:
         except Exception:
             return False
 
-        prev_keyed_frame = int(self._record_last_keyed_frame)
-        if prev_keyed_frame == current_frame:
+        target_frame_pos = self._recording_target_frame_position_for_payload(doc, payload, current_frame)
+        sample = self._camera_pose_sample(cam, frame_pos=target_frame_pos)
+        if sample is None:
             return False
-        if prev_keyed_frame >= 0 and current_frame > (prev_keyed_frame + 1):
-            frame_gap = int(current_frame - prev_keyed_frame - 1)
-            if self._record_bake_every_frame:
-                for missed_frame in range(prev_keyed_frame + 1, current_frame):
-                    self._insert_camera_record_keyframes(doc, cam, frame=int(missed_frame))
-            else:
-                self._record_playback_frame_gap_total += frame_gap
-                _log.warning(
-                    "camera_record frame gap: prev=%s curr=%s missing=%s total_missing=%s",
-                    prev_keyed_frame,
-                    current_frame,
-                    frame_gap,
-                    int(self._record_playback_frame_gap_total),
-                )
-
-        keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(current_frame))
-        if keyed:
-            self._record_last_keyed_frame = int(current_frame)
-            self._record_next_frame = int(current_frame) + 1
-            self._record_last_keyframe_ts = time.monotonic()
-            self._record_last_keyed_pose_sig = self._camera_pose_signature(cam)
+        if (
+            float(target_frame_pos) <= (float(self._record_last_keyed_frame) + 1e-6)
+            and int(current_frame) <= int(self._record_last_keyed_frame)
+        ):
+            return False
+        if float(target_frame_pos) > (float(self._record_last_keyed_frame) + 1e-6):
+            self._store_record_pose_sample(float(target_frame_pos), sample)
+        keyed = self._flush_record_playback_samples(doc, cam, up_to_frame=int(current_frame))
         self._finish_camera_recording_if_at_end(doc, int(current_frame))
         return keyed
 
@@ -1688,7 +1853,7 @@ class C4DActions:
                     new_mg.v3 = final_rot.v3
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
-                    self._record_live_playback_frame(doc, cam)
+                    self._record_live_playback_frame(doc, cam, current_payload)
                     with self._ar_state_lock:
                         self._ar_cam_pos = c4d.Vector(new_off)
                         self._filtered_rotation = final_rot
@@ -1707,13 +1872,17 @@ class C4DActions:
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
-            self._record_live_playback_frame(doc, cam)
+            self._record_live_playback_frame(doc, cam, current_payload)
             self._invalidate_orbit()
             self._refresh_camera_view_after_control()
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_motion (simple)")
+
+        if self._timeline_recording and self._timeline_playing:
+            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+            return ActionResult(True, "Queued cam_motion")
 
         # Coalesce cam_motion: keep only the latest rotation payload but
         # SUM deltaTranslation across all messages so no movement is lost.
@@ -2182,7 +2351,7 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-                self._record_live_playback_frame(doc, cam)
+                self._record_live_playback_frame(doc, cam, current_payload)
                 self._refresh_camera_view_after_control()
 
                 # Update stored orbit state
@@ -2273,7 +2442,7 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
-                self._record_live_playback_frame(doc, cam)
+                self._record_live_playback_frame(doc, cam, current_payload)
                 self._refresh_camera_view_after_control()
 
                 self._orbit_rot = rot
@@ -2284,6 +2453,10 @@ class C4DActions:
                 self._tick_camera_recording(doc, include_playback=False)
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
+
+        if self._timeline_recording and self._timeline_playing:
+            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+            return ActionResult(True, "Queued cam_fps")
 
         if self._coalesce_camera_controls:
             self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
@@ -2506,12 +2679,20 @@ class C4DActions:
                             start_frame = int(doc.GetTime().GetFrame(start_fps))
                         except Exception:
                             start_frame = 0
-                        keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(start_frame))
+                        start_sample = self._camera_pose_sample(cam, frame_pos=float(start_frame))
+                        keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(start_frame), sample=start_sample)
                         if keyed:
                             self._record_last_keyed_frame = int(start_frame)
                             self._record_next_frame = int(start_frame) + 1
                             self._record_last_keyframe_ts = time.monotonic()
-                            self._record_last_keyed_pose_sig = self._camera_pose_signature(cam)
+                            self._record_last_keyed_pose_sig = start_sample.pose_sig if start_sample is not None else None
+                            self._record_last_pose_sample = start_sample
+                        self._record_start_frame = int(start_frame)
+                        self._record_playback_start_epoch_ns = max(
+                            0,
+                            self._safe_int(payload.get("__omniscient_recv_epoch_ns"), 0),
+                            int(time.time_ns()),
+                        )
                     self._set_timeline_playback(doc, True)
                     self.queue_recording_tick()
                     self._sync_draw_views(c4d, animate=True)

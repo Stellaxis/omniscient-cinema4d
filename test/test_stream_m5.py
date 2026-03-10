@@ -1898,6 +1898,132 @@ class ViewportModeTests(unittest.TestCase):
             for frame in (1, 2, 3):
                 self.assertIn(frame, track.GetCurve().values)
 
+    def test_live_playback_recording_uses_distinct_control_samples_for_backfilled_frames(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._record_bake_every_frame = True
+        actions._record_last_keyed_frame = 10
+        actions._record_next_frame = 11
+        actions._record_start_frame = 10
+        actions._record_playback_start_epoch_ns = 1_000_000_000
+        actions._record_last_pose_sample = actions._build_camera_pose_sample(
+            frame_pos=10.0,
+            position=(10.0, 0.0, 0.0),
+            rotation=(0.10, 0.0, 0.0),
+        )
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            doc._current_frame = 11
+            cam.SetMg(
+                self._FakeMatrix(
+                    off=self._FakeVector(11.0, 0.0, 0.0),
+                    hpb=self._FakeVector(0.11, 0.0, 0.0),
+                    label="frame11",
+                )
+            )
+            self.assertTrue(
+                actions._record_live_playback_frame(
+                    doc,
+                    cam,
+                    {"__omniscient_recv_epoch_ns": 1_033_333_334},
+                )
+            )
+            doc._current_frame = 12
+            cam.SetMg(
+                self._FakeMatrix(
+                    off=self._FakeVector(12.0, 0.0, 0.0),
+                    hpb=self._FakeVector(0.12, 0.0, 0.0),
+                    label="frame12",
+                )
+            )
+            self.assertTrue(
+                actions._record_live_playback_frame(
+                    doc,
+                    cam,
+                    {"__omniscient_recv_epoch_ns": 1_066_666_667},
+                )
+            )
+            doc._current_frame = 13
+            cam.SetMg(
+                self._FakeMatrix(
+                    off=self._FakeVector(13.0, 0.0, 0.0),
+                    hpb=self._FakeVector(0.13, 0.0, 0.0),
+                    label="frame13",
+                )
+            )
+            self.assertTrue(
+                actions._record_live_playback_frame(
+                    doc,
+                    cam,
+                    {"__omniscient_recv_epoch_ns": 1_100_000_000},
+                )
+            )
+
+        pos_x_track_id = fake_c4d.DescID(
+            fake_c4d.DescLevel(fake_c4d.ID_BASEOBJECT_POSITION, fake_c4d.DTYPE_VECTOR, 0),
+            fake_c4d.DescLevel(1000, fake_c4d.DTYPE_REAL, 0),
+        )
+        rot_x_track_id = fake_c4d.DescID(
+            fake_c4d.DescLevel(fake_c4d.ID_BASEOBJECT_ROTATION, fake_c4d.DTYPE_VECTOR, 0),
+            fake_c4d.DescLevel(1000, fake_c4d.DTYPE_REAL, 0),
+        )
+        self.assertEqual(cam.tracks[pos_x_track_id].GetCurve().values[11], 11.0)
+        self.assertEqual(cam.tracks[pos_x_track_id].GetCurve().values[12], 12.0)
+        self.assertEqual(cam.tracks[pos_x_track_id].GetCurve().values[13], 13.0)
+        self.assertAlmostEqual(cam.tracks[rot_x_track_id].GetCurve().values[11], 0.11)
+        self.assertAlmostEqual(cam.tracks[rot_x_track_id].GetCurve().values[12], 0.12)
+        self.assertAlmostEqual(cam.tracks[rot_x_track_id].GetCurve().values[13], 0.13)
+
+    def test_live_playback_recording_buffers_future_timed_sample_until_timeline_reaches_frame(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        doc._current_frame = 11
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+        actions._record_bake_every_frame = True
+        actions._record_last_keyed_frame = 10
+        actions._record_next_frame = 11
+        actions._record_start_frame = 10
+        actions._record_playback_start_epoch_ns = 1_000_000_000
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            cam.SetMg(
+                self._FakeMatrix(
+                    off=self._FakeVector(12.0, 0.0, 0.0),
+                    hpb=self._FakeVector(0.12, 0.0, 0.0),
+                    label="future_frame12",
+                )
+            )
+            self.assertTrue(
+                actions._record_live_playback_frame(
+                    doc,
+                    cam,
+                    {"__omniscient_recv_epoch_ns": 1_066_666_667},
+                )
+            )
+
+            pos_x_track_id = fake_c4d.DescID(
+                fake_c4d.DescLevel(fake_c4d.ID_BASEOBJECT_POSITION, fake_c4d.DTYPE_VECTOR, 0),
+                fake_c4d.DescLevel(1000, fake_c4d.DTYPE_REAL, 0),
+            )
+            self.assertIn(11, cam.tracks[pos_x_track_id].GetCurve().values)
+            self.assertNotIn(12, cam.tracks[pos_x_track_id].GetCurve().values)
+
+            doc._current_frame = 12
+            self.assertTrue(actions._tick_camera_recording(doc, include_playback=True))
+
+        self.assertEqual(cam.tracks[pos_x_track_id].GetCurve().values[12], 12.0)
+
     def test_live_playback_recording_stops_at_timeline_end(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())
         fake_c4d = self._FakeC4D()
@@ -1951,6 +2077,32 @@ class ViewportModeTests(unittest.TestCase):
 
         self.assertFalse(keyed)
         self.assertEqual(cam.tracks, {})
+
+    def test_cam_motion_does_not_coalesce_during_recording_playback(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+
+        first = actions._handle_cam_motion({"type": "cam_motion", "viewMatrix": {"col0": [1, 0, 0, 0]}})
+        second = actions._handle_cam_motion({"type": "cam_motion", "viewMatrix": {"col0": [2, 0, 0, 0]}})
+
+        self.assertTrue(first.success)
+        self.assertTrue(second.success)
+        self.assertEqual(queue.size(), 2)
+
+    def test_cam_fps_does_not_coalesce_during_recording_playback(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._timeline_recording = True
+        actions._timeline_playing = True
+
+        first = actions._handle_cam_fps({"type": "cam_fps", "move": [0, 0, 0], "look": [0, 0]})
+        second = actions._handle_cam_fps({"type": "cam_fps", "move": [0, 0, 0], "look": [1, 0]})
+
+        self.assertTrue(first.success)
+        self.assertTrue(second.success)
+        self.assertEqual(queue.size(), 2)
 
     def test_recording_playback_control_disables_camera_track_animation(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())
