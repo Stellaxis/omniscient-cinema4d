@@ -2,6 +2,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -198,6 +199,35 @@ class NativeBoundaryTests(unittest.TestCase):
         self.assertEqual(frame.metadata.get("colorReuseReason"), "native_cached_only_not_ready")
         self.assertFalse(capture._worker_native_unavailable)
         self.assertEqual(capture._worker_native_not_ready_streak, 1)
+
+    def test_native_not_ready_suspends_follow_up_capture_attempts(self):
+        capture = ViewportCapture()
+        calls = []
+
+        class _Boundary:
+            def is_enabled(self):
+                return True
+
+            def last_capture_rc(self):
+                return -11
+
+            def last_error(self):
+                return "native boundary is not ready"
+
+            def snapshot(self):
+                return {"enabled": True}
+
+        capture._native_boundary = _Boundary()
+        capture._call_native_capture = lambda *_args: calls.append("capture") or None
+        capture._native_not_ready_suspend_ms = 100
+
+        self.assertIsNone(capture._capture_rgba_native(1, 1))
+        self.assertEqual(calls, ["capture"])
+        self.assertEqual(capture.stats.native_frames_failed, 0)
+        self.assertGreater(capture._native_capture_suspended_until_mono, time.monotonic())
+
+        capture._capture_rgba_native(1, 1)
+        self.assertEqual(calls, ["capture"])
 
     def test_worker_native_cached_only_falls_back_to_main_thread_on_stale_identical_frames(self):
         capture = ViewportCapture()
@@ -1771,6 +1801,134 @@ class ViewportModeTests(unittest.TestCase):
         self.assertEqual(points, [self._FakeVector(100.0, 200.0, -300.0), self._FakeVector(400.0, 500.0, -600.0)])
         self.assertEqual(polygons, [(0, 1, 1)])
         self.assertEqual(anchor_pos, self._FakeVector(10.0, 20.0, 30.0))
+        self.assertEqual(fake_c4d.draw_views_calls, [])
+
+    def test_scan_delta_messages_are_coalesced_before_apply(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        applied = []
+        actions._apply_scan_payload = lambda payload: applied.append(payload) or ActionResult(True, "ok")
+
+        result = actions.dispatch(
+            "scan",
+            {
+                "type": "scan",
+                "scanAnchorId": 9,
+                "isDelta": True,
+                "scans": [
+                    {
+                        "anchorID": "anchor-1",
+                        "vertices": [[1.0, 2.0, 3.0, 1.0]],
+                        "faces": [0, 0, 0],
+                    }
+                ],
+            },
+        )
+        self.assertTrue(result.success)
+        result = actions.dispatch(
+            "scan",
+            {
+                "type": "scan",
+                "scanAnchorId": 9,
+                "isDelta": True,
+                "removedAnchorIDs": ["anchor-3"],
+                "scans": [
+                    {
+                        "anchorID": "anchor-1",
+                        "vertices": [[4.0, 5.0, 6.0, 1.0]],
+                        "faces": [0, 0, 0],
+                    },
+                    {
+                        "anchorID": "anchor-2",
+                        "vertices": [[7.0, 8.0, 9.0, 1.0]],
+                        "faces": [0, 0, 0],
+                    },
+                ],
+            },
+        )
+        self.assertTrue(result.success)
+        self.assertEqual(queue.size(), 1)
+
+        queue.drain()
+
+        self.assertEqual(len(applied), 1)
+        payload = applied[0]
+        self.assertTrue(payload.get("isDelta"))
+        self.assertEqual(payload.get("scanAnchorId"), 9)
+        self.assertEqual(set(payload.get("removedAnchorIDs") or []), {"anchor-3"})
+        scans_by_anchor = {scan.get("anchorID"): scan for scan in (payload.get("scans") or [])}
+        self.assertEqual(set(scans_by_anchor), {"anchor-1", "anchor-2"})
+        self.assertEqual(scans_by_anchor["anchor-1"]["vertices"], [[4.0, 5.0, 6.0, 1.0]])
+
+    def test_scan_delta_batches_are_split_by_anchor_budget(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._scan_max_upserts_per_apply = 1
+        applied = []
+        actions._apply_scan_payload = lambda payload: applied.append(payload) or ActionResult(True, "ok")
+
+        result = actions.dispatch(
+            "scan",
+            {
+                "type": "scan",
+                "scanAnchorId": 11,
+                "isDelta": True,
+                "scans": [
+                    {"anchorID": "anchor-1", "vertices": [[1.0, 1.0, 1.0, 1.0]], "faces": [0, 0, 0]},
+                    {"anchorID": "anchor-2", "vertices": [[2.0, 2.0, 2.0, 1.0]], "faces": [0, 0, 0]},
+                ],
+            },
+        )
+        self.assertTrue(result.success)
+
+        queue.drain(max_items=1)
+        self.assertEqual(len(applied), 1)
+        self.assertTrue(queue.has_items())
+
+        queue.drain(max_items=1)
+        self.assertEqual(len(applied), 2)
+        self.assertFalse(queue.has_items())
+        seen = [payload["scans"][0]["anchorID"] for payload in applied]
+        self.assertEqual(seen, ["anchor-1", "anchor-2"])
+
+    def test_scan_delta_batches_are_split_by_triangle_budget(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        actions._scan_max_upserts_per_apply = 4
+        actions._scan_max_tris_per_apply = 2
+        applied = []
+        actions._apply_scan_payload = lambda payload: applied.append(payload) or ActionResult(True, "ok")
+
+        result = actions.dispatch(
+            "scan",
+            {
+                "type": "scan",
+                "scanAnchorId": 12,
+                "isDelta": True,
+                "scans": [
+                    {"anchorID": "anchor-1", "vertices": [[1.0, 1.0, 1.0, 1.0]], "faces": [0, 0, 0]},
+                    {"anchorID": "anchor-2", "vertices": [[2.0, 2.0, 2.0, 1.0]], "faces": [0, 0, 0]},
+                    {"anchorID": "anchor-3", "vertices": [[3.0, 3.0, 3.0, 1.0]], "faces": [0, 0, 0]},
+                ],
+            },
+        )
+        self.assertTrue(result.success)
+
+        queue.drain(max_items=1)
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(
+            [scan["anchorID"] for scan in applied[0]["scans"]],
+            ["anchor-1", "anchor-2"],
+        )
+        self.assertTrue(queue.has_items())
+
+        queue.drain(max_items=1)
+        self.assertEqual(len(applied), 2)
+        self.assertEqual(
+            [scan["anchorID"] for scan in applied[1]["scans"]],
+            ["anchor-3"],
+        )
+        self.assertFalse(queue.has_items())
 
     def test_camera_record_start_autoplays_and_creates_scene_camera(self):
         events = []

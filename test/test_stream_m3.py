@@ -135,6 +135,36 @@ class RuntimeDefaultsTests(unittest.TestCase):
         finally:
             runtime.shutdown()
 
+    def test_publish_state_suppresses_unchanged_timeline_state_bursts(self):
+        runtime = StreamRuntime()
+        try:
+            sent = []
+            runtime.state_publisher.register_sink(lambda message: sent.append(message))
+            runtime._timeline_unchanged_publish_interval_s = 60.0
+
+            payload = {
+                "frame": 0,
+                "start": 0,
+                "end": 100,
+                "fps": 30,
+                "playing": False,
+                "recording": False,
+                "focal_length": 24.0,
+                "mode": "camera",
+                "latency_telemetry_enabled": False,
+                "ts": 1.0,
+            }
+            runtime._publish_state("timeline_state", payload)
+            runtime._publish_state("timeline_state", dict(payload, ts=2.0))
+            runtime._publish_state("timeline_state", dict(payload, frame=1, ts=3.0))
+
+            timeline_messages = [message for message in sent if message.get("type") == "timeline_state"]
+            self.assertEqual(len(timeline_messages), 2)
+            self.assertEqual(timeline_messages[0]["frame"], 0)
+            self.assertEqual(timeline_messages[1]["frame"], 1)
+        finally:
+            runtime.shutdown()
+
     def test_drops_live_control_messages_while_paused(self):
         runtime = StreamRuntime()
         try:

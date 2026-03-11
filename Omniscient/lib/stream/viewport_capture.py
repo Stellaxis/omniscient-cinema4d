@@ -186,7 +186,7 @@ class ViewportCapture:
         self._last_auto_downscale_ts = 0.0
         self._last_error: Optional[str] = None
         self._stats = ViewportCaptureStats()
-        self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 30, minimum=1)
+        self._capture_heartbeat_interval = _env_int("OMNISCIENT_C4D_CAPTURE_HEARTBEAT_INTERVAL", 120, minimum=1)
         self._capture_heartbeat_last = 0
         self._latest_control_trace: Optional[Dict[str, int]] = None
         self._latest_control_trace_expires_mono = 0.0
@@ -241,6 +241,11 @@ class ViewportCapture:
         self._native_stale_redraw_streak = _env_int("OMNISCIENT_C4D_NATIVE_STALE_REDRAW_STREAK", 4, minimum=0)
         self._native_stale_redraw_cooldown_s = _env_float(
             "OMNISCIENT_C4D_NATIVE_STALE_REDRAW_COOLDOWN", 0.75, minimum=0.0
+        )
+        self._native_not_ready_suspend_ms = _env_int(
+            "OMNISCIENT_C4D_NATIVE_NOT_READY_SUSPEND_MS",
+            100,
+            minimum=0,
         )
         self._native_last_stale_redraw_ts = 0.0
         self._native_stale_redraw_attempts = 0
@@ -565,6 +570,7 @@ class ViewportCapture:
                 "native_disable_after_failures": int(self._native_disable_after_failures),
                 "native_stale_redraw_streak": int(self._native_stale_redraw_streak),
                 "native_stale_redraw_cooldown_s": float(self._native_stale_redraw_cooldown_s),
+                "native_not_ready_suspend_ms": int(self._native_not_ready_suspend_ms),
                 "native_stale_redraw_attempts": int(self._native_stale_redraw_attempts),
                 "native_stale_redraw_successes": int(self._native_stale_redraw_successes),
                 "native_stale_redraw_nochange": int(self._native_stale_redraw_nochange),
@@ -711,7 +717,10 @@ class ViewportCapture:
         native_last_rc = native_last_rc_fn() if callable(native_last_rc_fn) else None
         if rgba_top_down is not None:
             self._last_color_source = "native"
-        elif native_last_rc == NATIVE_CAPTURE_NOT_READY:
+        elif (
+            native_last_rc == NATIVE_CAPTURE_NOT_READY
+            or time.monotonic() < float(self._native_capture_suspended_until_mono)
+        ):
             reused = self._build_reused_frame(
                 c4d_module=c4d,
                 doc=doc,
@@ -915,14 +924,19 @@ class ViewportCapture:
         if rgba_top_down is None:
             if self._native_boundary.last_capture_rc() == NATIVE_CAPTURE_NOT_READY:
                 suspended = time.monotonic() < float(self._native_capture_suspended_until_mono)
-                if suspended:
-                    return None
-                self._worker_native_not_ready_streak += 1
-                if (
+                has_last_good = bool(
                     self._last_good_rgba
                     and self._last_good_width == width
                     and self._last_good_height == height
-                ):
+                )
+                if suspended and not has_last_good:
+                    return None
+                if suspended:
+                    if self._worker_native_not_ready_streak == 0:
+                        self._worker_native_not_ready_streak = 1
+                else:
+                    self._worker_native_not_ready_streak += 1
+                if has_last_good:
                     if self._worker_native_not_ready_streak == 1:
                         logger.info(
                             "Worker native cached capture hit transient rc=-11; reusing last good frame."
@@ -1644,6 +1658,8 @@ class ViewportCapture:
             return None
         if not self._native_boundary.is_enabled():
             return None
+        if time.monotonic() < float(self._native_capture_suspended_until_mono):
+            return None
 
         # Experimental offscreen BaseDraw capture — arbitrary resolution, overlay-free.
         if self._offscreen_capture:
@@ -1662,6 +1678,13 @@ class ViewportCapture:
         if rgba is None:
             last_rc = self._native_boundary.last_capture_rc()
             last_err = self._native_boundary.last_error() or ""
+            if last_rc == NATIVE_CAPTURE_NOT_READY:
+                suspend_s = max(0.0, float(self._native_not_ready_suspend_ms) / 1000.0)
+                if suspend_s > 0.0:
+                    self._native_capture_suspended_until_mono = max(
+                        float(self._native_capture_suspended_until_mono),
+                        time.monotonic() + suspend_s,
+                    )
 
             now = time.monotonic()
             should_retry = (
@@ -1681,7 +1704,8 @@ class ViewportCapture:
                         last_err = self._native_boundary.last_error() or ""
 
         if rgba is None:
-            self._stats.native_frames_failed += 1
+            if last_rc != NATIVE_CAPTURE_NOT_READY:
+                self._stats.native_frames_failed += 1
             self._mark_native_failure(last_rc, last_err)
             if last_rc == NATIVE_CAPTURE_ENOSYS:
                 self._native_capture_disabled = True
@@ -1693,7 +1717,13 @@ class ViewportCapture:
             signature = "{0}|{1}".format(last_rc, last_err)
             if signature != self._native_last_failure_signature:
                 self._native_last_failure_signature = signature
-                if self._renderdocument_fallback:
+                if last_rc == NATIVE_CAPTURE_NOT_READY:
+                    logger.info(
+                        "Native boundary capture temporarily not ready (rc=%s, err=%s); reusing last good frame when available.",
+                        last_rc,
+                        last_err or "none",
+                    )
+                elif self._renderdocument_fallback:
                     logger.warning(
                         "Native boundary capture failed (rc=%s, err=%s); using RenderDocument fallback.",
                         last_rc,
@@ -1918,8 +1948,8 @@ class ViewportCapture:
         )
 
     def _mark_native_failure(self, rc: Optional[int], err: str) -> None:
-        if rc == NATIVE_CAPTURE_BLACK_FRAME:
-            # Black-frame returns can be intermittent while a viewport is warming up.
+        if rc in (NATIVE_CAPTURE_BLACK_FRAME, NATIVE_CAPTURE_NOT_READY):
+            # Black-frame and not-ready returns can be intermittent while a viewport is warming up.
             # Keep native capture active and avoid pinning the session to RenderDocument.
             self._native_consecutive_failures = 0
             return

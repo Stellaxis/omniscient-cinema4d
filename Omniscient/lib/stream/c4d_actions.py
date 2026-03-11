@@ -194,6 +194,36 @@ class C4DActions:
         self._saved_overlay_state: Optional[Dict[int, Any]] = None
         self._scan_anchor_positions: Dict[int, Tuple[float, float, float]] = {}
         self._scan_active_anchor_id: Optional[int] = None
+        self._scan_lock = threading.Lock()
+        self._pending_full_scan_payload: Optional[Dict[str, Any]] = None
+        self._pending_scan_upserts_by_anchor: Dict[str, Dict[str, Any]] = {}
+        self._pending_scan_removed_anchor_ids: set[str] = set()
+        self._pending_scan_anchor_id: Optional[int] = None
+        self._scan_apply_enqueued = False
+        self._scan_sync_redraw = str(
+            os.environ.get("OMNISCIENT_C4D_SCAN_SYNC_REDRAW", "0")
+        ).strip().lower() in ("1", "true", "yes", "on")
+        try:
+            self._scan_apply_slow_ms = max(
+                0.0,
+                float(os.environ.get("OMNISCIENT_C4D_SCAN_APPLY_SLOW_MS", "20.0")),
+            )
+        except (TypeError, ValueError):
+            self._scan_apply_slow_ms = 20.0
+        try:
+            self._scan_max_upserts_per_apply = max(
+                1,
+                int(os.environ.get("OMNISCIENT_C4D_SCAN_MAX_UPSERTS_PER_APPLY", "4")),
+            )
+        except (TypeError, ValueError):
+            self._scan_max_upserts_per_apply = 4
+        try:
+            self._scan_max_tris_per_apply = max(
+                0,
+                int(os.environ.get("OMNISCIENT_C4D_SCAN_MAX_TRIS_PER_APPLY", "20000")),
+            )
+        except (TypeError, ValueError):
+            self._scan_max_tris_per_apply = 20000
 
     # -- Streaming-mode viewport overlay suppression ---------------------------
 
@@ -746,6 +776,7 @@ class C4DActions:
         return True
 
     def _apply_scan_payload(self, payload: Dict[str, Any]) -> ActionResult:
+        started = time.perf_counter()
         if c4d is None:
             return ActionResult(False, "c4d module unavailable")
         doc = self._active_doc()
@@ -771,8 +802,7 @@ class C4DActions:
 
         if not is_delta and not scans:
             self._clear_scan_objects(doc)
-            self._sync_draw_views(c4d)
-            self._request_redraw()
+            self._finalize_scan_redraw()
             return ActionResult(True, "Cleared scan meshes")
 
         anchor_pos = self._scan_anchor_vector(
@@ -822,8 +852,18 @@ class C4DActions:
                 if anchor_id not in updated_anchor_ids:
                     self._remove_scan_object(doc, anchor_id)
 
-        self._sync_draw_views(c4d)
-        self._request_redraw()
+        self._finalize_scan_redraw()
+        elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        if elapsed_ms >= float(self._scan_apply_slow_ms):
+            total_tris = int(sum(len((scan.get("faces") or [])) // 3 for scan in scans if isinstance(scan, dict)))
+            _log.info(
+                "Slow scan apply: %.1fms anchors=%d removed=%d tris=%d sync_redraw=%s",
+                elapsed_ms,
+                int(len(updated_anchor_ids)),
+                int(len(removed_anchor_ids)),
+                total_tris,
+                bool(self._scan_sync_redraw),
+            )
         return ActionResult(
             True,
             "Applied scan payload",
@@ -980,6 +1020,13 @@ class C4DActions:
     def request_redraw(self) -> None:
         self._request_redraw()
 
+    def _finalize_scan_redraw(self) -> None:
+        if c4d is None:
+            return
+        if self._scan_sync_redraw:
+            self._sync_draw_views(c4d)
+        self._request_redraw()
+
     @staticmethod
     def _sync_draw_views(c4d_mod, animate: bool = False) -> None:
         """Synchronous viewport redraw so the next capture tick sees the update.
@@ -1042,6 +1089,103 @@ class C4DActions:
 
         self.action_queue.submit(_drain_latest)
 
+    def _submit_scan_action(self, payload: Dict[str, Any]) -> None:
+        payload_copy = dict(payload or {})
+        scans = payload_copy.get("scans")
+        if not isinstance(scans, list):
+            scans = []
+        removed_anchor_ids = payload_copy.get("removedAnchorIDs")
+        if not isinstance(removed_anchor_ids, list):
+            removed_anchor_ids = []
+        try:
+            raw_scan_anchor_id = payload_copy.get("scanAnchorId")
+            scan_anchor_id = int(raw_scan_anchor_id) if raw_scan_anchor_id is not None else None
+        except Exception:
+            scan_anchor_id = None
+        is_delta = self._parse_bool(payload_copy.get("isDelta", False), False)
+
+        with self._scan_lock:
+            if scan_anchor_id is not None:
+                self._pending_scan_anchor_id = int(scan_anchor_id)
+            if not is_delta:
+                self._pending_full_scan_payload = payload_copy
+                self._pending_scan_upserts_by_anchor.clear()
+                self._pending_scan_removed_anchor_ids.clear()
+            else:
+                for raw_anchor_id in removed_anchor_ids:
+                    if raw_anchor_id is None:
+                        continue
+                    anchor_id = str(raw_anchor_id)
+                    self._pending_scan_removed_anchor_ids.add(anchor_id)
+                    self._pending_scan_upserts_by_anchor.pop(anchor_id, None)
+                for scan in scans:
+                    if not isinstance(scan, dict):
+                        continue
+                    anchor_id = str(scan.get("anchorID") or "_no_id_")
+                    self._pending_scan_removed_anchor_ids.discard(anchor_id)
+                    self._pending_scan_upserts_by_anchor[anchor_id] = dict(scan)
+            if self._scan_apply_enqueued:
+                return
+            self._scan_apply_enqueued = True
+
+        def _drain_pending_scan() -> ActionResult:
+            with self._scan_lock:
+                payload_to_apply: Optional[Dict[str, Any]] = None
+                if self._pending_full_scan_payload is not None:
+                    payload_to_apply = dict(self._pending_full_scan_payload)
+                    self._pending_full_scan_payload = None
+                else:
+                    upsert_items = []
+                    total_tris = 0
+                    for anchor_id, scan in list(self._pending_scan_upserts_by_anchor.items()):
+                        if len(upsert_items) >= int(self._scan_max_upserts_per_apply):
+                            break
+                        scan_tris = 0
+                        if isinstance(scan, dict):
+                            raw_faces = scan.get("faces")
+                            if isinstance(raw_faces, list):
+                                scan_tris = max(0, len(raw_faces) // 3)
+                        if (
+                            upsert_items
+                            and int(self._scan_max_tris_per_apply) > 0
+                            and (total_tris + scan_tris) > int(self._scan_max_tris_per_apply)
+                        ):
+                            break
+                        upsert_items.append((anchor_id, scan))
+                        total_tris += scan_tris
+                    removed = list(self._pending_scan_removed_anchor_ids)
+                    for anchor_id, _scan in upsert_items:
+                        self._pending_scan_upserts_by_anchor.pop(anchor_id, None)
+                    self._pending_scan_removed_anchor_ids.clear()
+                    if upsert_items or removed:
+                        payload_to_apply = {
+                            "type": "scan",
+                            "scanAnchorId": self._pending_scan_anchor_id,
+                            "isDelta": True,
+                            "removedAnchorIDs": removed,
+                            "scans": [dict(scan) for _anchor_id, scan in upsert_items],
+                        }
+                self._scan_apply_enqueued = False
+
+            if payload_to_apply is None:
+                return ActionResult(True, "No pending scan updates")
+
+            result = self._apply_scan_payload(payload_to_apply)
+
+            with self._scan_lock:
+                should_resubmit = (
+                    self._pending_full_scan_payload is not None
+                    or bool(self._pending_scan_upserts_by_anchor)
+                    or bool(self._pending_scan_removed_anchor_ids)
+                ) and not self._scan_apply_enqueued
+                if should_resubmit:
+                    self._scan_apply_enqueued = True
+            if should_resubmit:
+                self.action_queue.submit(_drain_pending_scan)
+            return result
+
+        self.action_queue.submit(_drain_pending_scan)
+
     def flush_redraw(self) -> bool:
         """Issue at most one EventAdd call for all actions applied in this cycle."""
         if not self._eventadd_redraw_enabled:
@@ -1085,6 +1229,12 @@ class C4DActions:
         with self._coalesced_lock:
             self._coalesced_payloads.clear()
             self._coalesced_enqueued.clear()
+        with self._scan_lock:
+            self._pending_full_scan_payload = None
+            self._pending_scan_upserts_by_anchor.clear()
+            self._pending_scan_removed_anchor_ids.clear()
+            self._pending_scan_anchor_id = None
+            self._scan_apply_enqueued = False
         with self._ar_state_lock:
             self._ar_prev_current_yaw = None
             self._ar_unwrapped_yaw_delta = 0.0
@@ -2927,12 +3077,8 @@ class C4DActions:
 
     def _handle_scan(self, payload: Dict[str, Any]) -> ActionResult:
         payload_copy = dict(payload or {})
-
-        def _apply() -> ActionResult:
-            return self._apply_scan_payload(payload_copy)
-
-        self.action_queue.submit(_apply)
-        return ActionResult(True, "Queued scan")
+        self._submit_scan_action(payload_copy)
+        return ActionResult(True, "Queued scan (coalesced)")
 
     def _handle_config(self, payload: Dict[str, Any]) -> ActionResult:
         return ActionResult(True, "Accepted config")

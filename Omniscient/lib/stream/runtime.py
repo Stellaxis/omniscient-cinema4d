@@ -176,6 +176,8 @@ class StreamRuntime:
         self._last_receiver_latency_resync_ts = 0.0
         self._last_adaptive_capture_log_ts = 0.0
         self._timeline_state_send_count = 0
+        self._last_timeline_state_signature: Optional[str] = None
+        self._last_timeline_state_publish_ts = 0.0
         self._last_native_perf_log_ts = 0.0
         self._last_native_perf_copy_bytes = 0
         self._last_mainthread_perf_log_ts = 0.0
@@ -372,6 +374,13 @@ class StreamRuntime:
         except (TypeError, ValueError):
             recording_interval = 0.25
         self._recording_timeline_snapshot_interval_s = max(0.1, recording_interval)
+        try:
+            unchanged_publish_interval = float(
+                os.environ.get("OMNISCIENT_C4D_TIMELINE_UNCHANGED_PUBLISH_INTERVAL", "1.0")
+            )
+        except (TypeError, ValueError):
+            unchanged_publish_interval = 1.0
+        self._timeline_unchanged_publish_interval_s = max(0.0, unchanged_publish_interval)
 
         self.pairing_info: Optional[PairingInfo] = None
 
@@ -1152,6 +1161,21 @@ class StreamRuntime:
                 logger.exception("Failed updating viewport control trace")
             return
         if msg_type == "timeline_state":
+            stable_payload = {key: value for key, value in payload.items() if key != "ts"}
+            try:
+                signature = json.dumps(stable_payload, sort_keys=True, separators=(",", ":"))
+            except Exception:
+                signature = repr(sorted(stable_payload.items()))
+            now = time.monotonic()
+            unchanged_interval_s = float(self._timeline_unchanged_publish_interval_s)
+            if (
+                signature == self._last_timeline_state_signature
+                and unchanged_interval_s > 0.0
+                and (now - self._last_timeline_state_publish_ts) < unchanged_interval_s
+            ):
+                return
+            self._last_timeline_state_signature = signature
+            self._last_timeline_state_publish_ts = now
             self._timeline_state_send_count += 1
             telemetry_enabled = bool(
                 payload.get("latency_telemetry_enabled", payload.get("latencyTelemetryEnabled", False))
