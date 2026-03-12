@@ -1759,6 +1759,25 @@ class ViewportModeTests(unittest.TestCase):
         self.assertEqual(actions._scan_active_anchor_id, 3)
         self.assertEqual(actions._scan_anchor_positions[3], (4.0, 5.0, 6.0))
 
+    def test_scan_anchor_start_uses_omniscient_camera_even_in_viewport_mode(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        doc.base_draw.scene_camera = None
+        doc.editor_camera.SetMg(self._FakeMatrix(off=self._FakeVector(1.0, 2.0, 3.0)))
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(self._FakeMatrix(off=self._FakeVector(40.0, 50.0, 60.0)))
+        doc.InsertObject(cam)
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("scan_anchor_start", {"type": "scan_anchor_start", "scanAnchorId": 9})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertEqual(actions._scan_active_anchor_id, 9)
+        self.assertEqual(actions._scan_anchor_positions[9], (40.0, 50.0, 60.0))
+
     def test_scan_payload_converts_vertices_and_uses_anchor_position(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
@@ -1802,6 +1821,45 @@ class ViewportModeTests(unittest.TestCase):
         self.assertEqual(polygons, [(0, 1, 1)])
         self.assertEqual(anchor_pos, self._FakeVector(10.0, 20.0, 30.0))
         self.assertEqual(fake_c4d.draw_views_calls, [])
+
+    def test_cam_motion_updates_omniscient_camera_without_switching_viewport_mode(self):
+        class _InvertibleMatrix(self._FakeMatrix):
+            def __invert__(self):
+                return self
+
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        doc.base_draw.scene_camera = None
+        doc.editor_camera.SetMg(self._FakeMatrix(off=self._FakeVector(1.0, 2.0, 3.0)))
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam.SetMg(self._FakeMatrix(off=self._FakeVector(4.0, 5.0, 6.0)))
+        doc.InsertObject(cam)
+
+        actions._matrix_from_simd_dict = lambda _payload: _InvertibleMatrix(
+            off=self._FakeVector(7.0, 8.0, 9.0),
+            hpb=self._FakeVector(0.1, 0.2, 0.3),
+            label="cam_motion",
+        )
+        actions._ios_rot_to_c4d = lambda _matrix: self._FakeMatrix(
+            off=self._FakeVector(0.0, 0.0, 0.0),
+            hpb=self._FakeVector(0.1, 0.2, 0.3),
+            label="c4d_world",
+        )
+        actions._record_live_playback_frame = lambda *_args, **_kwargs: False
+        actions._refresh_camera_view_after_control = lambda *args, **kwargs: None
+        actions._emit_control_trace_applied = lambda *_args, **_kwargs: None
+        actions._set_camera_anim_override = lambda *_args, **_kwargs: None
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions._handle_cam_motion({"type": "cam_motion", "viewMatrix": {"col0": [1, 0, 0, 0]}})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        self.assertEqual(cam.GetMg().off, self._FakeVector(7.0, 8.0, -9.0))
+        self.assertEqual(doc.editor_camera.GetMg().off, self._FakeVector(1.0, 2.0, 3.0))
+        self.assertIsNone(doc.base_draw.scene_camera)
 
     def test_scan_delta_messages_are_coalesced_before_apply(self):
         queue = MainThreadActionQueue()

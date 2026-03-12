@@ -625,6 +625,28 @@ class C4DActions:
         self._invalidate_camera_cache()
         return cam
 
+    def _live_control_scene_camera(self, doc) -> Optional[Any]:
+        if doc is None or c4d is None:
+            return None
+
+        scene_cam = self._find_scene_camera(doc)
+        if scene_cam is not None:
+            return scene_cam
+
+        try:
+            bd = doc.GetActiveBaseDraw() or doc.GetRenderBaseDraw()
+        except Exception:
+            bd = None
+        if bd is None:
+            return None
+
+        scene_cam = self._ensure_scene_camera(doc, bd)
+        if scene_cam is not None:
+            # When AR starts in viewport mode, seed OmniscientCamera from the
+            # current editor view so live motion begins from what the user sees.
+            self._copy_view_to_camera(doc, bd, scene_cam)
+        return scene_cam
+
     @classmethod
     def _scan_object_name(cls, anchor_id: str) -> str:
         return "{0}{1}".format(cls._SCAN_OBJECT_PREFIX, anchor_id)
@@ -649,14 +671,7 @@ class C4DActions:
     def _capture_scan_anchor_position(self, doc) -> Optional[Any]:
         if c4d is None or doc is None:
             return None
-        cam = self._find_camera(doc)
-        if cam is None:
-            try:
-                bd = doc.GetActiveBaseDraw() or doc.GetRenderBaseDraw()
-            except Exception:
-                bd = None
-            if bd is not None:
-                cam = self._ensure_scene_camera(doc, bd)
+        cam = self._live_control_scene_camera(doc)
         if cam is None:
             return None
         try:
@@ -2127,7 +2142,7 @@ class C4DActions:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
-            cam = self._find_camera(doc)
+            cam = self._live_control_scene_camera(doc)
             if not cam:
                 return ActionResult(False, "No camera found")
 
