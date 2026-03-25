@@ -385,7 +385,7 @@ class StreamRuntime:
         self.pairing_info: Optional[PairingInfo] = None
 
         helper_path = self._resolve_helper_executable()
-        logger.info("Resolved helper executable: %s", helper_path)
+        logger.debug("Resolved helper executable: %s", helper_path)
         self.control_udp_port = int(
             os.environ.get("OMNISCIENT_C4D_CONTROL_UDP_PORT", str(DEFAULT_CONTROL_UDP_PORT))
         )
@@ -1300,7 +1300,7 @@ class StreamRuntime:
             )
             payload_bytes = len(self.pairing_info.pairing_url.encode("utf-8", errors="ignore"))
             if self.pairing_info.qr_svg_path:
-                logger.info(
+                logger.debug(
                     "Pairing QR generated (session_id=%s payload_bytes=%d svg=%s)",
                     self.pairing_info.session_id,
                     payload_bytes,
