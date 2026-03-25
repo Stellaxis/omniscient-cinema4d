@@ -385,6 +385,7 @@ class StreamRuntime:
         self.pairing_info: Optional[PairingInfo] = None
 
         helper_path = self._resolve_helper_executable()
+        logger.info("Resolved helper executable: %s", helper_path)
         self.control_udp_port = int(
             os.environ.get("OMNISCIENT_C4D_CONTROL_UDP_PORT", str(DEFAULT_CONTROL_UDP_PORT))
         )
@@ -489,6 +490,9 @@ class StreamRuntime:
 
         helper_dir = discover_helper_dir()
         if helper_dir:
+            release_bin = os.path.join(helper_dir, "target", "release", "omniscient-helper")
+            if os.path.isfile(release_bin):
+                return release_bin
             launch = os.path.join(helper_dir, "scripts", "launch.sh")
             if os.path.exists(launch):
                 return launch
@@ -1254,16 +1258,29 @@ class StreamRuntime:
             )
             if not ok:
                 self._desired_running = False
-                self.diagnostics.record("error", "runtime", "Failed to start stream session")
+                error_message = str(self.session.status.last_error or "Failed to start stream session")
+                self.diagnostics.record("error", "runtime", error_message)
+                logger.error(
+                    "Failed to start stream session: %s (session_id=%s signaling_url=%s helper=%s)",
+                    error_message,
+                    resolved_session,
+                    resolved_signaling,
+                    self.helper_process.config.executable_path,
+                )
                 return False
 
             try:
                 self._start_udp_listener_locked()
-            except OSError:
+            except OSError as exc:
                 self.diagnostics.record(
                     "error",
                     "runtime",
                     "Failed to bind control UDP listener on 127.0.0.1:{0}".format(self.control_udp_port),
+                )
+                logger.error(
+                    "Failed to bind control UDP listener on 127.0.0.1:%d: %s",
+                    self.control_udp_port,
+                    exc,
                 )
                 self.session.stop_session()
                 return False
@@ -1281,6 +1298,20 @@ class StreamRuntime:
                 "Pairing URL generated",
                 {"pairing_url": self.pairing_info.pairing_url},
             )
+            payload_bytes = len(self.pairing_info.pairing_url.encode("utf-8", errors="ignore"))
+            if self.pairing_info.qr_svg_path:
+                logger.info(
+                    "Pairing QR generated (session_id=%s payload_bytes=%d svg=%s)",
+                    self.pairing_info.session_id,
+                    payload_bytes,
+                    self.pairing_info.qr_svg_path,
+                )
+            else:
+                logger.warning(
+                    "Pairing URL generated but QR SVG missing (session_id=%s payload_bytes=%d)",
+                    self.pairing_info.session_id,
+                    payload_bytes,
+                )
             self._maybe_open_pairing_qr()
 
             self._webrtc_connected_once = False

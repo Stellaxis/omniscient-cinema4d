@@ -29,9 +29,16 @@ class PairingTests(unittest.TestCase):
         self.assertIn("signalingHost=192.168.1.10", url)
         self.assertIn("signalingPort=8787", url)
 
-    def test_make_pairing_url_fallback_full_signaling(self):
-        # No explicit port -> fallback to full signaling query value.
+    def test_make_pairing_url_compact_host_infers_https_port(self):
         url = make_pairing_url("abc123", "https://omniscient-app.com")
+        self.assertIn("omniscient://c4d?", url)
+        self.assertIn("mode=viewport", url)
+        self.assertIn("session=abc123", url)
+        self.assertIn("signalingHost=omniscient-app.com", url)
+        self.assertIn("signalingPort=443", url)
+
+    def test_make_pairing_url_fallback_full_signaling_when_port_unknown(self):
+        url = make_pairing_url("abc123", "ftp://example.com")
         self.assertIn("omniscient://c4d?", url)
         self.assertIn("mode=viewport", url)
         self.assertIn("session=abc123", url)
@@ -51,6 +58,23 @@ class PairingTests(unittest.TestCase):
                 content = handle.read()
             self.assertIn("<svg", content)
             self.assertIn("<rect", content)
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)
+
+    def test_write_pairing_qr_svg_accepts_payloads_above_legacy_110_bytes(self):
+        file_name = "omniscient_test_pairing_{0}.svg".format(uuid.uuid4().hex)
+        path = None
+        long_but_valid = (
+            "omniscient://c4d?mode=viewport&session=c4d-long-session-id-12345"
+            "&signaling=https%3A%2F%2Fomniscient-app.com%2Fpair%2Fwebrtc"
+        )
+        self.assertGreater(len(long_but_valid.encode("utf-8")), 110)
+        self.assertLessEqual(len(long_but_valid.encode("utf-8")), 134)
+        try:
+            path = write_pairing_qr_svg(long_but_valid, file_name)
+            self.assertTrue(path)
+            self.assertTrue(os.path.exists(path))
         finally:
             if path and os.path.exists(path):
                 os.remove(path)

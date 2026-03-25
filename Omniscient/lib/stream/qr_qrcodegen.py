@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import List
 
+MAX_PAYLOAD_BYTES_V6_L = 134
+
 
 class QRMatrix:
     __slots__ = ("size", "modules")
@@ -25,7 +27,7 @@ class QRMatrix:
 
 def make_qr_matrix(text: str) -> QRMatrix:
     data = text.encode("utf-8")
-    if len(data) > 110:
+    if len(data) > MAX_PAYLOAD_BYTES_V6_L:
         raise ValueError("Pairing URL too long for QR v6-L: {0} bytes".format(len(data)))
 
     version = 6
@@ -354,4 +356,3 @@ def _rs_gf_mul(x: int, y: int) -> int:
         if (z >> i) & 1:
             z ^= 0x11D << (i - 8)
     return z & 0xFF
-

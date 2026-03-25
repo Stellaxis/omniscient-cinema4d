@@ -3,6 +3,7 @@ import os
 import sys
 import atexit
 import time
+import logging
 import webbrowser
 
 # Add lib folder to the system path
@@ -27,6 +28,7 @@ OMNISCIENT_STREAM_PANEL_COMMAND_ID = 1063034
 
 
 _stream_panel_dialog = None
+logger = logging.getLogger(__name__)
 
 
 class StreamQRUserArea(c4d.gui.GeUserArea):
@@ -45,8 +47,14 @@ class StreamQRUserArea(c4d.gui.GeUserArea):
         else:
             try:
                 self._matrix = qr_qrcodegen.make_qr_matrix(url)
-            except Exception:
+            except Exception as exc:
                 self._matrix = None
+                payload_bytes = len(url.encode("utf-8", errors="ignore"))
+                logger.warning(
+                    "Failed to build inline pairing QR matrix (payload_bytes=%d): %s",
+                    payload_bytes,
+                    exc,
+                )
         self.Redraw()
 
     def DrawMsg(self, x1, y1, x2, y2, msg):
@@ -315,7 +323,13 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
             session_id = "c4d-{0}".format(int(time.time()))
             os.environ["OMNISCIENT_SESSION_ID"] = session_id
         signaling_url = os.environ.get("OMNISCIENT_SIGNALING_URL")
-        runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
+        started = runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
+        if not started:
+            logger.error(
+                "Omniscient stream failed to start (phase=%s, last_error=%s)",
+                runtime.session.status.phase.value,
+                runtime.session.status.last_error,
+            )
 
     def refresh_from_runtime(self):
         runtime = get_stream_runtime()
@@ -327,13 +341,18 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         helper_running = bool(session.get("helper_running", False))
         webrtc_connected = bool(session.get("webrtc_connected", False))
         control_connected = bool(session.get("control_connected", False))
+        last_error = str(session.get("last_error") or "")
         paused = (phase == "paused")
         streaming = webrtc_connected and not paused
 
         # Blender-style concise status with coloured dot indicator.
         green = c4d.Vector(0.2, 0.8, 0.2)
         amber = c4d.Vector(0.9, 0.7, 0.1)
-        if streaming:
+        red = c4d.Vector(0.9, 0.2, 0.2)
+        if phase == "error":
+            self._status_dot.set_color(red)
+            status_text = "Error: {0}".format(last_error or "stream startup failed")
+        elif streaming:
             self._status_dot.set_color(green)
             status_text = "Streaming"
         elif paused:
@@ -394,7 +413,13 @@ def open_stream_panel():
             session_id = "c4d-{0}".format(int(time.time()))
             os.environ["OMNISCIENT_SESSION_ID"] = session_id
         signaling_url = os.environ.get("OMNISCIENT_SIGNALING_URL")
-        runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
+        started = runtime.start_stream(signaling_url=signaling_url, session_id=session_id)
+        if not started:
+            logger.error(
+                "Omniscient stream failed to start while opening panel (phase=%s, last_error=%s)",
+                runtime.session.status.phase.value,
+                runtime.session.status.last_error,
+            )
 
     _stream_panel_dialog.Open(
         dlgtype=c4d.DLG_TYPE_ASYNC,
