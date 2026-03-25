@@ -1778,6 +1778,33 @@ class ViewportModeTests(unittest.TestCase):
         self.assertEqual(actions._scan_active_anchor_id, 9)
         self.assertEqual(actions._scan_anchor_positions[9], (40.0, 50.0, 60.0))
 
+    def test_focal_length_updates_omniscient_camera_in_viewport_mode(self):
+        queue = MainThreadActionQueue()
+        actions = C4DActions(action_queue=queue)
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        doc.base_draw.scene_camera = None
+        doc.editor_camera[fake_c4d.CAMERAOBJECT_APERTURE] = 36.0
+        doc.editor_camera[fake_c4d.CAMERAOBJECT_FOV] = 2.0 * math.atan((36.0 * 0.5) / 22.0)
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        cam[fake_c4d.CAMERAOBJECT_APERTURE] = 36.0
+        cam[fake_c4d.CAMERAOBJECT_FOV] = 2.0 * math.atan((36.0 * 0.5) / 35.0)
+        doc.InsertObject(cam)
+
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            result = actions.dispatch("focal_length", {"type": "focal_length", "mm": 85.0})
+            self.assertTrue(result.success)
+            queue.drain()
+
+        expected = 2.0 * math.atan((36.0 * 0.5) / 85.0)
+        self.assertAlmostEqual(cam[fake_c4d.CAMERAOBJECT_FOV], expected, places=6)
+        self.assertAlmostEqual(
+            doc.editor_camera[fake_c4d.CAMERAOBJECT_FOV],
+            2.0 * math.atan((36.0 * 0.5) / 22.0),
+            places=6,
+        )
+        self.assertIsNone(doc.base_draw.scene_camera)
+
     def test_scan_payload_converts_vertices_and_uses_anchor_position(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)

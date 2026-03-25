@@ -3111,9 +3111,9 @@ class C4DActions:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
-            cam = self._find_camera(doc)
+            cam = self._live_control_scene_camera(doc)
             if not cam:
-                return ActionResult(False, "No camera found")
+                return ActionResult(False, "No scene camera found")
 
             aperture = self._safe_float(cam[c4d.CAMERAOBJECT_APERTURE], 36.0)
             fov = 2.0 * atan((aperture * 0.5) / mm)
