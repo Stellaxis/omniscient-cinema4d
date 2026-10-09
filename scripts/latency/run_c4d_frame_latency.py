@@ -1,0 +1,458 @@
+"""Isolated C4D GUI/physical-phone latency bench. Run only in phase 2."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import ModuleType
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+FROZEN_HELPER_SHA = '46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3'
+sys.path.insert(0, str(ROOT / 'scripts/acceptance'))
+from archive_support import extract_package
+from device_support import BUNDLE, device_call, redact, select_phone, stop_owned, validate_app
+from run_phone_acceptance import Exchange, http_server, lan_ip, udp_port, write_json
+
+
+def bench_module(root, name):
+    """Import the shared analyzer/tools by read-only path, without name collisions."""
+    root = Path(root).resolve() / 'scripts/acceptance'
+    namespace = '_c4d_bench_' + hashlib.sha256(str(root).encode()).hexdigest()[:12]
+    # Imports, including deferred relative imports in retain_phone_trace, must
+    # never create pycache in the concurrently edited Maya checkout.
+    sys.dont_write_bytecode = True
+    if namespace not in sys.modules:
+        package = ModuleType(namespace)
+        package.__path__ = [str(root)]
+        sys.modules[namespace] = package
+    return importlib.import_module(namespace + '.' + name)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--archive', '--package', dest='archive', type=Path, required=True)
+    parser.add_argument('--c4d', type=Path, default=Path(
+        '/Applications/Maxon Cinema 4D 2026/Cinema 4D.app/Contents/MacOS/Cinema 4D'))
+    parser.add_argument('--maya-root', type=Path, default=ROOT.parent / 'omniscient-maya')
+    parser.add_argument('--receiver', type=Path)
+    parser.add_argument('--fixture', type=Path)
+    parser.add_argument('--reuse-phone-trace')
+    parser.add_argument('--loops', type=int, default=10)
+    parser.add_argument('--host-ip')
+    parser.add_argument('--capture-mode', choices=('camera', 'viewport'), default='camera')
+    parser.add_argument('--device-name', default='iPhone 13')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--preflight-only', action='store_true')
+    parser.add_argument('--scenario', choices=('replay', 'recording-context'), default='replay')
+    parser.add_argument('--phone-bench-probe', action='store_true')
+    parser.add_argument('--diagnostic-continue-on-gate', action='store_true')
+    parser.add_argument('--bench-input', choices=('forward', 'yaw', 'touch'))
+    parser.add_argument('--bench-trials', type=int, default=140)
+    parser.add_argument('--bench-input-ab', action='store_true')
+    args = parser.parse_args(argv)
+    if not 1 <= args.loops <= 10:
+        parser.error('Use 1–10 replay loops')
+    if not 1 <= args.bench_trials <= 1000:
+        parser.error('Use 1–1000 input trials')
+    if not args.preflight_only and not all((args.receiver, args.fixture, args.reuse_phone_trace)):
+        parser.error('Physical bench needs receiver, fixture and the exact retained phone trace')
+    if (args.bench_input or args.bench_input_ab or args.diagnostic_continue_on_gate) and not args.phone_bench_probe:
+        parser.error('Input probes require receiver14 phone bench telemetry')
+    if args.bench_input and args.bench_input_ab:
+        parser.error('Choose input steps or input A/B')
+    if args.preflight_only and (args.bench_input or args.bench_input_ab or args.scenario != 'replay'):
+        parser.error('Phone scenarios cannot run in GUI-only preflight')
+    return args
+
+
+def initial_report(args):
+    return {'status': 'running', 'started_at': datetime.now(timezone.utc).isoformat(),
+        'scope': 'isolated C4D GUI preflight' if args.preflight_only else 'C4D physical shared-phone latency bench',
+        'checks': [], 'cleanup_errors': [], 'frame_latency_run_id': secrets.token_hex(8),
+        'frame_latency_probe': not args.preflight_only, 'phone_bench_probe': args.phone_bench_probe,
+        'requested_capture_mode': args.capture_mode, 'requested_resolution': '720p',
+        'requested_capture_profile': {'capture_mode': args.capture_mode, 'width': 1280,
+            'height': 720, 'fps': 30, 'render_mode': 'solid', 'focal_length_mm': 35},
+        'applied_capture_profile': None, 'scenario': args.scenario,
+        'bench_input': args.bench_input, 'bench_trials': args.bench_trials, 'bench_input_ab': args.bench_input_ab,
+        'diagnostic_continue_on_gate': args.diagnostic_continue_on_gate,
+        'comparison_limits': 'Equivalent three-cube metre scene, 35 mm camera, Solid and 720p/30 fps. '
+            'DCC render/capture boundaries differ; compare same-phone-clock first response. '
+            'This diagnostic does not qualify production performance.'}
+
+
+def profile_applied(state, mode):
+    profile = state.get('capture_profile', {})
+    return (profile.get('scene_capture_mode') == mode
+        and profile.get('last_payload_capture_mode') == mode
+        and profile.get('last_payload_width') == 1280 and profile.get('last_payload_height') == 720
+        and profile.get('render_mode') == 'solid' and profile.get('target_fps') == 30
+        and profile.get('latency_telemetry_enabled') is True
+        and isinstance(profile.get('focal_length_mm'), (int, float))
+        and abs(profile['focal_length_mm'] - 35) < .001)
+
+
+def isolated_command(c4d, sandbox):
+    c4d = Path(c4d).resolve()
+    corelibs = c4d.parents[3] / 'corelibs'
+    if not corelibs.is_dir():
+        raise RuntimeError('Cannot locate built-in C4D modules for isolated startup: ' + str(corelibs))
+    # Overriding g_modulePath also removes the default prefs/plugins search.
+    return [str(c4d), 'g_prefspath=' + str(sandbox / 'prefs'),
+            'g_additionalModulePath=' + str(sandbox / 'prefs/plugins') + ';' + str(sandbox / 'worker'),
+            'g_modulePath=' + str(corelibs)]
+
+
+def stop_owned_group(process):
+    if process is None:
+        return
+    stop_owned(process)
+    # Every runner launch owns a new session. A host crash can leave its
+    # helper alive after the parent has exited, when stop_owned is a no-op.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+class DeliveredExchange(Exchange):
+    """Finish returns from the receiver loop; it has delivery, not a later ack."""
+    def __init__(self, token, output):
+        super().__init__(token, output)
+        self.delivered_command_id = 0
+        self.delivery = threading.Condition(self.lock)
+
+    def mark_delivered(self, command_id):
+        with self.delivery:
+            self.delivered_command_id = max(self.delivered_command_id, command_id)
+            self.delivery.notify_all()
+
+    def wait_delivered(self, command_id, timeout):
+        with self.delivery:
+            return self.delivery.wait_for(lambda: self.delivered_command_id >= command_id, timeout)
+
+
+class Bench:
+    def __init__(self, output, token, report):
+        self.output, self.token, self.report = output, token, report
+        self.exchange = DeliveredExchange(token, output)
+        self.host_id = self.device_command_id = 0
+        self.host_process = self.phone_process = None
+        self.device_id = None
+
+    def host(self, action, **fields):
+        self.host_id += 1
+        write_json(self.output / 'c4d-command.json',
+                   {'token': self.token, 'id': self.host_id, 'action': action, **fields})
+        return self.host_id
+
+    def device(self, action, **fields):
+        phone, _ = self.exchange.state()
+        if phone.get('command_id', 0) < self.device_command_id:
+            raise RuntimeError('Previous phone command is not acknowledged')
+        self.device_command_id = self.exchange.send(action, **fields)
+        return self.device_command_id
+
+    def states(self, require_phone=True):
+        if self.host_process.poll() is not None:
+            raise RuntimeError('Owned C4D exited')
+        path = self.output / 'c4d-state.json'
+        state = json.loads(path.read_text()) if path.is_file() else {}
+        if state.get('error'):
+            raise RuntimeError('C4D worker: ' + state['error'])
+        phone, contact = self.exchange.state()
+        if require_phone:
+            if self.phone_process.poll() is not None or phone.get('error'):
+                raise RuntimeError('Phone process exited or reported: ' + str(phone.get('error')))
+            if contact and time.monotonic() - contact > 14:
+                raise RuntimeError('Phone observations became stale')
+        return state, phone
+
+    def wait(self, name, predicate, timeout=45, require_phone=True):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state, phone = self.states(require_phone)
+            if state:
+                with (self.output / 'latency-observations.jsonl').open('a') as log:
+                    log.write(json.dumps({'observed_at': state.get('observed_at'),
+                        'source_frames': state.get('source_frames'), 'capture_profile': state.get('capture_profile'),
+                        'phone_replay': phone.get('replay'), 'phone_sequence': phone.get('sequence'),
+                        'phone_presented': phone.get('frames_presented')}) + '\n')
+            if predicate(state, phone):
+                self.report['checks'].append({'name': name, 'status': 'passed'})
+                return state, phone
+            time.sleep(.2)
+        raise RuntimeError('Timed out waiting for ' + name)
+
+    def phone_command(self, action, **fields):
+        command = self.device(action, **fields)
+        return self.wait(action + '_ack', lambda c, p: p.get('command_id', 0) >= command)
+
+    def finish_phone(self):
+        if self.report.get('phone_finish_delivered'):
+            return
+        # Finish deliberately cancels a pending bounded input/replay command.
+        command = self.exchange.send('finish')
+        if not self.exchange.wait_delivered(command, 8):
+            raise RuntimeError('Phone finish was not delivered before trace retention')
+        self.report['phone_finish_delivered'] = True
+
+
+def run_phone(suite, args, modules):
+    replay, latency, trace, phone_bench = modules
+    frames, fixture = suite.fixture
+    suite.report['recorded_ar_fixture'] = fixture
+    suite.report['cached_phone_trace'] = trace.inspect_cached_trace(
+        suite.device_id, args.reuse_phone_trace, fixture, suite.output)
+    command = suite.device('connect', pair_url=suite.pairing_url)
+    suite.wait('physical_c4d_video', lambda c, p: p.get('command_id', 0) >= command
+        and p.get('connected') and p.get('frames_presented', 0) >= 30 and c.get('streaming'), timeout=90)
+    suite.phone_command('render_mode', mode='solid')
+    suite.phone_command('focal_length', mm=35)
+    command = suite.device('viewport_mode', mode=args.capture_mode)
+    state, _ = suite.wait('requested_capture_profile_applied', lambda c, p:
+        p.get('command_id', 0) >= command and p.get('capture_mode') == args.capture_mode
+        and profile_applied(c, args.capture_mode), timeout=30)
+    suite.report['applied_capture_profile'] = state['capture_profile']
+    if args.phone_bench_probe:
+        phone_bench.cooldown(suite)
+    command = suite.device('replay_load')
+    suite.wait('original_trace_loaded', lambda c, p: p.get('command_id', 0) >= command
+        and p.get('replay', {}).get('ready') and p['replay'].get('frame_count') == len(frames), timeout=60)
+    suite.report['replay_passes'] = []
+    if args.bench_input:
+        if args.scenario == 'recording-context':
+            start_recording(suite)
+        phone_bench.run_steps(suite)
+    if args.bench_input_ab:
+        suite.phone_command('input_ab')
+    for index in range(0 if args.bench_input else args.loops):
+        command = suite.device('replay_release')
+        _, phone = suite.wait('release_' + str(index + 1), lambda c, p: p.get('command_id', 0) >= command
+            and p.get('replay', {}).get('release_event', 0) > 0
+            and c.get('live_release_event') == p['replay']['release_event'])
+        event = phone['replay']['release_event']
+        command = suite.host('restore', release_event=event)
+        suite.wait('restore_' + str(index + 1), lambda c, p: c.get('command_id', 0) >= command)
+        if args.scenario == 'recording-context':
+            start_recording(suite)
+        before = phone.get('frames_presented', 0)
+        command = suite.device('replay_start', stop_frame=len(frames) - 1, restored_event=event)
+        state, phone = suite.wait('loop_' + str(index + 1), lambda c, p: p.get('command_id', 0) >= command
+            and p.get('replay', {}).get('frame_index') == len(frames) - 1
+            and not p['replay'].get('playing', True) and not p['replay'].get('sender', {}).get('pending', True)
+            and p['replay'].get('scans', {}).get('pending', 0) == 0,
+            timeout=fixture['source_duration_s'] * 1.5 + 15)
+        if not profile_applied(state, args.capture_mode):
+            raise RuntimeError('Applied capture profile changed during replay')
+        suite.report['replay_passes'].append({'iteration': index + 1, 'replay': phone['replay'],
+            'actual_presentations': phone.get('frames_presented', 0) - before,
+            'capture_profile': state['capture_profile'], 'recording': state.get('recording'),
+            'keyframe_count': state.get('keyframe_count')})
+        if args.scenario == 'recording-context':
+            stop_recording(suite)
+        print('[C4D latency] loop ' + str(index + 1) + ' complete', flush=True)
+    if args.bench_input_ab:
+        suite.phone_command('input_stop')
+    if args.scenario == 'recording-context' and args.bench_input:
+        stop_recording(suite)
+    suite.finish_phone()
+    latency.retain_phone_trace(suite)
+    if args.phone_bench_probe and not args.bench_input:
+        events = suite.report['frame_latency'].get('ar_first_response', {}).get('events', 0)
+        suite.report['checks'].append({'name': 'recorded_ar_exact_response_coverage',
+            'status': 'passed' if events >= 100 else 'failed', 'first_response_events': events,
+            'required_events': 100, 'scope': 'Complete-loop AR responses, excluding mode/record/cooldown controls'})
+
+
+def start_recording(suite):
+    suite.phone_command('timeline_range', start=0, end=600, end_infinite=True)
+    command = suite.device('record', record_action='start', autoplay=True)
+    suite.wait('recording_context_active', lambda c, p: p.get('command_id', 0) >= command
+               and c.get('recording') and c.get('playing'))
+
+
+def stop_recording(suite):
+    command = suite.device('record', record_action='stop')
+    suite.wait('recording_context_stopped', lambda c, p: p.get('command_id', 0) >= command
+               and not c.get('recording') and not c.get('playing') and c.get('keyframe_count', 0) > 0)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    report = initial_report(args)
+    suite = Bench(output, secrets.token_hex(32), report)
+    server = None
+    handles = []
+    sandbox = tempfile.TemporaryDirectory(prefix='c4d-frame-latency-')
+    try:
+        temporary = Path(sandbox.name)
+        saved_package = output / 'package.zip'
+        shutil.copyfile(args.archive.resolve(), saved_package)
+        plugin, manifest = extract_package(saved_package, temporary / 'prefs/plugins')
+        report.update(package_sha256=hashlib.sha256(saved_package.read_bytes()).hexdigest(), package_manifest=manifest)
+        report['helper_sha256'] = manifest['artifacts']['helper']['sha256']
+        if report['helper_sha256'] != FROZEN_HELPER_SHA:
+            raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
+        worker_dir = temporary / 'worker/OmniscientLatency'
+        worker_dir.mkdir(parents=True)
+        for source, destination in ((HERE / 'c4d_latency_worker.py', 'c4d_latency_worker.pyp'),
+                (ROOT / 'scripts/acceptance/c4d_worker.py', 'c4d_worker.py')):
+            shutil.copyfile(source, worker_dir / destination)
+            shutil.copyfile(source, output / source.name)
+        shutil.copyfile(Path(__file__), output / Path(__file__).name)
+        host_ip = args.host_ip or lan_ip()
+        report['host_ip'] = host_ip
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('OMNISCIENT_', 'C4D_', 'g_'))}
+        env.update(C4D_ACCEPTANCE_RUN_DIR=str(output), C4D_ACCEPTANCE_PLUGIN_ROOT=str(plugin),
+            C4D_ACCEPTANCE_TOKEN=suite.token, C4D_LATENCY_CAPTURE_MODE=args.capture_mode,
+            OMNISCIENT_SESSION_ID='c4d-latency-' + report['frame_latency_run_id'],
+            OMNISCIENT_C4D_SHM_PATH=str(temporary / 'viewport.shm'),
+            OMNISCIENT_C4D_HELPER_SOCKET=str(temporary / 'helper.sock'), OMNISCIENT_C4D_HELPER_TCP_PORT='0',
+            OMNISCIENT_C4D_CONTROL_UDP_PORT=str(udp_port()), OMNISCIENT_C4D_TO_IOS_UDP_PORT=str(udp_port()),
+            OMNISCIENT_C4D_SIGNALING_PORT='0', OMNISCIENT_C4D_ADVERTISED_IP=host_ip,
+            OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
+            OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
+            OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
+        log = (output / 'c4d.log').open('w'); handles.append(log)
+        suite.host_process = subprocess.Popen(isolated_command(args.c4d, temporary), env=env,
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        suite.wait('owned_c4d_worker_started', lambda c, p: c.get('production_message_plugin_registered'),
+                   timeout=120, require_phone=False)
+        expected_native = (plugin / 'native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge.xlib').resolve()
+        state, _ = suite.wait('isolated_package_binding', lambda c, p:
+            Path(c.get('plugin_root', '')).resolve() == plugin.resolve()
+            and Path(c.get('helper_path', '')).resolve().is_relative_to(plugin.resolve())
+            and c.get('worker_timer_drains_stream_actions') is False
+            and c.get('native', {}).get('available')
+            and c['native'].get('bound_from_loaded_module')
+            and not c['native'].get('bound_from_process_image')
+            and Path(c['native'].get('loaded_path', '')).resolve() == expected_native
+            and c['native'].get('loaded_bridge_images') == [str(expected_native)], require_phone=False)
+        report['native_binding'] = state['native']
+        command = suite.host('start')
+        state, _ = suite.wait('c4d_pairing_ready', lambda c, p: c.get('command_id', 0) >= command
+            and (c.get('pairing') or {}).get('pairing_url'), timeout=60, require_phone=False)
+        suite.pairing_url = state['pairing']['pairing_url']
+        if args.preflight_only:
+            suite.wait('scene_capture_mode_applied', lambda c, p:
+                c.get('capture_profile', {}).get('scene_capture_mode') == args.capture_mode,
+                require_phone=False)
+            command = suite.host('preflight_draw')
+            suite.wait('preflight_draw_completed', lambda c, p: c.get('command_id', 0) >= command,
+                require_phone=False)
+            # Separate message ticks preserve the native post-draw guard.
+            report['preflight_capture_attempts'] = []
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                command = suite.host('preflight_capture')
+                state, _ = suite.wait('preflight_capture_ack', lambda c, p:
+                    c.get('command_id', 0) >= command, timeout=10, require_phone=False)
+                report['preflight_capture_attempts'].append({'ok': state.get('preflight_capture_ok'),
+                    'error': state.get('preflight_capture_error'), 'native': state.get('native')})
+                if state.get('preflight_capture_ok') and profile_applied(state, args.capture_mode):
+                    report['checks'].append({'name': 'requested_capture_profile_applied', 'status': 'passed'})
+                    break
+            else:
+                raise RuntimeError('GUI capture profile not ready: ' + str(report['preflight_capture_attempts'][-1]))
+            report['applied_capture_profile'] = state['capture_profile']
+            report['preflight_capture_scope'] = 'Explicit GUI native capture/ring writes; no peer or phone presentation.'
+        else:
+            modules = [bench_module(args.maya_root, name) for name in
+                       ('recorded_ar', 'frame_latency', 'phone_trace', 'phone_bench')]
+            suite.fixture = modules[0].load_fixture(args.fixture.resolve())
+            # Include bounded cooldown, replay, and input-step time. Long
+            # retained traces must not outlive the receiver driver's deadline.
+            duration = max(1200, int(suite.fixture[1]['source_duration_s'] * args.loops * 1.5
+                + args.bench_trials * 8 + 900))
+            for module in modules:
+                shutil.copyfile(module.__file__, output / Path(module.__file__).name)
+            phone = select_phone(args.device_name)
+            suite.device_id = phone['identifier']
+            report['phone'] = {'name': phone.get('deviceProperties', {}).get('name'),
+                'model': phone.get('hardwareProperties', {}).get('marketingName'),
+                'os_version': phone.get('deviceProperties', {}).get('osVersionNumber')}
+            app = args.receiver.resolve() / 'Omniscient.app'
+            report['receiver'] = validate_app(app, phone)
+            report['receiver_build'] = json.loads((args.receiver / 'ios-build.json').read_text())
+            if not report['receiver_build'].get('latency_patch_sha256'):
+                raise RuntimeError('Receiver lacks source-frame latency patch evidence')
+            if args.phone_bench_probe and (not report['receiver_build'].get('bench_patch_sha256')
+                    or report['receiver_build'].get('receiver_generation') != 14):
+                raise RuntimeError('Phone bench needs receiver14 bench patch evidence')
+            device_call(['device', 'install', 'app', '--device', suite.device_id, str(app)], timeout=90)
+            server = http_server(suite.exchange)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            phone_env = {'OMNI_BLENDER_RECEIVER_TEST_URL': f'http://{host_ip}:{server.server_port}/receiver',
+                'OMNI_BLENDER_RECEIVER_TEST_TOKEN': suite.token, 'OMNI_BLENDER_RECEIVER_TEST_DURATION': str(duration),
+                'OMNI_AR_REPLAY_PATH': args.reuse_phone_trace, 'OMNI_AR_REPLAY_REMOVE_OWNED_TRACE': '0',
+                'OMNI_MAYA_FRAME_LATENCY_PROBE': '1', 'OMNI_MAYA_FRAME_LATENCY_RUN_ID': report['frame_latency_run_id'],
+                'NSUnbufferedIO': 'YES'}
+            if args.phone_bench_probe:
+                phone_env['OMNI_PHONE_BENCH_PROBE'] = '1'
+            suite.phone_process = subprocess.Popen(['xcrun', 'devicectl', 'device', 'process', 'launch',
+                '--device', suite.device_id, '--terminate-existing', '--console', '--timeout', str(duration + 20),
+                '--environment-variables', json.dumps(phone_env), BUNDLE], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            def phone_log():
+                with (output / 'device-driver.log').open('w') as target:
+                    for line in suite.phone_process.stdout:
+                        target.write(redact(line)); target.flush()
+            threading.Thread(target=phone_log, daemon=True).start()
+            suite.wait('phone_network_ready', lambda c, p: p.get('sequence', 0) > 0, timeout=60)
+            run_phone(suite, args, modules)
+        report['status'] = 'failed' if any(c['status'] == 'failed' for c in report['checks']) else 'passed'
+    except (Exception, KeyboardInterrupt) as error:
+        report.update(status='failed', error=redact(str(error) or 'Interrupted'))
+    finally:
+        if suite.phone_process and suite.phone_process.poll() is None:
+            try:
+                suite.finish_phone()
+                if report['status'] == 'failed' and not report.get('frame_latency'):
+                    bench_module(args.maya_root, 'frame_latency').retain_phone_trace(suite)
+            except Exception as error:
+                report['cleanup_errors'].append(redact(error))
+        if suite.host_process and suite.host_process.poll() is None:
+            try:
+                command = suite.host('finish')
+                suite.wait('owned_c4d_shutdown', lambda c, p: c.get('command_id', 0) >= command
+                    and c.get('finished') and not c.get('helper_alive') and not c.get('broker_alive'),
+                    timeout=10, require_phone=False)
+            except Exception as error:
+                report['cleanup_errors'].append(redact(error))
+        for process in (suite.phone_process, suite.host_process):
+            try:
+                stop_owned_group(process)
+            except Exception as error:
+                report['cleanup_errors'].append(redact(error))
+        if server:
+            server.shutdown(); server.server_close()
+        for handle in handles:
+            handle.close()
+        sandbox.cleanup()
+        (output / 'c4d-command.json').unlink(missing_ok=True)
+        report['finished_at'] = datetime.now(timezone.utc).isoformat()
+        if report['cleanup_errors']:
+            report['status'] = 'failed'
+        write_json(output / 'summary.json', report)
+        print('Report: ' + str(output / 'summary.json'), flush=True)
+    return 0 if report['status'] == 'passed' and not report['cleanup_errors'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

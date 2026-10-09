@@ -74,6 +74,15 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SuspendCaptureForMs(int32_t du
 // Persistent scene-hook capture gate. The shared-memory ring remains open.
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled);
 
+// Optional latency ABI: 32 column-major doubles (camera, view); five uint64s
+// (document, BaseDraw, camera identity, render epoch ns, camera-mode flag).
+// Captured view values are canonical FP32 promoted to double; camera is FP64.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetPoseTelemetryEnabled(int32_t enabled);
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SnapshotCameraPose(double* matrices, uint64_t* identity);
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithPose(
+    int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
+    int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity);
+
 // Offscreen BaseDraw capture — renders at arbitrary resolution without
 // affecting the user's visible viewport.  Experimental.
 // out_diag_flags (optional): bitmask of diagnostic info about the capture path.

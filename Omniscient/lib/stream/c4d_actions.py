@@ -1037,22 +1037,27 @@ class C4DActions:
     ) -> Optional[Dict[str, int]]:
         if not isinstance(payload, dict):
             return None
-        event_id = self._safe_int(payload.get("controlEventId", payload.get("control_event_id")), 0)
+        parse = self._safe_int
+        if self._latency_telemetry_enabled:
+            from .control_trace import positive_uint64
+            parse = positive_uint64
+        event_id = parse(payload.get("controlEventId", payload.get("control_event_id")))
         if event_id <= 0:
             return None
-        client_send_epoch_ns = self._safe_int(
+        client_send_epoch_ns = parse(
             payload.get("clientSendEpochNs", payload.get("client_send_epoch_ns")),
-            0,
         )
-        recv_epoch_ns = self._safe_int(
+        recv_epoch_ns = parse(
             payload.get("__omniscient_recv_epoch_ns", payload.get("virtualCameraRecvEpochNs")),
-            0,
         )
         applied_epoch_ns = (
             int(apply_epoch_ns)
             if apply_epoch_ns is not None and int(apply_epoch_ns) > 0
             else int(time.time_ns())
         )
+        if self._latency_telemetry_enabled and (
+                not client_send_epoch_ns or not recv_epoch_ns or applied_epoch_ns < recv_epoch_ns):
+            return None
         return {
             "controlEventId": int(event_id),
             "controlClientSendEpochNs": int(client_send_epoch_ns),
@@ -1060,10 +1065,21 @@ class C4DActions:
             "controlVirtualCameraApplyEpochNs": int(applied_epoch_ns),
         }
 
-    def _emit_control_trace_applied(self, payload: Optional[Dict[str, Any]]) -> None:
+    def _emit_control_trace_applied(self, payload: Optional[Dict[str, Any]], camera=None) -> None:
         trace = self._control_trace_payload(payload)
         if trace:
+            if self._latency_telemetry_enabled and camera is not None:
+                try:
+                    doc = self._active_doc()
+                    bd = doc.GetActiveBaseDraw()
+                    rendered_camera = bd.GetSceneCamera(doc) if bd.HasCameraLink() else bd.GetEditorCamera()
+                    trace['__camera_not_rendered'] = rendered_camera != camera
+                except Exception:
+                    trace['__camera_not_rendered'] = True
             self._emit_state("control_trace_applied", trace)
+        elif self._latency_telemetry_enabled:
+            # An unidentifiable applied control must not inherit an old event.
+            self._emit_state("control_trace_applied", {})
 
     def _request_redraw(self, *, document_changed: bool = True) -> None:
         with self._redraw_lock:
@@ -2533,6 +2549,8 @@ class C4DActions:
                     new_mg.v3 = composed_rot.v3
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
+                    if self._latency_telemetry_enabled:
+                        self._emit_control_trace_applied(current_payload, camera=cam)
                     self._ar_applied_samples += 1
                     self._ar_applied_motion_seq = self._safe_int(current_payload.get("motionSeq"), 0)
                     self._record_live_playback_frame(doc, cam, current_payload)
@@ -2546,7 +2564,8 @@ class C4DActions:
                     self._refresh_camera_view_after_control()
                     if self._timeline_recording and not self._timeline_playing:
                         self._tick_camera_recording(doc, include_playback=False)
-                    self._emit_control_trace_applied(current_payload)
+                    if not self._latency_telemetry_enabled:
+                        self._emit_control_trace_applied(current_payload)
                     return ActionResult(True, "Applied cam_motion (additive yaw)")
 
             # ── Fallback: simple mode (viewMatrix only) ──────────
@@ -2555,6 +2574,8 @@ class C4DActions:
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
+            if self._latency_telemetry_enabled:
+                self._emit_control_trace_applied(current_payload, camera=cam)
             self._ar_applied_samples += 1
             self._ar_applied_motion_seq = self._safe_int(current_payload.get("motionSeq"), 0)
             self._record_live_playback_frame(doc, cam, current_payload)
@@ -2562,7 +2583,8 @@ class C4DActions:
             self._refresh_camera_view_after_control()
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
-            self._emit_control_trace_applied(current_payload)
+            if not self._latency_telemetry_enabled:
+                self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_motion (simple)")
 
         payload = dict(payload or {})
@@ -3079,6 +3101,8 @@ class C4DActions:
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
                 cam.SetMg(new_mg)
+                if self._latency_telemetry_enabled:
+                    self._emit_control_trace_applied(current_payload, camera=cam)
                 self._record_live_playback_frame(doc, cam, current_payload)
                 self._refresh_camera_view_after_control()
 
@@ -3216,6 +3240,8 @@ class C4DActions:
                         self._ar_cam_pos = c4d.Vector(position)
                         self._ar_joystick_yaw += yaw_angle
                 cam.SetMg(new_mg)
+                if self._latency_telemetry_enabled:
+                    self._emit_control_trace_applied(current_payload, camera=cam)
                 self._record_live_playback_frame(doc, cam, current_payload)
                 self._refresh_camera_view_after_control()
 
@@ -3227,7 +3253,8 @@ class C4DActions:
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
             self._fps_applied_samples += 1
-            self._emit_control_trace_applied(current_payload)
+            if not self._latency_telemetry_enabled:
+                self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
 
         # Preserve modes before coalescing, so a gesture-begin packet is not
@@ -3641,20 +3668,22 @@ class C4DActions:
         return ActionResult(True, "Queued playerReady")
 
     def _handle_clock_sync_ping(self, payload: Dict[str, Any]) -> ActionResult:
-        seq = payload.get("seq")
-        client_send_epoch_ns = self._safe_int(payload.get("clientSendEpochNs"), 0)
-        now_ns = time.time_ns()
+        from .control_trace import positive_uint64
+        seq = positive_uint64(payload.get("seq"))
+        client_send_epoch_ns = positive_uint64(payload.get("clientSendEpochNs", payload.get("client_send_epoch_ns")))
+        now_ns = positive_uint64(payload.get("__omniscient_recv_epoch_ns")) or time.time_ns()
 
         def _apply() -> ActionResult:
+            sent_ns = time.time_ns()
+            reply = {"id": payload.get("id"), "serverEpochNs": sent_ns,
+                     "seq": seq, "clientSendEpochNs": client_send_epoch_ns,
+                     "blenderRecvEpochNs": now_ns, "blenderSendEpochNs": sent_ns,
+                     "ts": time.time()}
+            if seq > 0 and client_send_epoch_ns > 0 and 0 < now_ns <= sent_ns:
+                reply.update(virtualCameraRecvEpochNs=now_ns, virtualCameraSendEpochNs=sent_ns)
             self._emit_state(
                 "clock_sync_pong",
-                {
-                    "seq": seq,
-                    "clientSendEpochNs": client_send_epoch_ns,
-                    "blenderRecvEpochNs": now_ns,
-                    "blenderSendEpochNs": time.time_ns(),
-                    "ts": time.time(),
-                },
+                reply,
             )
             return ActionResult(True, "Applied clock_sync_ping")
 

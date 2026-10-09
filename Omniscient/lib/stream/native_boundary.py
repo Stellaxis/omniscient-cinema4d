@@ -228,6 +228,9 @@ class NativeCaptureBoundary:
         self._reset_perf_counters_fn: Optional[Any] = None
         self._suspend_capture_fn: Optional[Any] = None
         self._set_capture_enabled_fn: Optional[Any] = None
+        self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
+        self._pose_telemetry_enabled = False
+        self.last_capture_pose = None
         self._loaded_path = ""
         self._last_error: Optional[str] = None
         self._last_capture_rc: Optional[int] = None
@@ -410,7 +413,17 @@ class NativeCaptureBoundary:
                 return None
 
             try:
-                rc = int(self._capture_fn(w, h, stride, buffer, payload_size, int(flags)))
+                if self._pose_telemetry_enabled:
+                    self.last_capture_pose = None
+                    if self._capture_pose_fn is not None:
+                        matrices, identity = (ctypes.c_double * 32)(), (ctypes.c_uint64 * 5)()
+                        rc = int(self._capture_pose_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity))
+                        if rc == NATIVE_CAPTURE_OK:
+                            self.last_capture_pose = self._decode_pose(matrices, identity)
+                    else:
+                        rc = int(self._capture_fn(w, h, stride, buffer, payload_size, int(flags)))
+                else:
+                    rc = int(self._capture_fn(w, h, stride, buffer, payload_size, int(flags)))
             except Exception as exc:
                 self._last_capture_rc = None
                 self._last_error = "native capture call failed: {0}".format(exc)
@@ -447,6 +460,36 @@ class NativeCaptureBoundary:
             # memoryview causes stale-frame detection and size checks to read
             # mutated data when the buffer is reused on the next capture.
             return bytes(self._capture_view[:payload_size])
+
+    @staticmethod
+    def _decode_pose(matrices, identity):
+        if not all(identity[:4]):
+            return None
+        return {'cameraMatrix': list(matrices[:16]), 'viewMatrix': list(matrices[16:]),
+                'identity': list(identity[:3]), 'renderEpochNs': int(identity[3]),
+                'mode': 'camera' if identity[4] else 'viewport'}
+
+    def set_pose_telemetry_enabled(self, enabled):
+        with self._lock:
+            self._pose_telemetry_enabled = bool(enabled)
+            self.last_capture_pose = None
+            if enabled and self._set_pose_telemetry_fn is None and self._library is not None:
+                # Default-off startup does not even resolve the diagnostic ABI.
+                # Reuse the existing symbol-owner verification when opting in.
+                if not self._bind_symbols(self._library, expected_path=self._loaded_path):
+                    return False
+            if self._set_pose_telemetry_fn is None:
+                return False
+            return int(self._set_pose_telemetry_fn(int(bool(enabled)))) == NATIVE_CAPTURE_OK
+
+    def snapshot_camera_pose(self):
+        with self._lock:
+            if not self._pose_telemetry_enabled or self._snapshot_pose_fn is None:
+                return None
+            matrices, identity = (ctypes.c_double * 32)(), (ctypes.c_uint64 * 5)()
+            if int(self._snapshot_pose_fn(matrices, identity)) != NATIVE_CAPTURE_OK:
+                return None
+            return self._decode_pose(matrices, identity)
 
     def capture_offscreen_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
         """Offscreen BaseDraw capture — experimental arbitrary-resolution path."""
@@ -639,6 +682,11 @@ class NativeCaptureBoundary:
         suspend_capture_fn = getattr(library, "OmniscientNative_SuspendCaptureForMs", None)
         set_capture_enabled_fn = getattr(library, "OmniscientNative_SetCaptureEnabled", None)
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
+        set_pose_fn = snapshot_pose_fn = capture_pose_fn = None
+        if self._pose_telemetry_enabled:
+            set_pose_fn = getattr(library, "OmniscientNative_SetPoseTelemetryEnabled", None)
+            snapshot_pose_fn = getattr(library, "OmniscientNative_SnapshotCameraPose", None)
+            capture_pose_fn = getattr(library, "OmniscientNative_CaptureViewportRGBAWithPose", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
             self._last_error = "native boundary is missing required symbols"
@@ -657,6 +705,9 @@ class NativeCaptureBoundary:
                 ("SuspendCaptureForMs", suspend_capture_fn),
                 ("SetCaptureEnabled", set_capture_enabled_fn),
                 ("CaptureOffscreenRGBA", offscreen_fn),
+                ("SetPoseTelemetryEnabled", set_pose_fn),
+                ("SnapshotCameraPose", snapshot_pose_fn),
+                ("CaptureViewportRGBAWithPose", capture_pose_fn),
             ):
                 if not callable(function):
                     continue
@@ -687,6 +738,15 @@ class NativeCaptureBoundary:
                 ctypes.c_uint32,
             ]
             capture_fn.restype = ctypes.c_int32
+            if callable(set_pose_fn):
+                set_pose_fn.argtypes = [ctypes.c_int32]
+                set_pose_fn.restype = ctypes.c_int32
+            if callable(snapshot_pose_fn):
+                snapshot_pose_fn.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64)]
+                snapshot_pose_fn.restype = ctypes.c_int32
+            if callable(capture_pose_fn):
+                capture_pose_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64)]
+                capture_pose_fn.restype = ctypes.c_int32
             if callable(perf_counter_fn):
                 perf_counter_fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64)]
                 perf_counter_fn.restype = ctypes.c_int32
@@ -737,6 +797,10 @@ class NativeCaptureBoundary:
         self._api_version_fn = api_version_fn if callable(api_version_fn) else None
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
+        if all(callable(fn) for fn in (set_pose_fn, snapshot_pose_fn, capture_pose_fn)):
+            self._set_pose_telemetry_fn, self._snapshot_pose_fn, self._capture_pose_fn = set_pose_fn, snapshot_pose_fn, capture_pose_fn
+        else:
+            self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
         self._lifecycle_fn = lifecycle_fn if callable(lifecycle_fn) else None
         self._perf_counter_fn = perf_counter_fn if callable(perf_counter_fn) else None
         self._reset_perf_counters_fn = (

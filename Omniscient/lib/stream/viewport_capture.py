@@ -190,6 +190,10 @@ class ViewportCapture:
         self._capture_heartbeat_last = 0
         self._latest_control_trace: Optional[Dict[str, int]] = None
         self._latest_control_trace_expires_mono = 0.0
+        self._latency_telemetry_enabled = False
+        self._applied_control_pose = None
+        self._captured_pose = None
+        self._last_payload_metadata = None
         self._shm_writer = SharedMemoryWriter(shared_memory_path)
         raw_native_capture = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
         self._native_capture_env_explicit = raw_native_capture is not None
@@ -441,6 +445,8 @@ class ViewportCapture:
                 return False
 
             self._stats.frames_written += 1
+            if self._latency_telemetry_enabled:
+                self._last_payload_metadata = dict(frame.metadata)
             self._stats.last_frame_width = frame.width
             self._stats.last_frame_height = frame.height
             self._last_error = None
@@ -520,6 +526,8 @@ class ViewportCapture:
                 return False
 
             self._stats.frames_written += 1
+            if self._latency_telemetry_enabled:
+                self._last_payload_metadata = dict(frame.metadata)
             self._stats.last_frame_width = frame.width
             self._stats.last_frame_height = frame.height
             self._last_error = None
@@ -1055,6 +1063,7 @@ class ViewportCapture:
             "colorFrameIdenticalStreak": int(self._identical_frame_streak),
             "colorCaptureMode": "native_cached_only",
         }
+        self._attach_rendered_control(metadata)
         return ViewportFrame(
             frame_id=self._frame_id,
             width=width,
@@ -1122,6 +1131,11 @@ class ViewportCapture:
         metadata["colorFrameIdentical"] = True
         metadata["colorFrameIdenticalStreak"] = int(self._identical_frame_streak)
         metadata["colorReuseReason"] = str(reason)
+        if self._latency_telemetry_enabled:
+            # Reused pixels have no new rendered-pose proof.
+            for key in tuple(metadata):
+                if key.startswith("control"):
+                    del metadata[key]
 
         return ViewportFrame(
             frame_id=self._frame_id,
@@ -1792,6 +1806,8 @@ class ViewportCapture:
     def _call_native_capture(self, width: int, height: int, flags: int) -> Optional[bytes]:
         started = time.perf_counter()
         rgba = self._native_boundary.capture_rgba(width, height, flags=flags)
+        if self._latency_telemetry_enabled:
+            self._captured_pose = self._native_boundary.last_capture_pose if rgba is not None else None
         elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         threshold_ms = float(self._native_call_slow_ms)
         if threshold_ms <= 0.0 or elapsed_ms < threshold_ms:
@@ -1816,6 +1832,8 @@ class ViewportCapture:
     def _capture_rgba_offscreen(self, width: int, height: int) -> Optional[bytes]:
         """Offscreen BaseDraw capture path — experimental."""
         self._stats.native_frames_attempted += 1
+        if self._latency_telemetry_enabled:
+            self._captured_pose = None
         started = time.perf_counter()
         rgba = self._native_boundary.capture_offscreen_rgba(width, height)
         elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
@@ -2451,10 +2469,33 @@ class ViewportCapture:
             "isReverseZ": bool(is_reverse_z),
             "captureTimeNs": int(capture_time_ns),
         }
-        control_trace = self._control_trace_overlay()
-        if control_trace:
-            metadata.update(control_trace)
+        self._attach_rendered_control(metadata)
         return metadata
+
+    def set_latency_telemetry_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        with self._lock:
+            if enabled == self._latency_telemetry_enabled:
+                return
+            self._latency_telemetry_enabled = enabled
+            self._latest_control_trace = self._applied_control_pose = self._captured_pose = None
+            self._last_payload_metadata = None
+            self._latest_control_trace_expires_mono = 0.0
+            self._native_boundary.set_pose_telemetry_enabled(enabled)
+
+    def _attach_rendered_control(self, metadata) -> None:
+        if not self._latency_telemetry_enabled:
+            return
+        from .control_trace import pose_matches
+        pose = self._captured_pose if self._last_color_source == "native" else None
+        if pose and not metadata.get("colorFrameReused", self._last_frame_reused):
+            metadata.update(viewMatrix=pose['viewMatrix'], captureMode=pose['mode'],
+                            renderedCameraMatrix=pose['cameraMatrix'],
+                            renderedPoseEpochNs=pose['renderEpochNs'])
+            trace = self._control_trace_overlay()
+            if trace and pose_matches(pose, self._applied_control_pose,
+                                      trace['controlVirtualCameraApplyEpochNs']):
+                metadata.update(trace)
 
     def update_control_trace(
         self,
@@ -2475,23 +2516,29 @@ class ViewportCapture:
             "controlVirtualCameraRecvEpochNs",
             "controlVirtualCameraApplyEpochNs",
         ):
-            value = trace.get(key)
-            if value is None:
-                continue
-            try:
-                parsed = int(value)
-            except (TypeError, ValueError):
-                continue
+            if self._latency_telemetry_enabled:
+                from .control_trace import positive_uint64
+                parsed = positive_uint64(trace.get(key))
+            else:
+                try:
+                    parsed = int(trace.get(key, 0))
+                except (TypeError, ValueError):
+                    continue
             if parsed > 0:
                 normalized[key] = parsed
 
-        if int(normalized.get("controlEventId", 0)) <= 0:
+        if not normalized.get('controlEventId') or (self._latency_telemetry_enabled and (
+                len(normalized) != 4 or normalized['controlVirtualCameraApplyEpochNs'] < normalized['controlVirtualCameraRecvEpochNs'])):
             with self._lock:
                 self._latest_control_trace = None
                 self._latest_control_trace_expires_mono = 0.0
             return
 
         with self._lock:
+            if self._latency_telemetry_enabled:
+                # Synchronous action callback: preserve the apply-time pose.
+                self._applied_control_pose = (None if trace.get('__camera_not_rendered')
+                                              else self._native_boundary.snapshot_camera_pose())
             self._latest_control_trace = normalized
             self._latest_control_trace_expires_mono = time.monotonic() + max(0.0, float(expires_after_s))
 

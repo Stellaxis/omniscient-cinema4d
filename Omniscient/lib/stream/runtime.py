@@ -479,6 +479,7 @@ class StreamRuntime:
                 in ("1", "true", "yes", "on")
             )
         self.actions.set_latency_telemetry_enabled(self.session.config.latency_telemetry_enabled)
+        self.session.viewport_capture.set_latency_telemetry_enabled(self.session.config.latency_telemetry_enabled)
         self.session.config.width, self.session.config.height = self._fit_dimensions_to_slot(
             self.session.config.width,
             self.session.config.height,
@@ -638,7 +639,7 @@ class StreamRuntime:
             self._record_receiver_latency_report(payload)
             self.diagnostics.increment("receiver_latency_reports_received")
             return
-        if msg_type in ("cam_motion", "cam_pose", "cam_fps", "timeline", "viewport_mode", "focal_length", "camera_record"):
+        if msg_type in ("clock_sync_ping", "cam_motion", "cam_pose", "cam_fps", "timeline", "viewport_mode", "focal_length", "camera_record"):
             payload["__omniscient_recv_epoch_ns"] = int(recv_epoch_ns)
         if self._should_drop_live_control_while_paused(msg_type):
             now = time.monotonic()
@@ -922,6 +923,7 @@ class StreamRuntime:
             self.actions.set_target_fps(cfg.target_fps)
             self.actions.viewport_aspect_ratio = float(cfg.width) / max(1, cfg.height)
             self.actions.set_latency_telemetry_enabled(cfg.latency_telemetry_enabled)
+            self.session.viewport_capture.set_latency_telemetry_enabled(cfg.latency_telemetry_enabled)
             if self.session.status.phase == SessionPhase.RUNNING and cfg.viewport_enabled:
                 self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record(

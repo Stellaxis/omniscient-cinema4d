@@ -107,6 +107,8 @@ def http_server(exchange):
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                if hasattr(exchange, 'mark_delivered'):
+                    exchange.mark_delivered(reply['id'])
             except (ValueError, OSError, TypeError):
                 self.send_error(400)
     server = ThreadingHTTPServer(('0.0.0.0', 0), Handler)

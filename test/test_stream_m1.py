@@ -129,8 +129,9 @@ class HelperLaunchCommandTests(unittest.TestCase):
 
 
 class ViewportTelemetryTests(unittest.TestCase):
-    def test_viewport_capture_includes_control_trace_metadata(self):
+    def test_viewport_capture_never_tags_missing_rendered_identity(self):
         capture = ViewportCapture(shared_memory_path="/tmp/omniscient-test-control-trace.shm")
+        capture.set_latency_telemetry_enabled(True)
         capture.update_control_trace(
             {
                 "controlEventId": 42,
@@ -150,10 +151,7 @@ class ViewportTelemetryTests(unittest.TestCase):
             capture_time_ns=404,
         )
 
-        self.assertEqual(metadata["controlEventId"], 42)
-        self.assertEqual(metadata["controlClientSendEpochNs"], 101)
-        self.assertEqual(metadata["controlVirtualCameraRecvEpochNs"], 202)
-        self.assertEqual(metadata["controlVirtualCameraApplyEpochNs"], 303)
+        self.assertNotIn("controlEventId", metadata)
         self.assertEqual(metadata["captureTimeNs"], 404)
 
     def test_timeline_state_advertises_latency_telemetry_flag(self):
