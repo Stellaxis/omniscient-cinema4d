@@ -1,5 +1,7 @@
 # C4D iOS Streaming Integration Plan
 
+> Status updated 2026-10-08: this is the original architecture plan. The feature branch has a self-contained macOS arm64/C4D 2026 candidate. Build 29 passes all 47 selected desk-phone checks on C4D 2026.4 and the selected iPhone 13 Pro/iOS 18.7.8, including continuous AR with joystick, scene playback and recording, one packaged native image and clean shutdown. Real ARKit positioning remains deferred at the user’s request. Video defaults to and caps at 30 fps. Complete document updates are retained for live motion in every timeline state, at up to ten Hz during video; the packaged SDK handler owns stream events and the test timer only observes results. [Ordinary benchmark 59](test-results/c4d-performance-59/summary.json) passes two-minute AR/joystick motion at 29.983 presented fps and completes ten-minute recording at 29.972 presented fps, with 18,066 keyed frames. All measured phases have zero decoder/presentation freezes and clean shutdown. The complete practical benchmark remains failed: one brief group of fresh-image windows reaches 26.135/s, below the unchanged 27/s floor. The package is accepted for functional progress with an explicit nonblocking pacing warning, following the user’s request; full performance qualification remains unqualified. Physical hand motion and complex-scene/thermal limits remain separate checks. The normal installation remains build 20 until the user saves the open scene and closes C4D. The package uses Blender 3.0.28’s exact latest helper and filtered native color. The bundled iOS companion patch applies cleanly to the latest checkout, producing stream/driver files identical to the fixed receiver. Practical pacing acceptance warns on brief jitter while preserving failures for visible pauses and stale images. See [the parity matrix](docs/ios-stream-parity.md), [performance report](docs/ios-stream-performance.md), [ExecPlan](docs/ios-stream-performance-execplan.md) and [verification report](docs/ios-stream-verification.md).
+
 ## Objective
 
 Integrate the same real-time stream workflow used by Omniscient Blender with Omniscient iOS into the Cinema 4D plugin, while reusing the existing helper transport stack where possible.
@@ -18,7 +20,7 @@ Primary target:
   - `/Users/raphael/Documents/GitHub/Omniscient/omniscient-ios/Omniscient/src/ui/stream`
   - `/Users/raphael/Documents/GitHub/Omniscient/omniscient-ios/Omniscient/src/tools/streaming`
 
-## Current State
+## Original Starting State
 
 - `omniscient-cinema4d` is importer-centric today and has no stream runtime.
 - `omniscient-helper` already handles signaling, WebRTC channels, control channel reliability, and shared memory ingestion.

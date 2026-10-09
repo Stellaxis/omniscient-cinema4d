@@ -71,6 +71,8 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetPerfCounter(
 );
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ResetPerfCounters(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms);
+// Persistent scene-hook capture gate. The shared-memory ring remains open.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled);
 
 // Offscreen BaseDraw capture — renders at arbitrary resolution without
 // affecting the user's visible viewport.  Experimental.

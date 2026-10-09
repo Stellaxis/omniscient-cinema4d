@@ -7,3 +7,6 @@ _sdk_custom_paths_test.txt
 Omniscient/native/*.xlib
 Omniscient/native_plugin/omniscient_c4d_bridge/*.xlib
 Omniscient/native_plugin/omniscient_c4d_bridge/res/c4d_symbols.h
+native/c4d_bridge/_sdk_build_*/
+output/
+test-results/

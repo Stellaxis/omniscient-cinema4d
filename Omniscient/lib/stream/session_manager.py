@@ -57,12 +57,11 @@ class StreamSessionManager:
             target_fps=self.config.target_fps,
             depth_enabled=self.config.depth_enabled,
         )
-        if self.config.viewport_enabled:
-            if not self.viewport_capture.start():
-                self._set_error("Failed to start viewport capture")
-                return False
-        else:
-            self.viewport_capture.stop()
+        # A controls-only connection still needs a stable ring for later resume.
+        if not self.viewport_capture.start():
+            self._set_error("Failed to start viewport capture")
+            return False
+        self.viewport_capture.set_native_capture_enabled(self.config.viewport_enabled)
 
         if not self.helper_process.start():
             self._set_error("Failed to start helper process")
@@ -105,12 +104,13 @@ class StreamSessionManager:
         return True
 
     def stop_session(self) -> bool:
+        was_active = self.status.phase != SessionPhase.IDLE or self.status.helper_running
         self.status.phase = SessionPhase.STOPPING
         self.diagnostics.record("info", "session", "Stopping stream session")
 
         self.viewport_capture.stop()
 
-        response = self.helper_control.stop()
+        response = self.helper_control.stop() if was_active else None
         self.helper_control.close()
         self.helper_process.stop()
         self.status.helper_running = False
@@ -131,6 +131,7 @@ class StreamSessionManager:
             self._set_error("Failed to pause helper stream")
             return False
         self.status.phase = SessionPhase.PAUSED
+        self.viewport_capture.set_native_capture_enabled(False)
         # Do NOT stop viewport_capture here.  The capture pump loop already
         # skips capture ticks when the phase is PAUSED, so no frames are
         # written to shared memory.  Closing and reopening the shared memory
@@ -147,6 +148,7 @@ class StreamSessionManager:
             self._set_error("Failed to resume helper stream")
             return False
         self.status.phase = SessionPhase.RUNNING
+        self.viewport_capture.set_native_capture_enabled(self.config.viewport_enabled)
         # Viewport capture is kept alive across pause/resume; the pump loop
         # resumes writing frames as soon as phase changes back to RUNNING.
         # Only start if it was never started (e.g. first run).
@@ -157,11 +159,19 @@ class StreamSessionManager:
         return True
 
     def configure_session(self, config: StreamConfig) -> bool:
-        self.config = config
+        previous = self.config
         response = self.helper_control.configure(config)
         if not response or not response.success:
             self._set_error("Failed to configure helper stream")
             return False
+        if (previous.viewport_enabled != config.viewport_enabled
+                and self.status.phase == SessionPhase.RUNNING):
+            response = self.helper_control.resume() if config.viewport_enabled else self.helper_control.pause()
+            if not response or not response.success:
+                self.helper_control.configure(previous)
+                self._set_error("Failed to change helper video suspension")
+                return False
+        self.config = config
         self.viewport_capture.set_shared_memory_path(self.helper_process.config.shared_memory_path)
         self.viewport_capture.configure(
             config.width,
@@ -170,10 +180,11 @@ class StreamSessionManager:
             depth_enabled=config.depth_enabled,
         )
         if self.status.phase == SessionPhase.RUNNING:
-            if config.viewport_enabled:
+            if not self.viewport_capture.is_running():
                 self.viewport_capture.start()
-            else:
-                self.viewport_capture.stop()
+        self.viewport_capture.set_native_capture_enabled(
+            config.viewport_enabled and self.status.phase == SessionPhase.RUNNING
+        )
         self.diagnostics.record("info", "session", "Stream session reconfigured")
         self._sync_viewport_diagnostics()
         return True
@@ -196,13 +207,13 @@ class StreamSessionManager:
     def handle_control_message(self, payload: Any) -> bool:
         return self.control_router.route(payload)
 
-    def capture_tick(self) -> bool:
+    def capture_tick(self, *, force: bool = False) -> bool:
         if self.status.phase != SessionPhase.RUNNING:
             return False
         if not self.config.viewport_enabled:
             return False
 
-        result = self.viewport_capture.capture_tick()
+        result = self.viewport_capture.capture_tick(force=force)
         if result is None:
             return False
 
@@ -222,13 +233,13 @@ class StreamSessionManager:
         except Exception:
             return False
 
-    def capture_tick_native_cached_only(self) -> bool:
+    def capture_tick_native_cached_only(self, *, force: bool = False) -> bool:
         if self.status.phase != SessionPhase.RUNNING:
             return False
         if not self.config.viewport_enabled:
             return False
 
-        result = self.viewport_capture.capture_tick_native_cached_only()
+        result = self.viewport_capture.capture_tick_native_cached_only(force=force)
         if result is None:
             return False
 

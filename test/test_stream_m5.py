@@ -356,7 +356,9 @@ class NativeBoundaryTests(unittest.TestCase):
             os.environ[key_strict] = "0"
             sys.modules["c4d"] = _FakeC4D()
             fake_lib = _FakeLib()
-            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle, mock.patch(
+                "stream.native_boundary._symbol_image_path", side_effect=lambda _fn: os.path.realpath(handle.name)
+            ):
                 boundary = NativeCaptureBoundary(
                     enabled=True,
                     library_path=handle.name,
@@ -443,7 +445,9 @@ class NativeBoundaryTests(unittest.TestCase):
         try:
             os.environ[key] = "2026000"
             sys.modules["c4d"] = _FakeC4D()
-            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+            with tempfile.NamedTemporaryFile(suffix=".xlib") as handle, mock.patch(
+                "stream.native_boundary._symbol_image_path", side_effect=lambda _fn: os.path.realpath(handle.name)
+            ):
                 boundary = NativeCaptureBoundary(
                     enabled=True,
                     library_path=handle.name,
@@ -507,7 +511,9 @@ class NativeBoundaryTests(unittest.TestCase):
                 {"OMNISCIENT_C4D_NATIVE_REQUIRED_C4D_VERSION": "2026000"},
                 clear=False,
             ):
-                with tempfile.NamedTemporaryFile(suffix=".xlib") as handle:
+                with tempfile.NamedTemporaryFile(suffix=".xlib") as handle, mock.patch(
+                    "stream.native_boundary._symbol_image_path", side_effect=lambda _fn: os.path.realpath(handle.name)
+                ):
                     boundary = NativeCaptureBoundary(
                         enabled=True,
                         library_path=handle.name,
@@ -2467,39 +2473,48 @@ class ViewportModeTests(unittest.TestCase):
         self.assertTrue(second.success)
         self.assertEqual(queue.size(), 2)
 
-    def test_cam_motion_is_ignored_during_plain_timeline_playback(self):
+    def test_cam_motion_is_queued_during_plain_timeline_playback(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
         actions._timeline_playing = True
-        actions._cam_motion_pending = {"type": "cam_motion"}
-        actions._cam_motion_accumulated_delta = [1.0, 2.0, 3.0]
-        actions._cam_motion_enqueued = True
 
         result = actions._handle_cam_motion({"type": "cam_motion", "viewMatrix": {"col0": [1, 0, 0, 0]}})
 
         self.assertTrue(result.success)
-        self.assertEqual(result.message, "Ignored cam_motion during timeline playback")
-        self.assertEqual(queue.size(), 0)
-        self.assertIsNone(actions._cam_motion_pending)
-        self.assertEqual(actions._cam_motion_accumulated_delta, [0.0, 0.0, 0.0])
-        self.assertFalse(actions._cam_motion_enqueued)
+        self.assertEqual(result.message, "Queued cam_motion")
+        self.assertEqual(queue.size(), 1)
+        self.assertIsNotNone(actions._cam_motion_pending)
+        self.assertTrue(actions._timeline_playing)
 
-    def test_cam_fps_is_ignored_during_plain_timeline_playback(self):
+    def test_cam_fps_is_queued_during_plain_timeline_playback(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
         actions._timeline_playing = True
-        actions._last_cam_fps_ts = 123.0
-        actions._coalesced_payloads["cam_fps"] = {"type": "cam_fps"}
-        actions._coalesced_enqueued["cam_fps"] = True
 
         result = actions._handle_cam_fps({"type": "cam_fps", "move": [0, 0, 0], "look": [1, 0]})
 
         self.assertTrue(result.success)
-        self.assertEqual(result.message, "Ignored cam_fps during timeline playback")
-        self.assertEqual(queue.size(), 0)
-        self.assertEqual(actions._coalesced_payloads, {})
-        self.assertEqual(actions._coalesced_enqueued, {})
-        self.assertEqual(actions._last_cam_fps_ts, 0.0)
+        self.assertEqual(result.message, "Queued cam_fps")
+        self.assertEqual(queue.size(), 1)
+        self.assertIn("cam_fps", actions._coalesced_payloads)
+        self.assertTrue(actions._timeline_playing)
+
+    def test_plain_playback_camera_tracks_resume_after_live_input_expires(self):
+        actions = C4DActions(action_queue=MainThreadActionQueue())
+        fake_c4d = self._FakeC4D()
+        doc = fake_c4d.documents.GetActiveDocument()
+        cam = self._FakeCamera(fake_c4d.Ocamera, name="OmniscientCamera")
+        doc.InsertObject(cam)
+        doc.base_draw.scene_camera = cam
+        actions._timeline_playing = True
+        with mock.patch("stream.c4d_actions.c4d", fake_c4d):
+            actions._ensure_vector_track(cam, fake_c4d.ID_BASEOBJECT_POSITION, 0)
+            actions._set_camera_anim_override(doc, cam, manual_active=True, now_mono=1.0)
+            self.assertTrue(actions._camera_anim_override_active)
+            self.assertTrue(all(not track[fake_c4d.ID_CTRACK_ANIMOFF] for track in cam.tracks.values()))
+            actions._set_camera_anim_override(doc, cam, manual_active=False, now_mono=1.5)
+            self.assertFalse(actions._camera_anim_override_active)
+            self.assertTrue(all(track[fake_c4d.ID_CTRACK_ANIMOFF] for track in cam.tracks.values()))
 
     def test_recording_playback_control_disables_camera_track_animation(self):
         actions = C4DActions(action_queue=MainThreadActionQueue())

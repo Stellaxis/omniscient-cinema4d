@@ -55,6 +55,7 @@ class HelperControlClient:
         with self._lock:
             self.close()
             while time.monotonic() <= deadline:
+                sock = None
                 try:
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     sock.settimeout(0.25)
@@ -62,6 +63,8 @@ class HelperControlClient:
                     self._socket = sock
                     return True
                 except OSError as exc:
+                    if sock is not None:
+                        sock.close()
                     last_error = exc
                     time.sleep(0.05)
             self._socket = None

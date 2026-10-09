@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional
 
 from .c4d_actions import C4DActions
+from .capture_activity import CaptureActivity
 from .control_router import ControlMessageRouter
 from .diagnostics import StreamDiagnostics
 from .helper_control_client import DEFAULT_SOCKET_PATH, HelperControlClient
@@ -30,6 +31,8 @@ from .session_manager import StreamSessionManager
 from .shared_memory import SLOT_PAYLOAD_CAPACITY
 from .signaling_server import LocalSignalingServer, SignalingReadyState, discover_helper_dir
 from .state_publisher import StatePublisher
+from .artifacts import bundled_helper
+from .timeline_protocol import PROTOCOL_VERSION
 
 
 logger = logging.getLogger(__name__)
@@ -135,6 +138,8 @@ class StreamRuntime:
         self._lock = threading.RLock()
         self._event_state_lock = threading.Lock()
         self._event_state = MainThreadEventState()
+        self._capture_request_pending = False
+        self._capture_activity = CaptureActivity()
         self._poll_stop = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
@@ -272,28 +277,28 @@ class StreamRuntime:
             str(os.environ.get("OMNISCIENT_C4D_DEBUG_PERF_LOGS", "0")).strip().lower()
             in ("1", "true", "yes", "on")
         )
-        # Performance profile toggle:
-        # - "ab"/"ab60": enforce high-FPS floor for controlled perf A/B runs.
-        # - "production"/"prod": keep a stable high-FPS baseline unless explicitly
-        #   opted into adaptive pacing via env overrides.
+        # C4D production capture has one 30 fps budget, including recording.
+        # Keep legacy profile names for diagnostics, but never raise the sender
+        # above that budget in response to a phone preference or environment.
         perf_profile = str(os.environ.get("OMNISCIENT_C4D_PERF_PROFILE", "production")).strip().lower()
         if perf_profile in ("production", "prod"):
             self._perf_profile = "production"
-            profile_floor_default = 60
+            profile_floor_default = 30
             profile_adaptive_capture_default = False
         else:
             self._perf_profile = "ab"
-            profile_floor_default = 60
+            profile_floor_default = 30
             profile_adaptive_capture_default = False
 
         # Allow explicit override while providing profile-appropriate defaults.
-        self._target_fps_floor = max(
+        self._target_fps_ceiling = 30
+        self._target_fps_floor = min(self._target_fps_ceiling, max(
             1,
             self._safe_int(
                 os.environ.get("OMNISCIENT_C4D_TARGET_FPS_FLOOR", str(profile_floor_default)),
                 profile_floor_default,
             ),
-        )
+        ))
         if "OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE" not in os.environ:
             os.environ["OMNISCIENT_C4D_ADAPTIVE_CAPTURE_RATE"] = (
                 "1" if profile_adaptive_capture_default else "0"
@@ -325,7 +330,7 @@ class StreamRuntime:
             "OMNISCIENT_C4D_RECEIVER_ADAPTIVE_LOG_INTERVAL_S", 5.0, min_value=0.5
         )
         self._receiver_latency_resync_cooldown_s = self._env_float(
-            "OMNISCIENT_C4D_RECEIVER_RESYNC_COOLDOWN_S", 2.5, min_value=0.0
+            "OMNISCIENT_C4D_RECEIVER_RESYNC_COOLDOWN_S", 10.0, min_value=0.0
         )
         self._direct_native_capture_pump = (
             str(os.environ.get("OMNISCIENT_C4D_DIRECT_NATIVE_CAPTURE_PUMP", "0")).strip().lower()
@@ -351,6 +356,9 @@ class StreamRuntime:
             "OMNISCIENT_C4D_VIEWPORT_SWITCH_CAPTURE_IDLE_WAIT_S",
             0.05,
             min_value=0.0,
+        )
+        self._record_start_capture_suspend_s = self._env_float(
+            "OMNISCIENT_C4D_RECORD_START_CAPTURE_SUSPEND_S", 0.02, min_value=0.0,
         )
         self._viewport_switch_refresh_delay_s = self._env_float(
             "OMNISCIENT_C4D_VIEWPORT_SWITCH_REFRESH_DELAY_S",
@@ -406,6 +414,7 @@ class StreamRuntime:
             executable_path=helper_path,
             shared_memory_path=os.environ.get("OMNISCIENT_C4D_SHM_PATH", DEFAULT_SHM_PATH),
             socket_path=os.environ.get("OMNISCIENT_C4D_HELPER_SOCKET", DEFAULT_SOCKET_PATH),
+            tcp_port=int(os.environ.get("OMNISCIENT_C4D_HELPER_TCP_PORT", "8765")),
             log_level=os.environ.get("OMNISCIENT_C4D_HELPER_LOG_LEVEL", "info"),
             use_webrtc=True,
         )
@@ -420,6 +429,7 @@ class StreamRuntime:
         self.diagnostics = StreamDiagnostics()
         self.state_publisher = StatePublisher()
         self.actions = C4DActions(state_callback=self._publish_state)
+        self.actions.record_start_finished_callback = self._finish_camera_record_transition
         self.router = ControlMessageRouter()
         self.helper_process = HelperProcess(process_config)
         self.helper_control = HelperControlClient(socket_path=process_config.socket_path)
@@ -442,10 +452,11 @@ class StreamRuntime:
 
         if "OMNISCIENT_C4D_TARGET_FPS" in os.environ:
             try:
-                self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "60")))
+                self.session.config.target_fps = max(1, int(os.environ.get("OMNISCIENT_C4D_TARGET_FPS", "30")))
             except (TypeError, ValueError):
-                self.session.config.target_fps = 60
-        self.session.config.target_fps = max(int(self._target_fps_floor), int(self.session.config.target_fps))
+                self.session.config.target_fps = 30
+        self.session.config.target_fps = min(self._target_fps_ceiling,
+                                           max(int(self._target_fps_floor), int(self.session.config.target_fps)))
         self.actions.set_target_fps(self.session.config.target_fps)
 
         if "OMNISCIENT_C4D_VIEWPORT_ENABLED" in os.environ:
@@ -487,6 +498,10 @@ class StreamRuntime:
         explicit = os.environ.get("OMNISCIENT_HELPER_BIN")
         if explicit:
             return explicit
+
+        packaged = bundled_helper()
+        if packaged:
+            return packaged
 
         helper_dir = discover_helper_dir()
         if helper_dir:
@@ -590,12 +605,15 @@ class StreamRuntime:
             "scan",
             "timeline",
             "viewport_mode",
+            "render_mode",
             "config",
             "focal_length",
             "camera_record",
             "playerReady",
             "clock_sync_ping",
             "latency_report",
+            "controls_only",
+            "timeline_state_request",
         )
         for msg_type in handled_types:
             self.router.register_handler(msg_type, self._dispatch_action)
@@ -603,6 +621,16 @@ class StreamRuntime:
 
     def _dispatch_action(self, payload: Dict[str, Any]) -> None:
         msg_type = str(payload.get("type", "")).strip()
+        if msg_type == "timeline_state_request":
+            reason = str(payload.get("reason", "requested"))[:96]
+            self.actions.queue_timeline_snapshot(reason=reason, force=True)
+            self._post_main_thread_event()
+            return
+        if msg_type == "controls_only":
+            self._apply_stream_config(payload)
+            self.actions.queue_timeline_snapshot(reason="controls_only", force=True)
+            self._post_main_thread_event()
+            return
         recv_epoch_ns = time.time_ns()
         if msg_type == "clock_sync_ping":
             self._record_clock_sync_ping(payload, recv_epoch_ns)
@@ -620,7 +648,7 @@ class StreamRuntime:
             self.diagnostics.increment("control_messages_dropped_paused")
             return
 
-        if msg_type == "viewport_mode":
+        if msg_type in ("viewport_mode", "render_mode"):
             self._prepare_viewport_mode_transition(payload)
         elif msg_type == "camera_record":
             self._prepare_camera_record_transition(payload)
@@ -630,7 +658,7 @@ class StreamRuntime:
             self.diagnostics.record("warning", "control", result.message, {"type": msg_type})
         else:
             self.diagnostics.increment("control_messages_applied")
-            if msg_type == "viewport_mode":
+            if msg_type in ("viewport_mode", "render_mode"):
                 self._post_main_thread_event()
 
         if msg_type == "config":
@@ -667,6 +695,7 @@ class StreamRuntime:
             )
             return
         logger.info("Received goodbye from iOS; triggering immediate session recovery")
+        self._publish_state("goodbye_ack", {"sessionInstanceId": goodbye_session_instance, "ts": time.time()})
         self.diagnostics.record("info", "runtime", "iOS goodbye received")
         self._suppress_watchdogs(5.0)
         self._request_session_recovery("ios_goodbye", immediate=True)
@@ -722,7 +751,7 @@ class StreamRuntime:
         action = str(payload.get("action", "")).strip().lower()
         if action != "start":
             return
-        suspend_s = float(self._viewport_switch_capture_suspend_s)
+        suspend_s = float(self._record_start_capture_suspend_s)
         wait_s = float(self._viewport_switch_capture_idle_wait_s)
         if suspend_s > 0.0:
             self._suspend_capture(suspend_s)
@@ -740,6 +769,15 @@ class StreamRuntime:
                 "(wait_ms=%.0f).",
                 wait_s * 1000.0,
             )
+
+    def _finish_camera_record_transition(self) -> None:
+        # Run after the main-thread record setup/redraw, not on packet receipt:
+        # give the viewport encoders a short settling interval. Reusing the
+        # full viewport/camera switch's 120 ms guard dropped four video frames.
+        suspend_s = float(self._record_start_capture_suspend_s)
+        if suspend_s > 0.0:
+            self._suspend_capture(suspend_s)
+            self.session.suspend_native_capture_for_ms(max(1, int(round(suspend_s * 1000))))
 
     def _schedule_viewport_switch_refresh(self, delay_s: float) -> None:
         delay = max(0.0, float(delay_s))
@@ -774,7 +812,7 @@ class StreamRuntime:
         self.diagnostics.set_counter("receiver_high_latency_streak", 0)
         self.diagnostics.set_gauge(
             "effective_capture_fps",
-            max(1.0, float(getattr(self.session.config, "target_fps", 60) or 60.0)),
+            max(1.0, float(getattr(self.session.config, "target_fps", 30) or 30.0)),
         )
         if reason:
             self.diagnostics.record(
@@ -787,6 +825,14 @@ class StreamRuntime:
     def _apply_stream_config(self, payload: Dict[str, Any]) -> None:
         current = self.session.config
         cfg = StreamConfig.from_dict(current.to_dict())
+        viewport = self._parse_bool(payload.get("viewport_enabled", payload.get("viewportEnabled")))
+        controls_only = self._parse_bool(payload.get("controls_only", payload.get("controlsOnly")))
+        if controls_only is None and payload.get("type") == "controls_only":
+            controls_only = self._parse_bool(payload.get("enabled"))
+        if controls_only is not None:
+            cfg.viewport_enabled = not controls_only
+        elif viewport is not None:
+            cfg.viewport_enabled = viewport
 
         resolution = str(payload.get("resolution", "")).strip().lower()
         aspect = self._parse_aspect_ratio(payload.get("aspectRatio", payload.get("aspect_ratio")))
@@ -794,9 +840,9 @@ class StreamRuntime:
         if fps_value is not None:
             cfg.target_fps = max(
                 int(self._target_fps_floor),
-                min(self._safe_int(fps_value, cfg.target_fps), 120),
+                min(self._safe_int(fps_value, cfg.target_fps), self._target_fps_ceiling),
             )
-        cfg.target_fps = max(int(self._target_fps_floor), int(cfg.target_fps))
+        cfg.target_fps = min(self._target_fps_ceiling, max(int(self._target_fps_floor), int(cfg.target_fps)))
 
         telemetry_toggle = self._parse_bool(
             payload.get("latency_telemetry_enabled", payload.get("latencyTelemetryEnabled"))
@@ -868,11 +914,15 @@ class StreamRuntime:
             return
 
         try:
-            self.session.configure_session(cfg)
+            if not self.session.configure_session(cfg):
+                self.diagnostics.increment("config_apply_failures")
+                return
             self._last_applied_config_signature = signature
+            self._control_only_mode = not cfg.viewport_enabled
             self.actions.set_target_fps(cfg.target_fps)
+            self.actions.viewport_aspect_ratio = float(cfg.width) / max(1, cfg.height)
             self.actions.set_latency_telemetry_enabled(cfg.latency_telemetry_enabled)
-            if self.session.status.phase == SessionPhase.RUNNING:
+            if self.session.status.phase == SessionPhase.RUNNING and cfg.viewport_enabled:
                 self.helper_control.request_keyframe(timeout_s=1.0)
             self.diagnostics.record(
                 "info",
@@ -964,6 +1014,10 @@ class StreamRuntime:
 
     def _sync_effective_pause_transition(self) -> None:
         effective_paused = self._is_effectively_paused()
+        self.session.viewport_capture.set_native_capture_enabled(
+            not effective_paused and self.session.config.viewport_enabled
+            and self.session.status.phase == SessionPhase.RUNNING
+        )
         previous = self._effective_paused_last
         if previous is None:
             self._effective_paused_last = effective_paused
@@ -1165,7 +1219,8 @@ class StreamRuntime:
                 logger.exception("Failed updating viewport control trace")
             return
         if msg_type == "timeline_state":
-            stable_payload = {key: value for key, value in payload.items() if key != "ts"}
+            force = bool(payload.get("__force_snapshot", False))
+            stable_payload = {key: value for key, value in payload.items() if key not in ("ts", "__force_snapshot", "snapshot_reason")}
             try:
                 signature = json.dumps(stable_payload, sort_keys=True, separators=(",", ":"))
             except Exception:
@@ -1173,7 +1228,7 @@ class StreamRuntime:
             now = time.monotonic()
             unchanged_interval_s = float(self._timeline_unchanged_publish_interval_s)
             if (
-                signature == self._last_timeline_state_signature
+                not force and signature == self._last_timeline_state_signature
                 and unchanged_interval_s > 0.0
                 and (now - self._last_timeline_state_publish_ts) < unchanged_interval_s
             ):
@@ -1196,6 +1251,23 @@ class StreamRuntime:
                     telemetry_enabled,
                 )
         enriched = dict(payload)
+        enriched.pop("__force_snapshot", None)
+        if msg_type == "timeline_state":
+            enriched.update({
+                "sequence": self._timeline_state_send_count,
+                "protocolVersion": PROTOCOL_VERSION,
+                "remote_app": "c4d",
+                "controls_only": not self.session.config.viewport_enabled,
+                "viewport_enabled": self.session.config.viewport_enabled,
+                "paused": self._is_effectively_paused(),
+            })
+            # The iOS add-on version floor belongs to Blender. C4D advertises
+            # common capabilities by protocol version and its own version separately.
+            try:
+                from plugin_version import PLUGIN_INFO
+                enriched["pluginVersion"] = PLUGIN_INFO["version"]
+            except ImportError:
+                pass
         enriched["type"] = msg_type
         self.state_publisher.publish(msg_type, enriched)
 
@@ -1391,6 +1463,7 @@ class StreamRuntime:
 
             if self._stream_overlay_suppress:
                 self.actions.restore_viewport_overlays()
+            self.actions.queue_release_live_camera()
             self.diagnostics.record("info", "runtime", "Stream runtime stopped")
             self._post_main_thread_event()
             return ok
@@ -1535,6 +1608,7 @@ class StreamRuntime:
         self._poll_thread = None
         self._capture_thread = None
         self._recovery_thread = None
+        self._capture_activity.set_active(False)
 
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
@@ -1558,14 +1632,30 @@ class StreamRuntime:
             self._poll_stop.wait(self._poll_interval_s)
 
     def _capture_pump_loop(self) -> None:
+        try:
+            self._run_capture_clock()
+        finally:
+            self._capture_activity.set_active(False)
+
+    def _run_capture_clock(self) -> None:
         next_deadline = 0.0
         while not self._poll_stop.is_set():
             try:
+                now = time.monotonic()
+                if self._capture_suspended(now):
+                    # A brief scene-transition guard is not a paused stream.
+                    # Preserve the clock and wake at its expiry; the generic
+                    # 50 ms idle wait can otherwise turn a 20 ms guard into a
+                    # three-frame hole at record start.
+                    self._poll_stop.wait(max(0.001, min(0.05, self._capture_suspended_until - now)))
+                    continue
                 if not self._should_pump_capture():
+                    self._capture_activity.set_active(False)
                     next_deadline = 0.0
                     self._poll_stop.wait(0.05)
                     continue
 
+                self._capture_activity.set_active(True)
                 interval = 1.0 / max(1.0, float(self._effective_capture_fps(time.monotonic())))
 
                 now = time.monotonic()
@@ -1580,7 +1670,7 @@ class StreamRuntime:
                 self._queue_periodic_timeline_snapshot()
                 if self._use_worker_native_capture():
                     if self._continuous_redraw_enabled:
-                        self.actions.request_redraw()
+                        self.actions.request_redraw(document_changed=False)
                     # Keep main-thread events flowing so redraw requests and action
                     # drains are not starved while worker-thread cached capture runs.
                     self._post_main_thread_event()
@@ -1591,7 +1681,7 @@ class StreamRuntime:
                         self._capture_tick_last_stall_log_ts = 0.0
                         self._capture_tick_last_thread_id = threading.get_ident()
                     try:
-                        self.session.capture_tick_native_cached_only()
+                        self.session.capture_tick_native_cached_only(force=True)
                     finally:
                         capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
                         with self._capture_watchdog_lock:
@@ -1609,13 +1699,19 @@ class StreamRuntime:
                                 self._capture_tick_slow_warn_s * 1000.0,
                             )
                 else:
+                    # The pump owns the frame clock. A delayed main-thread event
+                    # must not hit a second, independently phased capture gate.
+                    # Coalesce missed requests rather than replaying a burst.
+                    with self._event_state_lock:
+                        self._capture_request_pending = True
                     self._post_main_thread_event()
                 next_deadline += interval
                 if next_deadline <= now:
                     missed = int((now - next_deadline) / interval) + 1
                     next_deadline += float(missed) * interval
-                # Keep wakeups tight and let fixed-phase cadence control effective rate.
-                self._poll_stop.wait(0.001)
+                # The next iteration waits directly for the next frame deadline.
+                # An extra 1 ms sleep here doubles wakeups and can itself be
+                # deferred past the frame budget when C4D runs in the background.
             except Exception:
                 logger.exception("Stream capture pump error")
                 self._poll_stop.wait(0.25)
@@ -2092,6 +2188,10 @@ class StreamRuntime:
             return
         if str(payload.get("source", "")).strip() != "ios_receiver":
             return
+        # Presentation counters have no latency window. They must not replace
+        # detailed receiver metrics or reset a pressure streak with zero FPS.
+        if str(payload.get("report_kind", "")).strip() == "presentation":
+            return
 
         self._last_receiver_latency_metrics = dict(payload)
         self._last_receiver_latency_metrics_ts = time.monotonic()
@@ -2162,14 +2262,19 @@ class StreamRuntime:
         )
 
         max_video_hotspot_p95 = max(video_e2e_raw_p95, video_e2e_p95)
-        if max_video_hotspot_p95 > 45.0 or camera_e2e_p95 > 35.0 or receiver_pressure:
+        # Ordinary 30 fps capture/encode/presentation already takes more than
+        # 45 ms. Requesting an IDR for that healthy latency creates needless
+        # transport work. Match the validated Blender guard for sustained,
+        # clock-synchronized video latency; cadence pressure remains separate.
+        high_video_latency = bool(payload.get("clock_synced")) and max_video_hotspot_p95 >= 180.0
+        if high_video_latency or receiver_pressure:
             self._receiver_high_latency_streak += 1
         else:
             self._receiver_high_latency_streak = 0
         self.diagnostics.set_counter("receiver_high_latency_streak", self._receiver_high_latency_streak)
 
         now_mono = time.monotonic()
-        should_request_resync = severe_receiver_pressure or self._receiver_high_latency_streak >= 2
+        should_request_resync = severe_receiver_pressure or self._receiver_high_latency_streak >= 3
         if should_request_resync and (
             now_mono - float(self._last_receiver_latency_resync_ts)
         ) >= float(self._receiver_latency_resync_cooldown_s):
@@ -2391,15 +2496,25 @@ class StreamRuntime:
                 self.diagnostics.increment("main_thread_backlog_reposts")
                 self._post_main_thread_event()
 
+            should_pump_capture = self._should_pump_capture()
+            with self._event_state_lock:
+                capture_requested = self._capture_request_pending
+                self._capture_request_pending = False
+            should_capture_on_main = (capture_requested and should_pump_capture
+                                      and (not self._use_worker_native_capture()))
+
             try:
-                if self.actions.flush_redraw():
-                    self.diagnostics.increment("main_thread_event_add_calls")
+                # While main-thread video is active, extra controls/status
+                # callbacks leave redraw pending for the next frame ticket.
+                # They cannot shift its cadence or issue an adjacent redraw.
+                redraw_due = (should_capture_on_main or not should_pump_capture
+                              or self._use_worker_native_capture())
+                if redraw_due and self.actions.flush_redraw(capture_due=should_capture_on_main):
+                    self.diagnostics.increment("main_thread_redraw_flushes")
             except Exception:
                 logger.exception("Flushing redraw request failed on main thread")
 
             try:
-                should_pump_capture = self._should_pump_capture()
-                should_capture_on_main = should_pump_capture and (not self._use_worker_native_capture())
                 if should_capture_on_main:
                     capture_started = time.monotonic()
                     with self._capture_watchdog_lock:
@@ -2408,7 +2523,7 @@ class StreamRuntime:
                         self._capture_tick_last_stall_log_ts = 0.0
                         self._capture_tick_last_thread_id = threading.get_ident()
                     try:
-                        self.session.capture_tick()
+                        self.session.capture_tick(force=True)
                     finally:
                         capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
                         with self._capture_watchdog_lock:
@@ -2426,7 +2541,7 @@ class StreamRuntime:
                                 self._capture_tick_slow_warn_s * 1000.0,
                             )
                 if should_capture_on_main and self._continuous_redraw_enabled:
-                    self.actions.request_redraw()
+                    self.actions.request_redraw(document_changed=False)
             except Exception:
                 logger.exception("Stream capture tick failed on main thread")
 

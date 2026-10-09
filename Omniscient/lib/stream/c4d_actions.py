@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .timeline_protocol import timeline_payload
+
 try:
     import c4d  # type: ignore
 except ImportError:
@@ -95,8 +97,19 @@ class C4DActions:
     ):
         self.action_queue = action_queue or MainThreadActionQueue()
         self.state_callback = state_callback
+        self.record_start_finished_callback: Optional[Callable[[], None]] = None
+        self._keyframe_camera = None
+        self._keyframe_fps = 0
+        self._keyframe_counts = ()
+        self._keyframe_curves = ()
+        self._keyframe_dirty = ()
+        self._keyframe_refresh_ts = 0.0
+        self._keyframes = set()
+        self._transform_keyframes = set()
         self._timeline_playing = False
         self._timeline_recording = False
+        self._timeline_range_doc = None
+        self._timeline_end_infinite = False
         self._record_bake_every_frame = False
         self._record_next_frame = -1
         self._record_last_keyed_frame = -1
@@ -112,12 +125,15 @@ class C4DActions:
         self._recording_tick_lock = threading.Lock()
         self._camera_anim_override_active = False
         self._camera_anim_override_cam_name = ""
+        self._camera_anim_override_cam = None
+        self._camera_anim_override_doc = None
         self._camera_anim_override_track_states: Dict[Any, bool] = {}
         self._camera_manual_active_until = 0.0
         self._camera_manual_control_hold_s = 0.25
         self._current_focal_mm = 35.0
         self._latency_telemetry_enabled = False
         self._redraw_pending = False
+        self._document_update_pending = False
         self._redraw_lock = threading.Lock()
         self._coalesced_lock = threading.Lock()
         self._coalesced_payloads: Dict[str, Dict[str, Any]] = {}
@@ -145,10 +161,16 @@ class C4DActions:
             pass
         self._min_redraw_interval_s = 1.0 / (self._redraw_hz_override or 30.0)
         self._last_redraw_ts = 0.0
+        # Video already draws the active view every frame. Document-wide
+        # notifications refresh editor panels at ten Hz without queuing a
+        # second draw on every AR/joystick/recording frame.
+        self._min_document_update_interval_s = 0.1
+        self._last_document_update_ts: Optional[float] = None
 
         # Orbit-around-pivot state for touch camera control.
         # Lazy-initialized on first touch cam_fps from camera's current pose.
         self._orbit_pivot = None        # c4d.Vector or None
+        self._orbit_offset = None       # actual camera-to-pivot offset
         self._orbit_distance = 5.0
         self._orbit_rot = None          # c4d.Matrix or None — tracked orientation (like Blender's quaternion)
         self._orbit_default_target_distance = 5.0
@@ -160,6 +182,9 @@ class C4DActions:
         # Sticky viewport input mode — coalescing can drop fields from
         # payloads that only include viewportInputMode on gesture begin.
         self._last_viewport_input_mode = ""
+        self._last_move_mode = "fixed"
+        self._last_move_multiplier = 1.0
+        self.viewport_aspect_ratio = 16.0 / 9.0
         # Local dt tracking (like Blender) — more accurate than remote dt
         # because coalescing can merge multiple messages into one apply.
         self._last_cam_fps_ts = 0.0
@@ -176,6 +201,18 @@ class C4DActions:
         self._ar_prev_current_yaw = None
         self._ar_unwrapped_yaw_delta = 0.0
         self._ar_prev_motion_rx_ts = 0.0
+        self._ar_active_until = 0.0
+        self._ar_final_rotation = None
+        self._ar_joystick_yaw = 0.0
+        self._ar_last_translation_total = None
+        self._ar_rebase_next_translation_total = False
+        self._ar_rebase_next_rotation = False
+        self._ar_initial_view_matrix = None
+        self._ar_applied_samples = 0
+        self._ar_applied_motion_seq = 0
+        self._fps_applied_samples = 0
+        self._cam_motion_last_rx_seq = 0
+        self._cam_motion_rx_origin_id = None
         self._stabilization_config_version = 0
         self._stabilize_rotation = False
         self._rotation_strength = 0.35
@@ -1028,12 +1065,13 @@ class C4DActions:
         if trace:
             self._emit_state("control_trace_applied", trace)
 
-    def _request_redraw(self) -> None:
+    def _request_redraw(self, *, document_changed: bool = True) -> None:
         with self._redraw_lock:
             self._redraw_pending = True
+            self._document_update_pending |= bool(document_changed)
 
-    def request_redraw(self) -> None:
-        self._request_redraw()
+    def request_redraw(self, *, document_changed: bool = True) -> None:
+        self._request_redraw(document_changed=document_changed)
 
     def _finalize_scan_redraw(self) -> None:
         if c4d is None:
@@ -1053,6 +1091,7 @@ class C4DActions:
         When *animate* is True the ``DRAWFLAGS_NO_ANIMATION`` flag is omitted
         so that C4D evaluates keyframes / expressions at the current time —
         required after a timeline seek or step.
+
         """
         try:
             draw_views = getattr(c4d_mod, "DrawViews", None)
@@ -1068,10 +1107,11 @@ class C4DActions:
     def _refresh_camera_view_after_control(self, *, animate: bool = False) -> None:
         if c4d is None:
             return
-        if self._timeline_recording and self._timeline_playing:
-            self._request_redraw()
-            return
-        self._sync_draw_views(c4d, animate=animate)
+        # AR and joystick inputs can each arrive at 60 Hz. Render their shared
+        # latest pose once on the 30 fps video clock instead of drawing per
+        # packet. Controls-only still queues C4D's throttled EventAdd redraw.
+        if animate:
+            self._sync_draw_views(c4d, animate=True)
         self._request_redraw()
 
     def _submit_coalesced_action(
@@ -1201,38 +1241,76 @@ class C4DActions:
 
         self.action_queue.submit(_drain_pending_scan)
 
-    def flush_redraw(self) -> bool:
-        """Issue at most one EventAdd call for all actions applied in this cycle."""
+    def flush_redraw(self, *, capture_due: bool = False) -> bool:
+        """Complete video draws; notify C4D only when document data changes."""
         if not self._eventadd_redraw_enabled:
             with self._redraw_lock:
                 self._redraw_pending = False
+                self._document_update_pending = False
             return False
         if c4d is None:
             with self._redraw_lock:
                 self._redraw_pending = False
+                self._document_update_pending = False
             return False
 
         now = time.monotonic()
         should_redraw = False
+        document_update_due = False
         with self._redraw_lock:
             if not self._redraw_pending:
                 return False
-            if (now - self._last_redraw_ts) < self._min_redraw_interval_s:
+            # A video-clock ticket already limits refreshes to the stream rate.
+            # A second relative throttle loses frames when a callback arrives
+            # just before its own deadline, or an extra control callback shifts
+            # its phase. Preserve explicit redraw-rate investigation overrides.
+            if (not (capture_due and self._redraw_hz_override is None)
+                    and (now - self._last_redraw_ts) < self._min_redraw_interval_s):
                 return False
             self._redraw_pending = False
+            document_update_due = self._document_update_pending or not capture_due
+            self._document_update_pending = False
+            if (capture_due and document_update_due
+                    and self._last_document_update_ts is not None
+                    and now - self._last_document_update_ts < self._min_document_update_interval_s):
+                document_update_due = False
+                # Retain edits until a later ticket can notify C4D. The video
+                # draw below still uses the latest camera pose this frame.
+                self._document_update_pending = True
             self._last_redraw_ts = now
             should_redraw = True
 
         if not should_redraw:
             return False
         try:
-            force_redraw = getattr(c4d, "EVENT_FORCEREDRAW", None)
-            if force_redraw is None:
-                c4d.EventAdd()
-            else:
-                c4d.EventAdd(int(force_redraw))
+            if document_update_due:
+                # Live camera edits need complete document updates even while
+                # the timeline is stopped. Ordinary notifications alone can
+                # stall C4D's editor processing during continuous motion.
+                # Keep them queued behind an in-progress draw and retain the
+                # ten-Hz notification limit; video still completes at 30 Hz.
+                redraw_flags = int(getattr(c4d, "EVENT_FORCEREDRAW", 0))
+                if capture_due:
+                    redraw_flags |= int(getattr(c4d, "EVENT_ENQUEUE_REDRAW", 0))
+                if redraw_flags:
+                    c4d.EventAdd(redraw_flags)
+                else:
+                    c4d.EventAdd()
+                with self._redraw_lock:
+                    self._last_document_update_ts = now
+            if capture_due:
+                # EventAdd is consumed after this callback returns. Complete
+                # the active view on the video clock before copying its cache.
+                # Skipping an active threaded draw did not sustain fresh
+                # recording images in phone qualification; retain completion.
+                # Native copies retain their post-draw safety guard.
+                self._sync_draw_views(c4d)
             return True
         except Exception:
+            if document_update_due:
+                with self._redraw_lock:
+                    self._document_update_pending = True
+                    self._redraw_pending = True
             return False
 
     def clear_live_control_buffers(self) -> None:
@@ -1241,6 +1319,8 @@ class C4DActions:
             self._cam_motion_pending = None
             self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
             self._cam_motion_enqueued = False
+            self._cam_motion_last_rx_seq = 0
+            self._cam_motion_rx_origin_id = None
         with self._coalesced_lock:
             self._coalesced_payloads.clear()
             self._coalesced_enqueued.clear()
@@ -1259,6 +1339,8 @@ class C4DActions:
             self._filter_last_ts = 0.0
         with self._redraw_lock:
             self._redraw_pending = False
+            self._document_update_pending = False
+            self._last_document_update_ts = None
         self._last_cam_fps_ts = 0.0
 
     @staticmethod
@@ -1283,6 +1365,7 @@ class C4DActions:
         if c4d is None:
             return int(frame)
 
+        self._extend_recording_range(doc, fps, int(frame))
         start, end = self._timeline_bounds(doc, fps)
         clamped = max(start, min(int(frame), end))
         target = c4d.BaseTime(clamped, fps)
@@ -1290,7 +1373,7 @@ class C4DActions:
         set_doc_time = getattr(c4d.documents, "SetDocumentTime", None)
         if callable(set_doc_time):
             try:
-                if set_doc_time(doc, target):
+                if set_doc_time(doc, target) and int(doc.GetTime().GetFrame(fps)) == clamped:
                     return clamped
             except Exception:
                 pass
@@ -1300,6 +1383,21 @@ class C4DActions:
         except Exception:
             pass
         return clamped
+
+    def _is_timeline_end_infinite(self, doc: Any) -> bool:
+        return bool(self._timeline_end_infinite and doc == self._timeline_range_doc)
+
+    def _extend_recording_range(self, doc: Any, fps: int, frame: int) -> None:
+        # C4D has finite document/preview ranges. Keep an adaptive recording
+        # range ahead of the playhead so native playback cannot wrap at its end.
+        if c4d is None or not self._timeline_recording or not self._is_timeline_end_infinite(doc):
+            return
+        _, end = self._timeline_bounds(doc, fps)
+        if int(frame) + 2 * fps < end:
+            return
+        end = max(end, int(frame)) + max(120, 10 * fps)
+        doc.SetMaxTime(c4d.BaseTime(end, fps))
+        doc.SetLoopMaxTime(c4d.BaseTime(end, fps))
 
     @staticmethod
     def _set_timeline_playback(doc: Any, playing: bool, forward: bool = True) -> bool:
@@ -1314,7 +1412,57 @@ class C4DActions:
         except Exception:
             return False
 
-    def _emit_timeline_state_for_doc(self, doc: Any) -> None:
+    @staticmethod
+    def _curve_key_dirty(curve: Any) -> Optional[int]:
+        # CCurve.SetKeyDirty uses CHILDREN, including same-count key moves.
+        flags = (int(getattr(c4d, "DIRTYFLAGS_DATA", 0))
+                 | int(getattr(c4d, "DIRTYFLAGS_CHILDREN", 0)))
+        if not flags:
+            return None
+        try:
+            return int(curve.GetDirty(flags))
+        except Exception:
+            return None
+
+    def _camera_keyframes(self, cam: Any, fps: int, *, force: bool = False):
+        tracks = self._iter_camera_tracks(cam)
+        curves = []
+        for track in tracks:
+            try:
+                curve = track.GetCurve()
+                desc = track.GetDescriptionID()
+                curves.append((desc[0].id, curve, curve.GetKeyCount()))
+            except Exception:
+                continue
+        counts = tuple((desc, count) for desc, _, count in curves)
+        curve_objects = tuple(curve for _, curve, _ in curves)
+        dirty = tuple(self._curve_key_dirty(curve) for curve in curve_objects)
+        dirty_supported = all(value is not None for value in dirty)
+        now = time.monotonic()
+        if (force or cam != self._keyframe_camera or fps != self._keyframe_fps
+                or counts != self._keyframe_counts or curve_objects != self._keyframe_curves
+                or dirty != self._keyframe_dirty
+                or (not dirty_supported and now - self._keyframe_refresh_ts >= 2.0)):
+            self._keyframes = set()
+            self._transform_keyframes = set()
+            transform_ids = {getattr(c4d, name, -1) for name in (
+                "ID_BASEOBJECT_POSITION", "ID_BASEOBJECT_ROTATION", "ID_BASEOBJECT_SCALE",
+                "ID_BASEOBJECT_REL_POSITION", "ID_BASEOBJECT_REL_ROTATION", "ID_BASEOBJECT_REL_SCALE",
+            )}
+            for desc, curve, count in curves:
+                frames = {int(curve.GetKey(i).GetTime().GetFrame(fps)) for i in range(count)}
+                self._keyframes.update(frames)
+                if desc in transform_ids:
+                    self._transform_keyframes.update(frames)
+            self._keyframe_camera = cam
+            self._keyframe_fps = fps
+            self._keyframe_counts = counts
+            self._keyframe_curves = curve_objects
+            self._keyframe_dirty = dirty
+            self._keyframe_refresh_ts = now
+        return self._keyframes, self._transform_keyframes
+
+    def _emit_timeline_state_for_doc(self, doc: Any, *, reason: str = "", force: bool = False) -> None:
         focal_mm = self._sync_focal_length_from_doc(doc, emit=True)
         fps = self._doc_fps(doc)
         start, end = self._timeline_bounds(doc, fps)
@@ -1324,20 +1472,22 @@ class C4DActions:
         except Exception:
             pass
 
+        cam = self._find_camera(doc) if c4d is not None else None
+        keys, transforms = self._camera_keyframes(cam, fps, force=force)
+        state = timeline_payload({
+            "frame": frame, "start": start, "end": end, "fps": fps,
+            "end_infinite": self._is_timeline_end_infinite(doc),
+            "playing": self._timeline_playing, "recording": self._timeline_recording,
+            "focal_length": focal_mm, "mode": self._current_viewport_capture_mode(doc),
+            "render_mode": self._current_render_mode(doc),
+            "latency_telemetry_enabled": bool(self._latency_telemetry_enabled), "ts": time.time(),
+        }, keys, transforms)
+        if force:
+            state["__force_snapshot"] = True
+            state["snapshot_reason"] = reason
         self._emit_state(
             "timeline_state",
-            {
-                "frame": frame,
-                "start": start,
-                "end": end,
-                "fps": fps,
-                "playing": self._timeline_playing,
-                "recording": self._timeline_recording,
-                "focal_length": focal_mm,
-                "mode": self._current_viewport_capture_mode(doc),
-                "latency_telemetry_enabled": bool(self._latency_telemetry_enabled),
-                "ts": time.time(),
-            },
+            state,
         )
 
     def _active_scene_camera_focal_length_mm(self, doc: Any) -> Optional[float]:
@@ -1423,11 +1573,14 @@ class C4DActions:
     def _finish_camera_recording_if_at_end(self, doc: Any, frame: int) -> bool:
         if c4d is None or doc is None:
             return False
+        if self._is_timeline_end_infinite(doc):
+            self._extend_recording_range(doc, self._doc_fps(doc), int(frame))
+            return False
         _start, end = self._timeline_bounds(doc, self._doc_fps(doc))
         if int(frame) < int(end):
             return False
         self._log_camera_record_summary("timeline_end")
-        self._set_camera_anim_override(doc, None, manual_active=False, now_mono=time.monotonic())
+        self._restore_camera_anim_override(doc, None)
         self._timeline_recording = False
         self._timeline_playing = False
         self._reset_camera_record_state()
@@ -1619,11 +1772,12 @@ class C4DActions:
             return None
         fps = self._doc_fps(doc)
         frame_interval = (1.0 / float(fps)) if fps > 0 else (1.0 / 30.0)
-        start, end = self._timeline_bounds(doc, fps)
         try:
             current_frame = int(doc.GetTime().GetFrame(fps))
         except Exception:
-            current_frame = start
+            current_frame = self._timeline_bounds(doc, fps)[0]
+        self._extend_recording_range(doc, fps, max(current_frame, self._record_next_frame))
+        start, end = self._timeline_bounds(doc, fps)
 
         if self._timeline_playing:
             if not include_playback:
@@ -1795,7 +1949,8 @@ class C4DActions:
     def _restore_camera_anim_override(self, doc: Any, cam: Any) -> bool:
         if not self._camera_anim_override_active:
             return False
-        target = cam
+        doc = self._camera_anim_override_doc if self._camera_anim_override_doc is not None else doc
+        target = self._camera_anim_override_cam if self._camera_anim_override_cam is not None else cam
         if target is None and doc is not None:
             try:
                 target = doc.SearchObject(self._camera_anim_override_cam_name)
@@ -1811,6 +1966,8 @@ class C4DActions:
             restored = True
         self._camera_anim_override_active = False
         self._camera_anim_override_cam_name = ""
+        self._camera_anim_override_cam = None
+        self._camera_anim_override_doc = None
         self._camera_anim_override_track_states = {}
         self._camera_manual_active_until = 0.0
         if restored and doc is not None:
@@ -1827,22 +1984,25 @@ class C4DActions:
     def _set_camera_anim_override(self, doc: Any, cam: Any, *, manual_active: bool, now_mono: float) -> None:
         if c4d is None:
             return
-        if not (self._timeline_recording and self._timeline_playing):
-            self._restore_camera_anim_override(doc, cam)
-            return
         if manual_active:
             self._camera_manual_active_until = max(
                 float(self._camera_manual_active_until or 0.0),
                 float(now_mono) + float(self._camera_manual_control_hold_s),
             )
-        override_should_be_active = bool(
+        # At a stopped keyed frame, C4D can evaluate the tracks again on a
+        # redraw. Keep the live pose until a timeline command releases it.
+        # During recording playback retain the existing short gesture hold.
+        override_should_be_active = bool(manual_active or (
+            self._camera_anim_override_active and not self._timeline_playing
+        ) or (
             self._camera_manual_active_until and float(now_mono) < float(self._camera_manual_active_until)
-        )
+        ))
         if not override_should_be_active:
             self._restore_camera_anim_override(doc, cam)
             return
         cam_name = self._camera_object_name(cam)
-        if self._camera_anim_override_active and self._camera_anim_override_cam_name == cam_name:
+        if (self._camera_anim_override_active and self._camera_anim_override_cam == cam
+                and self._camera_anim_override_doc == doc):
             for track in self._iter_camera_tracks(cam):
                 self._apply_camera_anim_override_to_track(cam, track)
             return
@@ -1850,6 +2010,8 @@ class C4DActions:
             self._restore_camera_anim_override(doc, None)
         self._camera_anim_override_active = True
         self._camera_anim_override_cam_name = cam_name
+        self._camera_anim_override_cam = cam
+        self._camera_anim_override_doc = doc
         self._camera_anim_override_track_states = {}
         for track in self._iter_camera_tracks(cam):
             track_id = self._track_identifier(track)
@@ -1986,6 +2148,7 @@ class C4DActions:
             return False
         position = pose_sample.position
         rotation = pose_sample.rotation
+        self._camera_keyframes(cam, fps)
 
         ok_position = True
         ok_rotation = True
@@ -1995,7 +2158,23 @@ class C4DActions:
         for idx, value in enumerate(rotation):
             curve = self._ensure_vector_track(cam, c4d.ID_BASEOBJECT_ROTATION, idx)
             ok_rotation = self._create_or_update_key(doc, curve, frame, fps, value) and ok_rotation
-        return bool(ok_position and ok_rotation)
+        success = bool(ok_position and ok_rotation)
+        if success:
+            self._request_redraw()
+            self._keyframes.add(int(frame))
+            self._transform_keyframes.add(int(frame))
+            try:
+                tracks = self._iter_camera_tracks(cam)
+                self._keyframe_counts = tuple(
+                    (track.GetDescriptionID()[0].id, track.GetCurve().GetKeyCount())
+                    for track in tracks
+                )
+                self._keyframe_curves = tuple(track.GetCurve() for track in tracks)
+                self._keyframe_dirty = tuple(self._curve_key_dirty(curve) for curve in self._keyframe_curves)
+            except Exception:
+                self._keyframe_refresh_ts = 0.0
+                self._keyframe_curves = ()
+        return success
 
     def _tick_camera_recording(self, doc: Any, *, include_playback: bool) -> bool:
         if c4d is None or doc is None or not self._timeline_recording:
@@ -2096,6 +2275,23 @@ class C4DActions:
     def _is_plain_timeline_playback_active(self) -> bool:
         return bool(self._timeline_playing and not self._timeline_recording)
 
+    def _timeline_owns_camera_transform(self, doc: Any, cam: Any) -> bool:
+        """Match Blender/iOS: adjacent camera keys own playback, scene animation does not."""
+        if not self._is_plain_timeline_playback_active() or doc is None or cam is None:
+            return False
+        fps = self._doc_fps(doc)
+        try:
+            frame = int(doc.GetTime().GetFrame(fps))
+            _, end = self._timeline_bounds(doc, fps)
+        except Exception:
+            return False
+        _, transforms = self._camera_keyframes(cam, fps)
+        return frame < end and frame in transforms and frame + 1 in transforms
+
+    def _release_live_input_to_camera_playback(self, doc: Any, cam: Any) -> None:
+        self._restore_camera_anim_override(doc, cam)
+        self._reset_camera_input_state()
+
     def queue_recording_tick(self) -> bool:
         with self._recording_tick_lock:
             if self._recording_tick_enqueued:
@@ -2116,13 +2312,31 @@ class C4DActions:
         self.action_queue.submit(_apply)
         return True
 
-    def queue_timeline_snapshot(self) -> None:
+    def queue_timeline_snapshot(self, *, reason: str = "", force: bool = False) -> None:
         def _apply() -> ActionResult:
             doc = self._active_doc()
             if doc is None:
                 return ActionResult(False, "No active document")
-            self._emit_timeline_state_for_doc(doc)
+            if self._is_plain_timeline_playback_active() and self._camera_anim_override_active:
+                cam = self._find_camera(doc)
+                if self._timeline_owns_camera_transform(doc, cam):
+                    self._release_live_input_to_camera_playback(doc, cam)
+                else:
+                    self._set_camera_anim_override(doc, cam, manual_active=False,
+                                                   now_mono=time.monotonic())
+            self._emit_timeline_state_for_doc(doc, reason=reason, force=force)
             return ActionResult(True, "Published timeline snapshot")
+
+        self.action_queue.submit(_apply)
+
+    def queue_release_live_camera(self) -> None:
+        if not self._camera_anim_override_active:
+            return
+
+        def _apply() -> ActionResult:
+            self._restore_camera_anim_override(self._active_doc(), None)
+            self._reset_camera_input_state()
+            return ActionResult(True, "Released live camera animation")
 
         self.action_queue.submit(_apply)
 
@@ -2135,9 +2349,6 @@ class C4DActions:
         - Per-message deltaTranslation in world space
         """
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
-            if self._is_plain_timeline_playback_active():
-                self.clear_live_control_buffers()
-                return ActionResult(True, "Ignored cam_motion during timeline playback")
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
@@ -2146,10 +2357,19 @@ class C4DActions:
             if not cam:
                 return ActionResult(False, "No camera found")
 
+            if self._timeline_owns_camera_transform(doc, cam):
+                self._release_live_input_to_camera_playback(doc, cam)
+                return ActionResult(True, "Camera keyframes own playback")
+
             view_matrix = current_payload.get("viewMatrix")
             initial_view_matrix = current_payload.get("initialViewMatrix")
             delta_translation = current_payload.get("deltaTranslation")
             origin_id = current_payload.get("originId")
+            translation_total = current_payload.get("translationTotal")
+            if not isinstance(initial_view_matrix, dict):
+                with self._ar_state_lock:
+                    if self._safe_int(origin_id, -1) == self._ar_last_origin_id:
+                        initial_view_matrix = self._ar_initial_view_matrix
 
             if not isinstance(view_matrix, dict):
                 return ActionResult(False, "cam_motion missing viewMatrix")
@@ -2183,6 +2403,7 @@ class C4DActions:
                         )
                         if oid is not None:
                             self._ar_last_origin_id = oid
+                        self._ar_initial_view_matrix = dict(initial_view_matrix)
 
                         # Capture base pose on first frame or origin change.
                         if self._ar_base_yaw is None or origin_changed:
@@ -2190,10 +2411,12 @@ class C4DActions:
                             base_hpb = c4d.utils.MatrixToHPB(mg)
                             self._ar_base_yaw = base_hpb.x
                             self._ar_cam_pos = c4d.Vector(mg.off)
+                            self._ar_joystick_yaw = 0.0
+                            self._ar_last_translation_total = None
                             self._ar_prev_current_yaw = float(current_hpb.x)
-                            self._ar_unwrapped_yaw_delta = self._normalized_angle_rad(
-                                float(current_hpb.x) - float(initial_hpb.x)
-                            )
+                            self._ar_unwrapped_yaw_delta = (0.0 if self._ar_rebase_next_rotation else
+                                self._normalized_angle_rad(float(current_hpb.x) - float(initial_hpb.x)))
+                            self._ar_rebase_next_rotation = False
                             self._ar_prev_motion_rx_ts = float(now_mono)
                             self._filtered_rotation = None
                             self._filtered_translation_delta = None
@@ -2222,6 +2445,8 @@ class C4DActions:
 
                         base_yaw = float(self._ar_base_yaw or 0.0)
                         yaw_delta = float(self._ar_unwrapped_yaw_delta or 0.0)
+                        joystick_yaw = float(self._ar_joystick_yaw)
+                        self._ar_active_until = float(now_mono) + 0.25
                         tracked_cam_pos = (
                             c4d.Vector(self._ar_cam_pos)
                             if self._ar_cam_pos is not None
@@ -2234,6 +2459,19 @@ class C4DActions:
                         prev_filtered_rot = self._filtered_rotation
                         prev_filtered_delta = self._filtered_translation_delta
                         last_filter_ts = float(self._filter_last_ts or 0.0)
+                        # Cumulative translation survives dropped packets and
+                        # mirrored camera/control messages without double moves.
+                        if isinstance(translation_total, (list, tuple)) and len(translation_total) >= 3:
+                            total = c4d.Vector(*(self._safe_float(v) for v in translation_total[:3]))
+                            if self._ar_rebase_next_translation_total:
+                                source_delta = c4d.Vector(0.0, 0.0, 0.0)
+                            else:
+                                source_delta = total - self._ar_last_translation_total if self._ar_last_translation_total is not None else total
+                            self._ar_last_translation_total = c4d.Vector(total)
+                            self._ar_rebase_next_translation_total = False
+                            delta_translation = [source_delta.x, source_delta.y, source_delta.z]
+                        else:
+                            self._ar_last_translation_total = None
 
                     # Heading: base + unwrapped delta. Pitch/bank are absolute AR.
                     final_hpb = c4d.Vector(
@@ -2257,6 +2495,7 @@ class C4DActions:
                                 pass
 
                     final_rot = c4d.utils.HPBToMatrix(final_hpb)
+                    composed_rot = self._ar_rotation_with_joystick(final_rot, joystick_yaw)
 
                     # ── Delta translation ────────────────────────
                     new_off = c4d.Vector(tracked_cam_pos)
@@ -2276,7 +2515,7 @@ class C4DActions:
                         # Rotate by base yaw so movement aligns with C4D world
                         # (AR already reflects physical rotation — like Blender)
                         yaw_rot = c4d.utils.RotAxisToMatrix(
-                            c4d.Vector(0, 1, 0), base_yaw
+                            c4d.Vector(0, 1, 0), base_yaw + joystick_yaw
                         )
                         delta = yaw_rot.MulV(delta)
                         filtered_delta = c4d.Vector(delta)
@@ -2289,14 +2528,17 @@ class C4DActions:
                         new_off = new_off + filtered_delta
 
                     new_mg = c4d.Matrix()
-                    new_mg.v1 = final_rot.v1
-                    new_mg.v2 = final_rot.v2
-                    new_mg.v3 = final_rot.v3
+                    new_mg.v1 = composed_rot.v1
+                    new_mg.v2 = composed_rot.v2
+                    new_mg.v3 = composed_rot.v3
                     new_mg.off = new_off
                     cam.SetMg(new_mg)
+                    self._ar_applied_samples += 1
+                    self._ar_applied_motion_seq = self._safe_int(current_payload.get("motionSeq"), 0)
                     self._record_live_playback_frame(doc, cam, current_payload)
                     with self._ar_state_lock:
                         self._ar_cam_pos = c4d.Vector(new_off)
+                        self._ar_final_rotation = final_rot
                         self._filtered_rotation = final_rot
                         self._filtered_translation_delta = filtered_delta
                         self._filter_last_ts = float(now_mono)
@@ -2313,6 +2555,8 @@ class C4DActions:
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
             cam.SetMg(c4d_world)
+            self._ar_applied_samples += 1
+            self._ar_applied_motion_seq = self._safe_int(current_payload.get("motionSeq"), 0)
             self._record_live_playback_frame(doc, cam, current_payload)
             self._invalidate_orbit()
             self._refresh_camera_view_after_control()
@@ -2321,9 +2565,18 @@ class C4DActions:
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_motion (simple)")
 
-        if self._is_plain_timeline_playback_active():
-            self.clear_live_control_buffers()
-            return ActionResult(True, "Ignored cam_motion during timeline playback")
+        payload = dict(payload or {})
+        with self._cam_motion_lock:
+            origin = self._safe_int(payload.get("originId"), -1)
+            sequence = self._safe_int(payload.get("motionSeq"), 0)
+            if origin != self._cam_motion_rx_origin_id:
+                self._cam_motion_rx_origin_id = origin
+                self._cam_motion_last_rx_seq = 0
+                self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
+            if sequence > 0:
+                if sequence <= self._cam_motion_last_rx_seq:
+                    return ActionResult(True, "Ignored duplicate/stale cam_motion")
+                self._cam_motion_last_rx_seq = sequence
 
         if self._timeline_recording and self._timeline_playing:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
@@ -2334,6 +2587,11 @@ class C4DActions:
         p = dict(payload or {})
         dt_raw = p.get("deltaTranslation")
         with self._cam_motion_lock:
+            previous = self._cam_motion_pending
+            if (previous and previous.get("originId") == p.get("originId")
+                    and not isinstance(p.get("initialViewMatrix"), dict)
+                    and isinstance(previous.get("initialViewMatrix"), dict)):
+                p["initialViewMatrix"] = previous["initialViewMatrix"]
             # Accumulate delta
             if isinstance(dt_raw, (list, tuple)) and len(dt_raw) >= 2:
                 self._cam_motion_accumulated_delta[0] += self._safe_float(dt_raw[0])
@@ -2378,9 +2636,8 @@ class C4DActions:
         Also captures the camera's current rotation matrix so we can track
         orientation between frames (like Blender tracks a quaternion).
 
-        Uses ``BaseView.GetMg()`` (via the active ``BaseDraw``) as the
-        authoritative viewport orientation when available, falling back to
-        the camera object's own ``GetMg()``.
+        Uses the scene camera's current transform when linked. For editor
+        views, BaseView.GetMg() supplies the displayed viewport orientation.
         """
         if c4d is None:
             return
@@ -2394,7 +2651,8 @@ class C4DActions:
             bd = doc.GetActiveBaseDraw()
             if bd is not None:
                 try:
-                    mg = bd.GetMg()
+                    if not bd.HasCameraLink():
+                        mg = bd.GetMg()
                 except Exception:
                     pass
         if mg is None:
@@ -2411,6 +2669,7 @@ class C4DActions:
 
         def _set_pivot(pivot, source):
             self._orbit_pivot = c4d.Vector(pivot)
+            self._orbit_offset = pos - self._orbit_pivot
             self._orbit_distance = max(
                 self._orbit_min_distance,
                 (pos - self._orbit_pivot).GetLength(),
@@ -2516,6 +2775,7 @@ class C4DActions:
     def _invalidate_orbit(self) -> None:
         """Invalidate orbit state so it re-initializes on next touch/joystick."""
         self._orbit_pivot = None
+        self._orbit_offset = None
         self._orbit_distance = self._orbit_default_target_distance
         self._orbit_rot = None
 
@@ -2529,6 +2789,13 @@ class C4DActions:
             self._ar_prev_current_yaw = None
             self._ar_unwrapped_yaw_delta = 0.0
             self._ar_prev_motion_rx_ts = 0.0
+            self._ar_active_until = 0.0
+            self._ar_final_rotation = None
+            self._ar_joystick_yaw = 0.0
+            self._ar_last_translation_total = None
+            self._ar_rebase_next_translation_total = True
+            self._ar_rebase_next_rotation = True
+            self._ar_initial_view_matrix = None
             self._filtered_rotation = None
             self._filtered_translation_delta = None
             self._filter_last_ts = 0.0
@@ -2538,6 +2805,8 @@ class C4DActions:
         self._reset_orbit_state()
         self._last_cam_fps_ts = 0.0
         self._last_viewport_input_mode = ""
+        self._last_move_mode = "fixed"
+        self._last_move_multiplier = 1.0
 
     def _handle_cam_pose(self, payload: Dict[str, Any]) -> ActionResult:
         # iOS can emit `cam_pose` in some flows; treat it as `cam_motion`
@@ -2590,16 +2859,19 @@ class C4DActions:
 
     def _handle_cam_fps(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply_from_payload(current_payload: Dict[str, Any]) -> ActionResult:
-            if self._is_plain_timeline_playback_active():
-                self.clear_live_control_buffers()
-                return ActionResult(True, "Ignored cam_fps during timeline playback")
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
             doc = self._active_doc()
-            cam = self._find_camera(doc)
+            with self._ar_state_lock:
+                use_ar_camera = bool(time.monotonic() < self._ar_active_until and self._ar_final_rotation is not None)
+            cam = self._live_control_scene_camera(doc) if use_ar_camera else self._find_camera(doc)
             if not cam:
                 return ActionResult(False, "No camera found")
+
+            if self._timeline_owns_camera_transform(doc, cam):
+                self._release_live_input_to_camera_playback(doc, cam)
+                return ActionResult(True, "Camera keyframes own playback")
 
             move_x, move_y, move_z = self._parse_vector3(current_payload.get("move"))
             look = (
@@ -2629,7 +2901,7 @@ class C4DActions:
                 # Reset orbit state so it re-reads the current camera
                 # position — the user may have moved the camera in C4D.
                 if dt > 1.0:
-                    self._reset_orbit_state()
+                    self._invalidate_orbit()
             self._last_cam_fps_ts = now_mono
             dt = max(0.0, min(dt, 0.1))
             self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
@@ -2646,6 +2918,11 @@ class C4DActions:
                 self._last_viewport_input_mode = vim_raw.strip().lower()
             viewport_input_mode = self._last_viewport_input_mode
             is_touch = (viewport_input_mode == "touch")
+            with self._ar_state_lock:
+                ar_active = bool(now_mono < self._ar_active_until and self._ar_final_rotation is not None)
+                ar_position = c4d.Vector(self._ar_cam_pos) if ar_active and self._ar_cam_pos is not None else None
+                ar_rotation = (self._ar_rotation_with_joystick(self._ar_final_rotation, self._ar_joystick_yaw)
+                               if ar_active else None)
 
             if is_touch:
                 # ── Touch mode: orbit around pivot ──────────────────
@@ -2664,7 +2941,8 @@ class C4DActions:
                 stored_dist = max(
                     self._orbit_min_distance, self._orbit_distance
                 )
-                rel = (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist
+                rel = (c4d.Vector(self._orbit_offset) if self._orbit_offset is not None
+                       else (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist)
 
                 yaw_angle = yaw * look_speed * dt
                 pitch_angle = pitch * look_speed * dt
@@ -2726,7 +3004,9 @@ class C4DActions:
                 right_w = c4d.Vector(rot.v1)
                 up_w = c4d.Vector(rot.v2)
 
-                nav_scale = move_speed * dt
+                # Blender touch navigation has a fixed view-proportional
+                # baseline, independent of the joystick's metres/s slider.
+                nav_scale = 3.0 * dt
                 distance = max(self._orbit_min_distance, rel.GetLength())
 
                 # FOV-aware pan gain using the actual projection matrix
@@ -2786,7 +3066,7 @@ class C4DActions:
                             self._orbit_dolly_distance_floor / max(rel_len, 1e-6),
                         )
                     zoom_factor = _exp(
-                        -move_y * nav_scale * self._orbit_dolly_gain * dolly_boost
+                        -move_y * nav_scale * 0.65 * dolly_boost
                     )
                     target_dist = max(self._orbit_min_distance, rel_len * zoom_factor)
                     rel = rel_dir * target_dist
@@ -2805,14 +3085,15 @@ class C4DActions:
                 # Update stored orbit state
                 self._orbit_rot = rot
                 self._orbit_pivot = pivot
+                self._orbit_offset = c4d.Vector(rel)
                 self._orbit_distance = rel.GetLength()
 
                 self._orbit_frame_count += 1
 
             else:
-                # ── Joystick mode: orbit look + FPS translation ─────
-                # Orbit rotation for look (same as touch), plus direct
-                # translation that moves camera and pivot together.
+                # ── Joystick mode: turn in place + FPS translation ──
+                # Translation moves camera and pivot together; look changes
+                # orientation while retaining the camera's world position.
                 #
                 # Unlike touch, we derive rel from the TRACKED orbit
                 # state (rot + distance) instead of reading mg.off.
@@ -2830,12 +3111,26 @@ class C4DActions:
                 )
                 # rel from tracked state: camera is behind pivot along
                 # the opposite of the rotation's forward axis.
-                rel = (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist
+                rel = (c4d.Vector(self._orbit_offset) if self._orbit_offset is not None
+                       else (-c4d.Vector(rot.v3)).GetNormalized() * stored_dist)
+                position = pivot + rel
+                if ar_active:
+                    rot = ar_rotation
+                    position = ar_position
+                movement_rot = None
+                if ar_active:
+                    # Blender translates in the roll-free view basis before
+                    # applying this joystick tick's yaw. Physical AR owns tilt.
+                    move_hpb = c4d.utils.MatrixToHPB(rot)
+                    movement_rot = c4d.utils.HPBToMatrix(c4d.Vector(move_hpb.x, move_hpb.y, 0.0))
 
-                # Orbit rotation from look joystick
+                # Rotation from look joystick
                 # (no yaw gain compensation — that is touch-only in Blender)
                 yaw_angle = yaw * look_speed * dt
                 pitch_angle = pitch * look_speed * dt
+                if ar_active:
+                    # Blender keeps physical AR tilt and adds joystick yaw.
+                    pitch_angle = 0.0
 
                 if abs(yaw_angle) > 1e-6:
                     yaw_rm = c4d.utils.RotAxisToMatrix(
@@ -2844,7 +3139,6 @@ class C4DActions:
                     rot.v1 = yaw_rm.MulV(rot.v1)
                     rot.v2 = yaw_rm.MulV(rot.v2)
                     rot.v3 = yaw_rm.MulV(rot.v3)
-                    rel = yaw_rm.MulV(rel)
 
                 if abs(pitch_angle) > 1e-6:
                     right_axis = rot.v1.GetNormalized()
@@ -2854,7 +3148,6 @@ class C4DActions:
                     rot.v1 = pitch_rm.MulV(rot.v1)
                     rot.v2 = pitch_rm.MulV(rot.v2)
                     rot.v3 = pitch_rm.MulV(rot.v3)
-                    rel = pitch_rm.MulV(rel)
 
                 # Re-orthogonalize
                 v3 = rot.v3.GetNormalized()
@@ -2868,12 +3161,12 @@ class C4DActions:
 
                 # FPS translation: move camera and pivot together.
                 # Axis mapping matches Blender: mx=right, my=forward, mz=up.
-                # Forward = -rel direction = camera look direction (toward
-                # pivot). Since rel = -rot.v3 * dist, -rel = rot.v3 * dist.
+                # Forward follows the view axis even with an off-axis pivot.
                 # Scale by doc-units-per-meter so speed matches Blender.
-                right_w = c4d.Vector(rot.v1)
-                up_w = c4d.Vector(rot.v2)
-                forward_w = (-rel).GetNormalized()
+                translation_rot = movement_rot if movement_rot is not None else rot
+                right_w = c4d.Vector(translation_rot.v1)
+                up_w = c4d.Vector(translation_rot.v2)
+                forward_w = translation_rot.v3.GetNormalized()
                 unit_scale = self._doc_units_per_meter(doc)
                 nav_scale = move_speed * dt * unit_scale
                 translate = (
@@ -2881,7 +3174,33 @@ class C4DActions:
                     + (forward_w * move_y)
                     + (up_w * move_z)
                 ) * nav_scale
-                pivot = pivot + translate
+                if str(current_payload.get("moveMode", "fixed")).lower() == "adaptive":
+                    # Match Blender's screen-proportional movement baseline
+                    # and multiplier at the current orbit reference depth.
+                    # Scene-surface Auto Depth remains a separate host feature.
+                    reference = pivot - position
+                    depth = max(self._orbit_min_distance,
+                                abs(reference.x * forward_w.x + reference.y * forward_w.y
+                                    + reference.z * forward_w.z))
+                    try:
+                        fov = self._safe_float(cam[c4d.CAMERAOBJECT_FOV], 0.9)
+                    except Exception:
+                        fov = 0.9
+                    fov = max(0.01, min(3.0, fov))
+                    horizontal_span = 2.0 * depth * _tan(fov / 2.0)
+                    vertical_span = horizontal_span / max(0.01, self.viewport_aspect_ratio)
+                    scale = 0.35 * max(1e-6, self._safe_float(current_payload.get("moveMultiplier"), 1.0)) * dt
+                    translate = (right_w * move_x * horizontal_span
+                                 + up_w * move_z * vertical_span
+                                 + forward_w * move_y * ((horizontal_span + vertical_span) / 2.0)) * scale
+                position = position + translate
+                if abs(yaw_angle) > 1e-6 or abs(pitch_angle) > 1e-6:
+                    # Blender joystick look turns in place. Re-anchor the
+                    # pivot along the new view axis without moving the camera.
+                    rel = (-rot.v3.GetNormalized()) * max(self._orbit_min_distance, rel.GetLength())
+                    pivot = position - rel
+                else:
+                    pivot = pivot + translate
 
                 # Write camera using tracked rotation
                 new_mg = c4d.Matrix()
@@ -2889,22 +3208,44 @@ class C4DActions:
                 new_mg.v2 = rot.v2
                 new_mg.v3 = rot.v3
                 new_mg.off = pivot + rel
+                if ar_active:
+                    # The shared live position includes joystick translation;
+                    # the next AR packet must continue from it.
+                    new_mg.off = position
+                    with self._ar_state_lock:
+                        self._ar_cam_pos = c4d.Vector(position)
+                        self._ar_joystick_yaw += yaw_angle
                 cam.SetMg(new_mg)
                 self._record_live_playback_frame(doc, cam, current_payload)
                 self._refresh_camera_view_after_control()
 
                 self._orbit_rot = rot
                 self._orbit_pivot = pivot
+                self._orbit_offset = c4d.Vector(rel)
                 self._orbit_distance = rel.GetLength()
 
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
+            self._fps_applied_samples += 1
             self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
 
-        if self._is_plain_timeline_playback_active():
-            self.clear_live_control_buffers()
-            return ActionResult(True, "Ignored cam_fps during timeline playback")
+        # Preserve modes before coalescing, so a gesture-begin packet is not
+        # lost when a later delta omits its optional navigation fields.
+        payload = dict(payload or {})
+        with self._coalesced_lock:
+            input_mode = payload.get("viewportInputMode", payload.get("viewport_input_mode", payload.get("inputMode")))
+            if isinstance(input_mode, str) and input_mode.strip():
+                self._last_viewport_input_mode = input_mode.strip().lower()
+            move_mode = payload.get("moveMode", payload.get("move_mode"))
+            if isinstance(move_mode, str) and move_mode.strip().lower() in ("fixed", "adaptive"):
+                self._last_move_mode = move_mode.strip().lower()
+            multiplier = payload.get("moveMultiplier", payload.get("move_multiplier"))
+            if multiplier is not None:
+                self._last_move_multiplier = max(1e-6, self._safe_float(multiplier, 1.0))
+            payload["viewportInputMode"] = self._last_viewport_input_mode
+            payload["moveMode"] = self._last_move_mode
+            payload["moveMultiplier"] = self._last_move_multiplier
 
         if self._timeline_recording and self._timeline_playing:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
@@ -2915,6 +3256,15 @@ class C4DActions:
         else:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
         return ActionResult(True, "Queued cam_fps")
+
+    @staticmethod
+    def _ar_rotation_with_joystick(rotation, yaw):
+        result = c4d.Matrix()
+        yaw_matrix = c4d.utils.RotAxisToMatrix(c4d.Vector(0, 1, 0), yaw)
+        result.v1 = yaw_matrix.MulV(rotation.v1)
+        result.v2 = yaw_matrix.MulV(rotation.v2)
+        result.v3 = yaw_matrix.MulV(rotation.v3)
+        return result
 
     @staticmethod
     def _ios_rot_to_c4d(m):
@@ -2945,6 +3295,8 @@ class C4DActions:
                 doc = self._active_doc()
                 if doc is None:
                     return ActionResult(False, "No active document")
+                self._restore_camera_anim_override(doc, None)
+                self._reset_camera_input_state()
                 fps = self._doc_fps(doc)
                 frame = self._safe_int(p.get("frame"), doc.GetTime().GetFrame(fps))
                 self._set_document_frame(doc, frame, fps)
@@ -2967,7 +3319,31 @@ class C4DActions:
             fps = self._doc_fps(doc)
             changed = False
 
-            if action in ("step", "step_forward", "next_frame"):
+            preserve_live_pose = (
+                action in ("play", "play_forward", "play_back", "play_backward", "resume", "set_range")
+                and time.monotonic() < max(self._ar_active_until, self._camera_manual_active_until)
+            )
+            if action != "pause" and not preserve_live_pose:
+                self._restore_camera_anim_override(doc, None)
+                self._reset_camera_input_state()
+
+            if action == "set_range":
+                start, end = self._timeline_bounds(doc, fps)
+                start = self._safe_int(payload.get("start"), start)
+                end = max(start, self._safe_int(payload.get("end"), end))
+                infinite = self._parse_bool(payload.get("end_infinite", payload.get("endInfinite")),
+                                            self._is_timeline_end_infinite(doc))
+                doc.SetMinTime(c4d.BaseTime(start, fps))
+                doc.SetMaxTime(c4d.BaseTime(end, fps))
+                doc.SetLoopMinTime(c4d.BaseTime(start, fps))
+                doc.SetLoopMaxTime(c4d.BaseTime(end, fps))
+                self._timeline_range_doc = doc
+                self._timeline_end_infinite = infinite
+                self._set_document_frame(doc, doc.GetTime().GetFrame(fps), fps)
+                changed = True
+            elif action == "release_live_camera":
+                changed = True
+            elif action in ("step", "step_forward", "next_frame"):
                 direction = self._safe_int(payload.get("direction"), 1)
                 direction = -1 if direction < 0 else 1
                 current_frame = doc.GetTime().GetFrame(fps)
@@ -3000,6 +3376,47 @@ class C4DActions:
 
         self.action_queue.submit(_apply)
         return ActionResult(True, "Queued timeline")
+
+    def _current_render_mode(self, doc: Any) -> str:
+        try:
+            bd = doc.GetActiveBaseDraw()
+            return "rendered" if (bd[c4d.BASEDRAW_DATA_HQ_VIEWPORT]
+                                  and bd[c4d.BASEDRAW_DATA_TEXTURES]) else "solid"
+        except Exception:
+            return "solid"
+
+    def _handle_render_mode(self, payload: Dict[str, Any]) -> ActionResult:
+        mode = str(payload.get("mode") or payload.get("render_mode") or "").strip().lower()
+        if mode not in ("solid", "rendered"):
+            return ActionResult(False, "Unsupported render_mode {0}".format(mode))
+
+        def _apply() -> ActionResult:
+            if c4d is None:
+                return ActionResult(False, "c4d module unavailable")
+            doc = self._active_doc()
+            bd = doc.GetActiveBaseDraw() if doc is not None else None
+            if bd is None:
+                return ActionResult(False, "No active base draw")
+            # The live material preview uses C4D's enhanced hardware viewport.
+            # Redshift's separate progressive RenderView is not this framebuffer.
+            rendered = mode == "rendered"
+            bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_GOURAUD
+            bd[c4d.BASEDRAW_DATA_TEXTURES] = rendered
+            bd[c4d.BASEDRAW_DATA_HQ_VIEWPORT] = rendered
+            for name in ("BASEDRAW_DATA_HQ_SHADOWS", "BASEDRAW_DATA_HQ_REFLECTIONS",
+                         "BASEDRAW_DATA_HQ_TRANSPARENCY", "BASEDRAW_DATA_HQ_NOISES"):
+                key = getattr(c4d, name, None)
+                if key is not None:
+                    bd[key] = rendered
+            self._sync_draw_views(c4d)
+            self._request_redraw()
+            self._emit_state("render_mode", {"mode": self._current_render_mode(doc),
+                                            "backend": "c4d_hardware_viewport", "ts": time.time()})
+            self._emit_timeline_state_for_doc(doc)
+            return ActionResult(True, "Applied render_mode {0}".format(mode))
+
+        self.action_queue.submit(_apply)
+        return ActionResult(True, "Queued render_mode")
 
     def _handle_viewport_mode(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply() -> ActionResult:
@@ -3141,7 +3558,7 @@ class C4DActions:
         action = str(payload.get("action", "")).strip().lower()
         if action == "start":
             self._timeline_recording = True
-            self._timeline_playing = True
+            self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
             self._reset_camera_record_state()
             self._record_bake_every_frame = True
         elif action in ("stop", "pause"):
@@ -3176,12 +3593,15 @@ class C4DActions:
                             self._safe_int(payload.get("__omniscient_recv_epoch_ns"), 0),
                             int(time.time_ns()),
                         )
-                    self._set_timeline_playback(doc, True)
+                    self._extend_recording_range(doc, self._doc_fps(doc), doc.GetTime().GetFrame(self._doc_fps(doc)))
+                    self._set_timeline_playback(doc, self._timeline_playing)
                     self.queue_recording_tick()
                     self._sync_draw_views(c4d, animate=True)
+                    if self.record_start_finished_callback is not None:
+                        self.record_start_finished_callback()
                 elif action in ("stop", "pause"):
                     self._log_camera_record_summary(action)
-                    self._set_camera_anim_override(doc, None, manual_active=False, now_mono=time.monotonic())
+                    self._restore_camera_anim_override(doc, None)
                     self._set_timeline_playback(doc, False)
                     self._sync_draw_views(c4d, animate=True)
                 self._emit_timeline_state_for_doc(doc)

@@ -24,7 +24,7 @@ class StreamConfig:
 
     width: int = 1280
     height: int = 720
-    target_fps: int = 60
+    target_fps: int = 30
     jpeg_quality: int = 85
     h264_bitrate_kbps: int = 4000
     depth_enabled: bool = False
@@ -54,7 +54,7 @@ class StreamConfig:
         return cls(
             width=int(payload.get("width", 1280)),
             height=int(payload.get("height", 720)),
-            target_fps=int(payload.get("target_fps", 60)),
+            target_fps=int(payload.get("target_fps", 30)),
             jpeg_quality=int(payload.get("jpeg_quality", 85)),
             h264_bitrate_kbps=int(payload.get("h264_bitrate_kbps", 4000)),
             depth_enabled=bool(payload.get("depth_enabled", False)),

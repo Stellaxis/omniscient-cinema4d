@@ -195,9 +195,9 @@ class ViewportTelemetryTests(unittest.TestCase):
 
 
 class StreamConfigDefaultsTests(unittest.TestCase):
-    def test_stream_config_defaults_to_60_fps(self):
-        self.assertEqual(StreamConfig().target_fps, 60)
-        self.assertEqual(StreamConfig.from_dict({}).target_fps, 60)
+    def test_stream_config_defaults_to_30_fps(self):
+        self.assertEqual(StreamConfig().target_fps, 30)
+        self.assertEqual(StreamConfig.from_dict({}).target_fps, 30)
 
     def test_runtime_production_defaults_disable_adaptive_capture_reducers(self):
         saved = {}

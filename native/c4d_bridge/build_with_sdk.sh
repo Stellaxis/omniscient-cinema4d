@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 MODULE_DIR="${SCRIPT_DIR}/omniscient_c4d_bridge"
 
 SDK_ROOT="${C4D_SDK_ROOT:-$HOME/SDKs/Maxon/Cinema4D/current}"
-BUILD_DIR="${SCRIPT_DIR}/_sdk_build_xcode"
+BUILD_DIR="${C4D_BUILD_DIR:-${SCRIPT_DIR}/_sdk_build_xcode}"
 CUSTOM_PATHS_FILE="${BUILD_DIR}/custom_paths.txt"
 TARGET_NAME="omniscient_c4d_bridge"
 OUTPUT_XLIB="${BUILD_DIR}/bin/Release/plugins/${TARGET_NAME}/${TARGET_NAME}.xlib"
@@ -39,6 +39,9 @@ EOF
 cmake -S "${SDK_ROOT}" \
   -B "${BUILD_DIR}" \
   -G Xcode \
+  -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
+  -DCMAKE_OSX_ARCHITECTURES="${C4D_BUILD_ARCH:-arm64}" \
   -DMAXON_SDK_CUSTOM_PATHS_FILE="${CUSTOM_PATHS_FILE}"
 
 cmake --build "${BUILD_DIR}" --config Release --target "${TARGET_NAME}"
@@ -49,9 +52,22 @@ if [[ ! -f "${OUTPUT_XLIB}" ]]; then
 fi
 
 mkdir -p "${DEST_DIR}"
-cp -f "${OUTPUT_XLIB}" "${DEST_XLIB}"
+# Never overwrite the inode of a Mach-O image which C4D may have mapped.
+# macOS can retain its old code-signature pages and kill later readers of
+# the replaced contents. A rename also leaves existing hosts on their image.
+stage_xlib() {
+  local destination="$1"
+  local temporary
+  temporary="$(mktemp "${destination}.XXXXXX")"
+  if ! cp "${OUTPUT_XLIB}" "${temporary}"; then
+    rm -f "${temporary}"
+    return 1
+  fi
+  mv -f "${temporary}" "${destination}"
+}
+stage_xlib "${DEST_XLIB}"
 mkdir -p "${STAGED_PLUGIN_DIR}"
-cp -f "${OUTPUT_XLIB}" "${STAGED_PLUGIN_DIR}/${TARGET_NAME}.xlib"
+stage_xlib "${STAGED_PLUGIN_DIR}/${TARGET_NAME}.xlib"
 rm -rf "${STAGED_PLUGIN_DIR}/res"
 cp -R "${MODULE_DIR}/res" "${STAGED_PLUGIN_DIR}/res"
 

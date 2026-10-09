@@ -631,8 +631,8 @@ class ConfigApplyPolicyTests(unittest.TestCase):
                 return True
 
             runtime.session.configure_session = _configure
-            runtime._apply_stream_config({"fps": 75})
-            runtime._apply_stream_config({"fps": 75})
+            runtime._apply_stream_config({"fps": 75, "resolution":"1080p"})
+            runtime._apply_stream_config({"fps": 75, "resolution":"1080p"})
             self.assertEqual(len(calls), 1)
         finally:
             runtime.session.configure_session = original

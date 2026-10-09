@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -85,6 +86,69 @@ def _file_md5(path: str) -> str:
         return "unknown"
 
 
+class _DlInfo(ctypes.Structure):
+    _fields_ = [
+        ("dli_fname", ctypes.c_char_p),
+        ("dli_fbase", ctypes.c_void_p),
+        ("dli_sname", ctypes.c_char_p),
+        ("dli_saddr", ctypes.c_void_p),
+    ]
+
+
+def _symbol_image_path(function: Any) -> Optional[str]:
+    """Resolve ownership without calling the exported function or C4D's SDK."""
+    try:
+        address = ctypes.cast(function, ctypes.c_void_p)
+        if not address.value:
+            return None
+        if sys.platform == "win32":
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_module = kernel.GetModuleHandleExW
+            get_module.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            get_module.restype = ctypes.c_int
+            module = ctypes.c_void_p()
+            # FROM_ADDRESS | UNCHANGED_REFCOUNT: query only, never load/unload.
+            if not get_module(0x04 | 0x02, address, ctypes.byref(module)):
+                return None
+            get_name = kernel.GetModuleFileNameW
+            get_name.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+            get_name.restype = ctypes.c_uint32
+            name = ctypes.create_unicode_buffer(32768)
+            count = get_name(module, name, len(name))
+            return os.path.realpath(name.value) if 0 < count < len(name) else None
+        resolve = ctypes.CDLL(None).dladdr
+        resolve.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+        resolve.restype = ctypes.c_int
+        info = _DlInfo()
+        if resolve(address, ctypes.byref(info)) and info.dli_fname:
+            return os.path.realpath(os.fsdecode(info.dli_fname))
+    except Exception:
+        pass
+    return None
+
+
+def _loaded_bridge_image_paths() -> List[str]:
+    """Inventory C4D-loaded macOS bridges using dyld metadata only."""
+    if sys.platform != "darwin":
+        return []
+    process = ctypes.CDLL(None)
+    count = process._dyld_image_count
+    count.argtypes = []
+    count.restype = ctypes.c_uint32
+    get_name = process._dyld_get_image_name
+    get_name.argtypes = [ctypes.c_uint32]
+    get_name.restype = ctypes.c_char_p
+    paths = set()
+    for index in range(count()):
+        name = get_name(index)
+        if not name:
+            continue
+        path = os.fsdecode(name)
+        if os.path.basename(path).lower() == "omniscient_c4d_bridge.xlib":
+            paths.add(os.path.realpath(path))
+    return sorted(paths)
+
+
 @dataclass
 class NativeBoundarySnapshot:
     enabled: bool
@@ -100,6 +164,8 @@ class NativeBoundarySnapshot:
     prefs_plugins_dir: str = ""
     bridge_in_prefs_plugins: Optional[bool] = None
     bound_from_process_image: bool = False
+    bound_from_loaded_module: bool = False
+    loaded_bridge_images: Optional[List[str]] = None
     lifecycle_state: Optional[int] = None
     lifecycle_flags: Optional[List[str]] = None
     perf_counters: Optional[Dict[str, int]] = None
@@ -119,6 +185,8 @@ class NativeBoundarySnapshot:
             "prefs_plugins_dir": str(self.prefs_plugins_dir or ""),
             "bridge_in_prefs_plugins": self.bridge_in_prefs_plugins,
             "bound_from_process_image": bool(self.bound_from_process_image),
+            "bound_from_loaded_module": bool(self.bound_from_loaded_module),
+            "loaded_bridge_images": list(self.loaded_bridge_images or []),
             "lifecycle_state": self.lifecycle_state,
             "lifecycle_flags": list(self.lifecycle_flags or []),
             "perf_counters": dict(self.perf_counters or {}),
@@ -143,9 +211,8 @@ class NativeCaptureBoundary:
         ).strip()
         if enabled is None:
             raw_enabled = os.environ.get("OMNISCIENT_C4D_NATIVE_CAPTURE")
-            # Native capture is enabled by default. The bridge is resolved via
-            # RTLD_NOLOAD (safe — only finds already-loaded .xlib modules) so
-            # there is no risk of accidentally loading an incompatible library.
+            # Native capture is enabled by default. Bind the C4D-loaded module
+            # via RTLD_NOLOAD and verify export ownership before native calls.
             self._enabled = str(raw_enabled).strip().lower() not in ("0", "false", "no", "off") if raw_enabled is not None else True
         else:
             self._enabled = bool(enabled)
@@ -160,6 +227,7 @@ class NativeCaptureBoundary:
         self._perf_counter_fn: Optional[Any] = None
         self._reset_perf_counters_fn: Optional[Any] = None
         self._suspend_capture_fn: Optional[Any] = None
+        self._set_capture_enabled_fn: Optional[Any] = None
         self._loaded_path = ""
         self._last_error: Optional[str] = None
         self._last_capture_rc: Optional[int] = None
@@ -176,6 +244,7 @@ class NativeCaptureBoundary:
         self._bridge_in_prefs_plugins: Optional[bool] = None
         self._bound_from_process_image = False
         self._bound_from_loaded_module = False
+        self._loaded_bridge_images: List[str] = []
         self._allow_direct_plugin_ctypes_load = _env_true("OMNISCIENT_C4D_NATIVE_ALLOW_DIRECT_PLUGIN_LOAD", "0")
         refresh_interval_raw = os.environ.get("OMNISCIENT_C4D_NATIVE_REGISTRATION_REFRESH_S", "0")
         try:
@@ -242,6 +311,8 @@ class NativeCaptureBoundary:
                 prefs_plugins_dir=self._prefs_plugins_dir,
                 bridge_in_prefs_plugins=self._bridge_in_prefs_plugins,
                 bound_from_process_image=self._bound_from_process_image,
+                bound_from_loaded_module=self._bound_from_loaded_module,
+                loaded_bridge_images=self._loaded_bridge_images,
                 lifecycle_state=self._last_lifecycle_state,
                 lifecycle_flags=self._decode_lifecycle_state(self._last_lifecycle_state),
                 perf_counters=self._read_perf_counters_locked(),
@@ -269,6 +340,16 @@ class NativeCaptureBoundary:
             except Exception:
                 return False
             return rc == NATIVE_CAPTURE_OK
+
+    def set_capture_enabled(self, enabled: bool) -> bool:
+        with self._lock:
+            fn = self._set_capture_enabled_fn
+            if not callable(fn):
+                return False
+            try:
+                return int(fn(int(bool(enabled)))) == NATIVE_CAPTURE_OK
+            except Exception:
+                return False
 
     def capture_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
         with self._lock:
@@ -426,6 +507,10 @@ class NativeCaptureBoundary:
             self._last_error = "native boundary enabled but no library path was provided"
             return
 
+        if any(self._is_c4d_plugin_module(path) and os.path.exists(path) for path in candidates):
+            if not self._check_single_loaded_bridge():
+                return
+
         for path in candidates:
             if not os.path.exists(path):
                 continue
@@ -459,13 +544,6 @@ class NativeCaptureBoundary:
             if path.endswith((".xlib", ".xdl64", ".xso64")):
                 fingerprint = _file_md5(path)
                 if self._plugin_registered:
-                    if self._try_bind_symbols_from_process_image(path):
-                        logger.info(
-                            "Native boundary symbols resolved from loaded C4D process image: %s (md5=%s)",
-                            path,
-                            fingerprint,
-                        )
-                        return
                     if self._try_bind_symbols_from_loaded_module(path):
                         logger.info(
                             "Native boundary symbols resolved from loaded module handle (RTLD_NOLOAD): %s (md5=%s)",
@@ -473,13 +551,23 @@ class NativeCaptureBoundary:
                             fingerprint,
                         )
                         return
+                    if self._try_bind_symbols_from_process_image(path):
+                        logger.info(
+                            "Native boundary symbols resolved from verified C4D process image: %s (md5=%s)",
+                            path,
+                            fingerprint,
+                        )
+                        return
                     if not self._allow_direct_plugin_ctypes_load:
+                        binding_error = self._last_error
                         self._last_error = (
                             "native plugin module is already loaded by C4D, but symbols could not be "
                             "bound from process image/RTLD_NOLOAD; refusing direct ctypes load to avoid "
                             "duplicate module state. Set OMNISCIENT_C4D_NATIVE_ALLOW_DIRECT_PLUGIN_LOAD=1 "
                             "to override."
                         )
+                        if binding_error:
+                            self._last_error += " Binding error: " + binding_error
                         continue
                 if not self._has_host_version_guard():
                     self._last_error = (
@@ -508,11 +596,14 @@ class NativeCaptureBoundary:
                 self._last_error = "unexpected loader error for {0}: {1}".format(path, exc)
                 continue
 
-            if not self._bind_symbols(library):
+            if not self._bind_symbols(
+                library, expected_path=path if self._is_c4d_plugin_module(path) else ""
+            ):
                 continue
             self._library = library
             self._loaded_path = path
             self._bound_from_process_image = False
+            self._bound_from_loaded_module = False
             self._last_error = None
             logger.info("Native capture boundary loaded: %s (md5=%s)", path, fingerprint)
             return
@@ -522,7 +613,22 @@ class NativeCaptureBoundary:
         elif self._last_error is None:
             self._last_error = "native library not found in known locations"
 
-    def _bind_symbols(self, library: Any) -> bool:
+    def _check_single_loaded_bridge(self) -> bool:
+        try:
+            self._loaded_bridge_images = _loaded_bridge_image_paths()
+        except Exception as exc:
+            self._last_error = "cannot verify loaded native bridge images: {0}".format(exc)
+            return False
+        if len(self._loaded_bridge_images) > 1:
+            self._last_error = (
+                "multiple native bridge images loaded ({0}); disable repository/build/test "
+                "plugin search paths and restart Cinema 4D with one installed Omniscient folder"
+            ).format(len(self._loaded_bridge_images))
+            logger.error("%s: %s", self._last_error, self._loaded_bridge_images)
+            return False
+        return True
+
+    def _bind_symbols(self, library: Any, *, expected_path: str = "") -> bool:
         abi_fn = getattr(library, "OmniscientNative_GetAbiVersion", None)
         api_version_fn = getattr(library, "OmniscientNative_GetApiVersion", None)
         ready_fn = getattr(library, "OmniscientNative_IsReady", None)
@@ -531,11 +637,35 @@ class NativeCaptureBoundary:
         perf_counter_fn = getattr(library, "OmniscientNative_GetPerfCounter", None)
         reset_perf_counters_fn = getattr(library, "OmniscientNative_ResetPerfCounters", None)
         suspend_capture_fn = getattr(library, "OmniscientNative_SuspendCaptureForMs", None)
+        set_capture_enabled_fn = getattr(library, "OmniscientNative_SetCaptureEnabled", None)
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
             self._last_error = "native boundary is missing required symbols"
             return False
+
+        # CDLL(None) can resolve an old bridge, and even a specific handle can
+        # inherit optional exports from another image. Verify every function
+        # before the first native call, including the ABI/version getters.
+        if expected_path:
+            expected_owner = os.path.normcase(os.path.realpath(expected_path))
+            for name, function in (
+                ("GetAbiVersion", abi_fn), ("GetApiVersion", api_version_fn),
+                ("IsReady", ready_fn), ("CaptureViewportRGBA", capture_fn),
+                ("GetLifecycleState", lifecycle_fn), ("GetPerfCounter", perf_counter_fn),
+                ("ResetPerfCounters", reset_perf_counters_fn),
+                ("SuspendCaptureForMs", suspend_capture_fn),
+                ("SetCaptureEnabled", set_capture_enabled_fn),
+                ("CaptureOffscreenRGBA", offscreen_fn),
+            ):
+                if not callable(function):
+                    continue
+                owner = _symbol_image_path(function)
+                if not owner or os.path.normcase(owner) != expected_owner:
+                    self._last_error = (
+                        "native symbol image mismatch for OmniscientNative_{0}: expected {1}, got {2}"
+                    ).format(name, expected_path, owner or "unverifiable image")
+                    return False
 
         try:
             abi_fn.argtypes = []
@@ -566,6 +696,9 @@ class NativeCaptureBoundary:
             if callable(suspend_capture_fn):
                 suspend_capture_fn.argtypes = [ctypes.c_int32]
                 suspend_capture_fn.restype = ctypes.c_int32
+            if callable(set_capture_enabled_fn):
+                set_capture_enabled_fn.argtypes = [ctypes.c_int32]
+                set_capture_enabled_fn.restype = ctypes.c_int32
             if callable(offscreen_fn):
                 offscreen_fn.argtypes = [
                     ctypes.c_int32,
@@ -613,6 +746,7 @@ class NativeCaptureBoundary:
             suspend_capture_fn if callable(suspend_capture_fn) else None
         )
         self._offscreen_fn = offscreen_fn if callable(offscreen_fn) else None
+        self._set_capture_enabled_fn = set_capture_enabled_fn if callable(set_capture_enabled_fn) else None
         return True
 
     def _read_perf_counters_locked(self) -> Optional[Dict[str, int]]:
@@ -706,7 +840,11 @@ class NativeCaptureBoundary:
 
         plugin_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         native_dir = os.path.join(plugin_root, "native")
+        installed_dir = os.path.join(plugin_root, "native_plugin", "omniscient_c4d_bridge")
         for candidate in (
+            os.path.join(installed_dir, "omniscient_c4d_bridge.xlib"),
+            os.path.join(installed_dir, "omniscient_c4d_bridge.xdl64"),
+            os.path.join(installed_dir, "omniscient_c4d_bridge.xso64"),
             os.path.join(native_dir, "libomniscient_c4d_bridge.dylib"),
             os.path.join(native_dir, "omniscient_c4d_bridge.dylib"),
             os.path.join(native_dir, "libomniscient_c4d_bridge.so"),
@@ -900,16 +1038,18 @@ class NativeCaptureBoundary:
             and not self._bound_from_process_image
             and not self._bound_from_loaded_module
         ):
-            if self._try_bind_symbols_from_process_image(self._loaded_path):
+            if not self._check_single_loaded_bridge():
                 return
-            self._try_bind_symbols_from_loaded_module(self._loaded_path)
+            if self._try_bind_symbols_from_loaded_module(self._loaded_path):
+                return
+            self._try_bind_symbols_from_process_image(self._loaded_path)
 
     def _try_bind_symbols_from_process_image(self, path: str) -> bool:
         try:
             process_library = ctypes.CDLL(None)
         except Exception:
             return False
-        if not self._bind_symbols(process_library):
+        if not self._bind_symbols(process_library, expected_path=path):
             return False
         self._library = process_library
         self._loaded_path = path
@@ -928,7 +1068,7 @@ class NativeCaptureBoundary:
             loaded_library = ctypes.CDLL(path, mode=mode)
         except Exception:
             return False
-        if not self._bind_symbols(loaded_library):
+        if not self._bind_symbols(loaded_library, expected_path=path):
             return False
         self._library = loaded_library
         self._loaded_path = path

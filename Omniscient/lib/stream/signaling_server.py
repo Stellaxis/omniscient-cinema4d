@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+import importlib.util
+import logging
 import os
 import socket
 import subprocess
+import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from http.server import ThreadingHTTPServer
 from typing import Dict, IO, Optional
 
 from .pairing import best_lan_ip
+from .artifacts import bundled_signaling
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -31,6 +40,9 @@ class LocalSignalingServer:
         self.helper_dir: Optional[str] = None
         self.log_path: Optional[str] = None
         self._log_handle: Optional[IO[str]] = None
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._module_name: Optional[str] = None
 
     @staticmethod
     def _terminate_process(process: Optional[subprocess.Popen]) -> None:
@@ -139,72 +151,51 @@ class LocalSignalingServer:
             return False
 
     def ensure_running(self) -> Optional[str]:
-        if self._proc_alive(self.process) and self.url:
+        if self._thread is not None and self._thread.is_alive() and self.url:
             return self.url
-        if self.process is not None and not self._proc_alive(self.process):
-            self.process = None
-            self.url = None
-            self._close_log_handle()
-
-        helper_dir = self._discover_helper_dir()
-        if not helper_dir:
+        self.stop()
+        script = bundled_signaling()
+        if not script:
+            helper_dir = self._discover_helper_dir()
+            if helper_dir:
+                self.helper_dir = helper_dir
+                script = os.path.join(helper_dir, "scripts", "signaling_server.py")
+        if not script or not os.path.isfile(script):
+            logger.error("Signaling script missing from the plugin runtime")
             return None
-        self.helper_dir = helper_dir
-
-        script = os.path.join(helper_dir, "scripts", "signaling_server.sh")
-        if not os.path.exists(script):
-            return None
-
-        ip = best_lan_ip()
-        for port in range(self.preferred_port, self.preferred_port + 20):
-            candidate = "http://{0}:{1}".format(ip, port)
-            if self._port_open(ip, port):
-                if self._supports_ready(candidate):
-                    self.process = None
-                    self._close_log_handle()
-                    self.url = candidate
-                    return candidate
-                continue
-
-            log_path = os.path.join(
-                os.path.abspath(os.path.join(os.path.expanduser("~"), "Library", "Logs")),
-                "omniscient_c4d_signaling.log",
-            )
-            os.makedirs(os.path.dirname(log_path), exist_ok=True)
-            log_handle = open(log_path, "a", buffering=1)
-            process: Optional[subprocess.Popen] = None
-
-            try:
-                process = subprocess.Popen(
-                    [script, "--bind", "0.0.0.0", "--port", str(port)],
-                    cwd=helper_dir,
-                    stdout=log_handle,
-                    stderr=log_handle,
-                    start_new_session=True,
-                )
-            except Exception:
+        # Run the current helper's broker inside C4D's bundled Python. No shell,
+        # external Python installation or separate firewall identity is required.
+        name = "_omniscient_c4d_signaling_{0:x}".format(id(self))
+        try:
+            spec = importlib.util.spec_from_file_location(name, script)
+            if spec is None or spec.loader is None:
+                raise ImportError("Cannot load signaling module")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            module.print = lambda *args, **kwargs: logger.debug("%s", " ".join(str(item) for item in args))
+            self._module_name = name
+            class Server(ThreadingHTTPServer):
+                daemon_threads = True
+                block_on_close = False
+                allow_reuse_address = True
+            ip = os.environ.get("OMNISCIENT_C4D_ADVERTISED_IP") or best_lan_ip()
+            ports = [0] if self.preferred_port == 0 else range(self.preferred_port, self.preferred_port + 20)
+            for port in ports:
                 try:
-                    log_handle.close()
-                except Exception:
-                    pass
-                continue
-
-            deadline = time.monotonic() + 4.0
-            while time.monotonic() < deadline:
-                if self._supports_ready(candidate):
-                    self.process = process
-                    self.url = candidate
-                    self.log_path = log_path
-                    self._close_log_handle()
-                    self._log_handle = log_handle
-                    return candidate
-                time.sleep(0.1)
-            self._terminate_process(process)
-            try:
-                log_handle.close()
-            except Exception:
-                pass
-
+                    server = Server(("0.0.0.0", port), module.Handler)
+                except OSError:
+                    continue
+                thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
+                                          name="Omniscient C4D signaling", daemon=True)
+                self._server, self._thread = server, thread
+                self.url = "http://{0}:{1}".format(ip, server.server_port)
+                thread.start()
+                return self.url
+        except Exception:
+            logger.exception("Could not start embedded signaling")
+        sys.modules.pop(name, None)
+        self._module_name = None
         return None
 
     def ready_state(self, base_url: str, session_id: str) -> Optional[SignalingReadyState]:
@@ -225,6 +216,17 @@ class LocalSignalingServer:
             return None
 
     def stop(self) -> None:
+        server, thread = self._server, self._thread
+        self._server = self._thread = None
+        if server is not None:
+            if thread is not None and thread.is_alive():
+                server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=1.5)
+        if self._module_name:
+            sys.modules.pop(self._module_name, None)
+            self._module_name = None
         process = self.process
         self.process = None
         self.url = None

@@ -1,0 +1,424 @@
+diff --git a/Omniscient/src/tools/debug/BlenderReceiverRegressionHarness.swift b/Omniscient/src/tools/debug/BlenderReceiverRegressionHarness.swift
+index dd8a80e8a..cc9df5813 100644
+--- a/Omniscient/src/tools/debug/BlenderReceiverRegressionHarness.swift
++++ b/Omniscient/src/tools/debug/BlenderReceiverRegressionHarness.swift
+@@ -2,6 +2,8 @@
+ import SwiftUI
+ import UIKit
+ import Network
++import simd
++import ARKit
+ 
+ /// Input automation around the same coordinator, signaling probe and renderer as Remote View.
+ /// Compiled out of release builds; accepts a bounded set of commands from one run-scoped URL.
+@@ -28,7 +30,12 @@ final class BlenderReceiverRegressionHarness {
+         defer { pathMonitor.cancel() }
+         let coordinator = ARStreamCoordinator(isHub: true, autostart: false, autoHeal: false,
+                                              networkManager: nil, controlNetworkManager: nil)
++        let motion = MotionDriver(coordinator: coordinator)
+         coordinator.setStageSummaryTelemetryEnabled(false)
++        let previousViewportPaused = coordinator.isVirtualCameraViewportPaused
++        coordinator.isVirtualCameraViewportPaused = false
++        let previousCaptureMode = coordinator.virtualCameraViewportCaptureMode
++        let previousRenderMode = coordinator.virtualCameraRenderMode
+         let previousControlsOnly = coordinator.isVirtualCameraControlsOnlyEnabled
+         let previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
+         UIApplication.shared.isIdleTimerDisabled = true
+@@ -39,8 +46,12 @@ final class BlenderReceiverRegressionHarness {
+         configuration.timeoutIntervalForResource = 4
+         let session = URLSession(configuration: configuration)
+         defer {
++            motion.stop()
+             coordinator.disconnectFromVirtualCameraViewportWebRTC()
++            coordinator.virtualCameraViewportCaptureMode = previousCaptureMode
++            coordinator.virtualCameraRenderMode = previousRenderMode
+             coordinator.isVirtualCameraControlsOnlyEnabled = previousControlsOnly
++            coordinator.isVirtualCameraViewportPaused = previousViewportPaused
+             UIApplication.shared.isIdleTimerDisabled = previousIdleTimer
+             controller.dismiss(animated: false)
+             session.invalidateAndCancel()
+@@ -84,8 +95,12 @@ final class BlenderReceiverRegressionHarness {
+                 "renderer_attached": coordinator._debug_blenderReceiverRendererAttached,
+                 "player_ready_sent": coordinator._debug_blenderReceiverPlayerReadySent,
+                 "renderer_path": coordinator.virtualCameraViewportActiveRendererPath.rawValue,
++                "render_mode": coordinator.virtualCameraRenderMode.rawValue,
++                "parity_driver_version": 3,
+                 "error": failure ?? coordinator.virtualCameraWebRTCConnectionError ?? ""
+             ]
++            snapshot.merge(motion.observation) { _, value in value }
++            snapshot.merge(coordinator._debug_dccReceiverObservation) { _, value in value }
+             if let stats = await withCheckedContinuation({ continuation in
+                 coordinator._debug_collectBlenderReceiverStats { continuation.resume(returning: $0) }
+             }) {
+@@ -94,6 +109,30 @@ final class BlenderReceiverRegressionHarness {
+                 snapshot["packets_lost"] = stats.packetsLost
+                 snapshot["freeze_count"] = stats.freezeCount
+                 snapshot["codecs"] = stats.codecMimeTypes
++                // Read-only RTP observations for an isolated timing investigation.
++                // These counters are already collected by the existing stats call.
++                snapshot["packets_received"] = stats.packetsReceived
++                snapshot["frames_dropped"] = stats.framesDropped
++                snapshot["inbound_stream_count"] = stats.inboundStreamCount
++                snapshot["jitter_buffer_emitted_frames"] = stats.jitterBufferEmittedCount
++                snapshot["receiver_observed_uptime_s"] = ProcessInfo.processInfo.systemUptime
++                snapshot["receiver_observed_unix_s"] = Date().timeIntervalSince1970
++                snapshot["receiver_thermal_state"] = ProcessInfo.processInfo.thermalState.rawValue
++                let timingFields = [
++                    "rtp_sample_timestamp_us": stats.sampleTimestampUs,
++                    "total_decode_time_s": stats.totalDecodeTimeSeconds,
++                    "jitter_ms": stats.jitterMs,
++                    "jitter_buffer_delay_s": stats.jitterBufferDelaySeconds,
++                ]
++                for (key, value) in timingFields where value.isFinite {
++                    snapshot[key] = value
++                }
++                if let value = stats.currentRoundTripTimeMs, value.isFinite {
++                    snapshot["current_rtt_ms"] = value
++                }
++                if let value = stats.availableIncomingBitrateBps, value.isFinite {
++                    snapshot["available_incoming_bitrate_bps"] = value
++                }
+             }
+             do {
+                 var request = URLRequest(url: endpoint)
+@@ -111,8 +150,8 @@ final class BlenderReceiverRegressionHarness {
+                     case "connect":
+                         guard let raw = command["pair_url"] as? String,
+                               let pairing = parseIntegrationPairingURL(raw),
+-                              pairing.integrationTarget == .blender else {
+-                            failure = "Invalid Blender pairing URL"; continue
++                              [IntegrationTarget.blender, .cinema4D].contains(pairing.integrationTarget) else {
++                            failure = "Invalid DCC pairing URL"; continue
+                         }
+                         let probe = await probeIntegrationPairingSignalingHost(pairing: pairing)
+                         guard probe.ok else { failure = "Signaling probe failed"; continue }
+@@ -124,6 +163,129 @@ final class BlenderReceiverRegressionHarness {
+                             mode: (pairing.mode ?? .viewportIngress).rawValue)
+                     case "controls_only":
+                         coordinator.setVirtualCameraControlsOnlyEnabled(command["enabled"] as? Bool ?? false)
++                    case "focal_length":
++                        guard let mm = command["mm"] as? Int, (10...300).contains(mm) else {
++                            failure = "Invalid focal length"; continue
++                        }
++                        coordinator.setVirtualCameraFocalLength(mm)
++                    case "timeline":
++                        guard let action = command["timeline_action"] as? String,
++                              ["set_frame", "play", "pause"].contains(action) else {
++                            failure = "Invalid timeline command"; continue
++                        }
++                        let frame = command["frame"] as? Int
++                        if let frame, !(-10000...100000).contains(frame) {
++                            failure = "Invalid timeline frame"; continue
++                        }
++                        coordinator.sendVirtualCameraTimelineControl(action: action, frame: frame, immediate: true)
++                    case "timeline_range":
++                        guard let start = command["start"] as? Int,
++                              let end = command["end"] as? Int,
++                              (-10000...100000).contains(start), (start...100000).contains(end),
++                              let infinite = command["end_infinite"] as? Bool else {
++                            failure = "Invalid timeline range"; continue
++                        }
++                        coordinator.sendVirtualCameraTimelineControl(action: "set_range", start: start,
++                            end: end, endInfinite: infinite)
++                    case "viewport_mode":
++                        guard let raw = command["mode"] as? String,
++                              let mode = ARStreamCoordinator.VirtualCameraViewportCaptureMode(rawValue: raw) else {
++                            failure = "Invalid viewport mode"; continue
++                        }
++                        coordinator.setVirtualCameraViewportCaptureMode(mode)
++                    case "render_mode":
++                        guard let raw = command["mode"] as? String,
++                              let mode = ARStreamCoordinator.VirtualCameraRenderMode(rawValue: raw) else {
++                            failure = "Invalid render mode"; continue
++                        }
++                        coordinator.setVirtualCameraRenderMode(mode)
++                    case "camera_move":
++                        func bounded(_ key: String) -> Float? {
++                            let value = (command[key] as? Double) ?? 0
++                            return value.isFinite && abs(value) <= 1 ? Float(value) : nil
++                        }
++                        guard let x = bounded("x"), let y = bounded("y"), let z = bounded("z"),
++                              let yaw = bounded("yaw"), let pitch = bounded("pitch") else {
++                            failure = "Invalid camera move"; continue
++                        }
++                        let inputMode = command["input_mode"] as? String ?? "joystick"
++                        let moveMode = command["move_mode"] as? String ?? "fixed"
++                        let multiplier = command["move_multiplier"] as? Double ?? 1
++                        guard ["joystick", "touch"].contains(inputMode),
++                              ["fixed", "adaptive"].contains(moveMode), multiplier.isFinite,
++                              (0.1...5).contains(multiplier) else {
++                            failure = "Invalid navigation mode"; continue
++                        }
++                        coordinator.sendVirtualCameraCameraFPSControl(moveX: x, moveY: y, moveZ: z,
++                            yaw: yaw, pitch: pitch, moveSpeed: 1, lookSpeed: 1, dt: 0.1,
++                            viewportInputMode: inputMode, moveMode: moveMode, moveMultiplier: Float(multiplier))
++                    case "ar_motion":
++                        guard !motion.active else { failure = "Stop continuous AR before a one-shot pose"; continue }
++                        guard let displacement = command["translation_x"] as? Double,
++                              displacement.isFinite, abs(displacement) <= 0.2 else {
++                            failure = "Invalid synthetic AR displacement"; continue
++                        }
++                        let translation = SIMD3<Float>(Float(displacement), 0, 0)
++                        var view = matrix_identity_float4x4
++                        view.columns.3.x = -translation.x
++                        let now = DispatchTime.now().uptimeNanoseconds
++                        coordinator.sendVirtualCameraCameraARMotion(currentViewMatrix: view,
++                            initialViewMatrix: matrix_identity_float4x4,
++                            deltaTranslation: translation, translationTotal: translation, scale: 1,
++                            originId: 12345, producerFrameSequence: UInt64(commandID),
++                            producerFrameTimestampNs: now, producerCallbackUptimeNs: now)
++                    case "ar_run":
++                        guard let mode = command["mode"] as? String,
++                              ["synthetic", "tracking"].contains(mode),
++                              let duration = command["duration"] as? Double, duration.isFinite,
++                              (1...9000).contains(duration) else {
++                            failure = "Invalid bounded AR run"; continue
++                        }
++                        motion.start(mode: mode, duration: duration, joystick: command["joystick"] as? Bool ?? false)
++                    case "ar_joystick":
++                        guard motion.active, let enabled = command["enabled"] as? Bool else {
++                            failure = "Continuous AR must be running"; continue
++                        }
++                        motion.joystick = enabled
++                    case "ar_stop": motion.stop()
++                    case "stabilization":
++                        guard let enabled = command["enabled"] as? Bool,
++                              let version = command["version"] as? Int, (1...1000).contains(version) else {
++                            failure = "Invalid stabilization command"; continue
++                        }
++                        coordinator.sendVirtualCameraCameraStabilization(configVersion: version,
++                            stabilizeRotation: enabled, rotationStrength: 0.5,
++                            stabilizeTranslation: enabled, translationStrength: 0.5)
++                    case "scan":
++                        guard let action = command["scan_action"] as? String,
++                              ["anchor", "create", "update", "remove", "reset"].contains(action),
++                              let anchorID = UUID(uuidString: "A8C977C0-BC29-44FD-838A-77D3C5CF2098") else {
++                            failure = "Invalid synthetic scan command"; continue
++                        }
++                        if action == "anchor" {
++                            coordinator.sendVirtualCameraScanAnchorStart(scanAnchorId: 12345)
++                        } else if action == "reset" {
++                            coordinator.sendVirtualCameraScanReset(scanAnchorId: 12345)
++                        } else if action == "remove" {
++                            coordinator.sendVirtualCameraScan([], scanAnchorId: 12345,
++                                isDelta: true, removedAnchorIDs: [anchorID])
++                        } else {
++                            let length: Float = action == "update" ? 0.4 : 0.2
++                            let scan = ScanData(origin: .zero, vertices: [SIMD4(0, 0, 0, 1),
++                                SIMD4(length, 0, 0, 1), SIMD4(0, length, 0, 1)],
++                                faces: [0, 1, 2], anchorID: anchorID)
++                            coordinator.sendVirtualCameraScan([scan], scanAnchorId: 12345,
++                                isDelta: action == "update")
++                        }
++                    case "record":
++                        guard let action = command["record_action"] as? String,
++                              ["start", "stop"].contains(action) else {
++                            failure = "Invalid recording command"; continue
++                        }
++                        coordinator.sendVirtualCameraCameraRecord(action: action, autoplay: command["autoplay"] as? Bool ?? false)
++                    case "viewport_pause":
++                        coordinator.setVirtualCameraViewportPaused(command["enabled"] as? Bool ?? false)
++                    case "snapshot": coordinator._debug_requestDCCReceiverTimelineSnapshot()
+                     case "disconnect": coordinator.disconnectFromVirtualCameraViewportWebRTC()
+                     case "finish": return
+                     default: failure = "Unknown device test command"
+@@ -145,6 +307,100 @@ final class BlenderReceiverRegressionHarness {
+         }
+     }
+ 
++    /// Test stimulus only. Real tracking uses Remote View's unchanged AR coordinator;
++    /// synthetic poses provide a repeatable known trajectory through the same transport.
++    @MainActor
++    private final class MotionDriver {
++        let coordinator: ARStreamCoordinator
++        let tracker = VirtualCameraARTrackingCoordinator()
++        var task: Task<Void, Never>?
++        var mode = "off"
++        var joystick = false
++        var arSamples: UInt64 = 0
++        var joystickSamples: UInt64 = 0
++        var origin = 20000
++        var generation = 0
++        var started = 0.0
++        var active: Bool { mode != "off" }
++
++        init(coordinator: ARStreamCoordinator) { self.coordinator = coordinator }
++
++        var observation: [String: Any] {
++            let frame = tracker.coachingSession?.currentFrame
++            var normal = false
++            if let frame, case .normal = frame.camera.trackingState { normal = true }
++            return ["ar_driver_mode": mode, "ar_driver_active": active,
++                    "ar_driver_origin": origin, "ar_input_samples": arSamples,
++                    "joystick_input_samples": joystickSamples, "ar_joystick_enabled": joystick,
++                    "ar_tracking": tracker.isTracking, "ar_tracking_normal": normal,
++                    "ar_sensor_timestamp": frame?.timestamp ?? 0,
++                    "ar_driver_elapsed": active ? ProcessInfo.processInfo.systemUptime - started : 0]
++        }
++
++        func stop() {
++            let wasActive = active
++            generation += 1
++            task?.cancel()
++            task = nil
++            if tracker.isTracking { tracker.stop(sendReset: false) }
++            mode = "off"
++            joystick = false
++            if wasActive { coordinator.releaseVirtualCameraCameraARSession() }
++        }
++
++        func start(mode: String, duration: Double, joystick: Bool) {
++            stop()
++            self.mode = mode
++            self.joystick = joystick
++            arSamples = 0
++            joystickSamples = 0
++            origin &+= 1
++            started = ProcessInfo.processInfo.systemUptime
++            let runGeneration = generation
++            coordinator.prepareVirtualCameraCameraARSessionStart()
++            if mode == "tracking" {
++                tracker.start(streamCoordinator: coordinator, scale: 1, scanningEnabled: false,
++                              interfaceOrientation: .portrait)
++            }
++            task = Task { [weak self] in
++                guard let self else { return }
++                var previous = SIMD3<Float>.zero
++                while !Task.isCancelled && self.generation == runGeneration {
++                    let t = ProcessInfo.processInfo.systemUptime - self.started
++                    if t >= duration { break }
++                    if mode == "synthetic" {
++                        let total = SIMD3<Float>(0.04 * Float(sin(t * 0.7)),
++                                                 0.012 * Float(sin(t * 0.5)),
++                                                 0.015 * Float(sin(t * 0.6)))
++                        let yaw = simd_quatf(angle: 0.15 * Float(sin(t * 0.8)), axis: SIMD3(0, 1, 0))
++                        let pitch = simd_quatf(angle: 0.12 * Float(sin(t * 0.6)), axis: SIMD3(1, 0, 0))
++                        let roll = simd_quatf(angle: 0.08 * Float(sin(t * 0.5)), axis: SIMD3(0, 0, 1))
++                        var world = simd_float4x4(yaw * pitch * roll)
++                        world.columns.3 = SIMD4(total, 1)
++                        let now = DispatchTime.now().uptimeNanoseconds
++                        self.arSamples &+= 1
++                        self.coordinator.sendVirtualCameraCameraARMotion(currentViewMatrix: world.inverse,
++                            initialViewMatrix: matrix_identity_float4x4,
++                            deltaTranslation: total - previous, translationTotal: total, scale: 1,
++                            originId: self.origin, producerFrameSequence: self.arSamples,
++                            producerFrameTimestampNs: now, producerCallbackUptimeNs: now)
++                        previous = total
++                    }
++                    if self.joystick {
++                        self.joystickSamples &+= 1
++                        self.coordinator.sendVirtualCameraCameraFPSControl(
++                            moveX: 0.12 * Float(sin(t * 0.7)), moveY: 0.04 * Float(sin(t * 0.5)), moveZ: 0,
++                            yaw: 0.18 * Float(sin(t * 0.6)), pitch: 0.1,
++                            moveSpeed: 1, lookSpeed: 1, dt: 1.0 / 60.0,
++                            viewportInputMode: "joystick", moveMode: "fixed", moveMultiplier: 1)
++                    }
++                    do { try await Task.sleep(nanoseconds: 16_666_667) } catch { break }
++                }
++                if self.generation == runGeneration { self.stop() }
++            }
++        }
++    }
++
+     private struct ReceiverView: View {
+         @ObservedObject var coordinator: ARStreamCoordinator
+         var body: some View {
+diff --git a/Omniscient/src/tools/streaming/ARStreamCoordinator.swift b/Omniscient/src/tools/streaming/ARStreamCoordinator.swift
+index 1927b1e20..37fbfe734 100644
+--- a/Omniscient/src/tools/streaming/ARStreamCoordinator.swift
++++ b/Omniscient/src/tools/streaming/ARStreamCoordinator.swift
+@@ -4422,6 +4422,43 @@ class ARStreamCoordinator: ObservableObject {
+     var _debug_blenderReceiverRendererAttached: Bool { virtualCameraViewportRendererAttached }
+     var _debug_blenderReceiverPlayerReadySent: Bool { virtualCameraPlayerReadySent }
+ 
++
++#if OMNI_DIAGNOSTICS
++    /// Read-only physical-device evidence, using the production receiver state.
++    var _debug_dccReceiverObservation: [String: Any] {
++        let recovery = virtualCameraControlMessageQueue.sync { virtualCameraTimelineRecoveryPolicy }
++        return [
++            "frames_presented": receiverPresentationMetrics.frames,
++            "timeline_sequence": recovery.lastSequence ?? 0,
++            "timeline_snapshots": recovery.acceptedCount,
++            "timeline_requests": recovery.requestCount,
++            "timeline_frame": virtualCameraTimelineFrame,
++            "timeline_start": virtualCameraTimelineStart,
++            "timeline_end": virtualCameraTimelineEnd,
++            "timeline_end_infinite": virtualCameraTimelineEndInfinite,
++            "timeline_fps": virtualCameraTimelineFPS,
++            "timeline_playing": virtualCameraTimelinePlaying,
++            "recording": virtualCameraCameraRecording,
++            "keyframe_count": virtualCameraTimelineKeyframes.ranges.reduce(0) { $0 + $1.count },
++            "focal_length": virtualCameraFocalLength,
++            "capture_mode": virtualCameraViewportCaptureMode.rawValue,
++            "viewport_paused": isVirtualCameraViewportPaused,
++            "protocol_version": virtualCameraRemoteProtocolVersion ?? 0,
++            "supports_controls_only": supportsVirtualCameraControlsOnlyMode,
++            "supports_viewport_pause": supportsVirtualCameraViewportPauseControl,
++            "requires_addon_update": requiresVirtualCameraAddonUpdate
++        ]
++    }
++
++    func _debug_requestDCCReceiverTimelineSnapshot() {
++        virtualCameraControlMessageQueue.async { [weak self] in
++            guard let self, let manager = self.virtualCameraWebRTCManager else { return }
++            self.sendVirtualCameraTimelineStateRequestOnControlQueue(
++                manager: manager, reason: "device_acceptance", requireStale: false)
++        }
++    }
++#endif
++
+     func _test_markVirtualCameraPlayerReadyNeeded() {
+         markVirtualCameraPlayerReadyNeeded()
+     }
+diff --git a/Omniscient/src/tools/streaming/IntegrationTarget.swift b/Omniscient/src/tools/streaming/IntegrationTarget.swift
+index 6cdc41d49..89831da88 100644
+--- a/Omniscient/src/tools/streaming/IntegrationTarget.swift
++++ b/Omniscient/src/tools/streaming/IntegrationTarget.swift
+@@ -54,7 +54,6 @@ enum IntegrationTarget: String, Codable, CaseIterable {
+         .cinema4D: Definition(
+             displayName: "Cinema 4D",
+             signalingAppIdentity: "c4d",
+-            usesVirtualCameraRemoteControls: false,
+             aliases: ["c4d", "cinema4d"]
+         ),
+         .maya: Definition(
+diff --git a/OmniscientTests/Streaming/CoordinatorQUICDialGatingTests.swift b/OmniscientTests/Streaming/CoordinatorQUICDialGatingTests.swift
+index 0eef44dbc..d669ea77c 100644
+--- a/OmniscientTests/Streaming/CoordinatorQUICDialGatingTests.swift
++++ b/OmniscientTests/Streaming/CoordinatorQUICDialGatingTests.swift
+@@ -81,6 +81,16 @@ final class CoordinatorQUICDialGatingTests: XCTestCase {
+         XCTAssertFalse(attempted, "Connect should not be attempted during cooldown")
+     }
+ 
++    func test_cinema4DMetadataUsesCommonProtocolAndSeparatePluginVersion() {
++        let metadata = VirtualCameraAddonProtocolMetadata.parse(from: [
++            "remote_app": "c4d", "protocolVersion": 1, "pluginVersion": "1.0.1"
++        ])
++        XCTAssertNil(metadata.addonVersion)
++        XCTAssertTrue(metadata.supportsViewportPauseControl)
++        XCTAssertTrue(metadata.supportsControlsOnlyMode)
++        XCTAssertFalse(metadata.requiresAddonUpdate)
++    }
++
+     func test_virtualCameraAddonMetadata_missingVersionAndProtocolIsUnsupported() {
+         let metadata = VirtualCameraAddonProtocolMetadata.parse(from: [:])
+ 
+diff --git a/OmniscientTests/Streaming/QRCodePayloadParsingTests.swift b/OmniscientTests/Streaming/QRCodePayloadParsingTests.swift
+index c062f7f03..809166cbd 100644
+--- a/OmniscientTests/Streaming/QRCodePayloadParsingTests.swift
++++ b/OmniscientTests/Streaming/QRCodePayloadParsingTests.swift
+@@ -22,6 +22,13 @@ final class QRCodePayloadParsingTests: XCTestCase {
+         XCTAssertTrue(IntegrationTarget.recognizesPairingHost("dcc"))
+     }
+ 
++    func test_cinema4DSupportsRemoteControlsAndControlsOnlyPairing() {
++        XCTAssertTrue(IntegrationTarget.cinema4D.usesVirtualCameraRemoteControls)
++        let pairing = parseIntegrationPairingURL("omniscient://c4d?session=acceptance&signalingHost=192.168.1.10&signalingPort=8787&cm=co")
++        XCTAssertEqual(pairing?.integrationTarget, .cinema4D)
++        XCTAssertEqual(pairing?.controlsOnly, true)
++    }
++
+     func test_parseCinema4DViewportIngressPairingURL() {
+         let raw = "omniscient://c4d?mode=viewport&session=abc123&signalingHost=192.168.1.10&signalingPort=8787"
+ 

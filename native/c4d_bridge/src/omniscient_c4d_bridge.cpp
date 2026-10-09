@@ -6,6 +6,7 @@
 #include "maxon/gfx_image_pixelformats.h"
 
 #include "../../include/omniscient_native_bridge.h"
+#include "../../include/rgba_resampling.h"
 
 #include <algorithm>
 #include <atomic>
@@ -58,6 +59,7 @@ std::atomic<bool> g_preferCachedCaptureOnMainThread{true};
 std::atomic<Int32> g_scenehookCaptureIntervalMs{67};
 std::atomic<Int32> g_scenehookCaptureIdleMs{1000};
 std::atomic<uint64_t> g_captureSuspendedUntilTickMs{0};
+std::atomic<bool> g_captureEnabled{false};
 std::atomic<uint64_t> g_scenehookLastCacheAttemptTickMs{0};
 std::atomic<uint64_t> g_lastDrawCallTickMs{0};
 std::atomic<Int32> g_directCapturePostDrawGuardMs{20};
@@ -207,7 +209,7 @@ uint64_t RecordCaptureRequest(Int32 width, Int32 height, UInt32 flags)
 bool IsCaptureSuspended(const uint64_t nowMs)
 {
 	const uint64_t suspendedUntilMs = g_captureSuspendedUntilTickMs.load();
-	return suspendedUntilMs > 0 && nowMs < suspendedUntilMs;
+	return !g_captureEnabled.load() || (suspendedUntilMs > 0 && nowMs < suspendedUntilMs);
 }
 
 void LogCaptureContextMissingOnce(Int32 rc)
@@ -315,6 +317,10 @@ Bool CaptureViewportImageRGBA(
 	UInt32 captureFlags,
 	Bool* outHasColor)
 {
+	// Framebuffer readback can submit/wait on Metal work. Expression workers
+	// must never access the viewport's main-thread graphics context.
+	if (!GeIsMainThread())
+		return false;
 	if (dstRgba == nullptr || targetWidth <= 0 || targetHeight <= 0 || dstStrideBytes < (targetWidth * 4))
 		return false;
 
@@ -414,81 +420,20 @@ Bool CaptureViewportImageRGBA(
 		cropY = (srcHeight32 - cropH) / 2;
 	}
 
-	const Int sourceRowBytes = srcWidth * 4;
-	if (sourceRowBytes <= 0)
+	// Filtering keeps thin viewport lines visible as their pixel phase changes.
+	// Read bulk SDK rows, then use a separable area/linear filter with bounded
+	// scratch storage. The 1:1 copy above and graphics-thread guards are intact.
+	thread_local omniscient::RgbaResampler resampler;
+	bool hasColor = false;
+	const bool resized = resampler.Resize(srcWidth32, srcHeight32, cropX, cropY,
+		cropW, cropH, targetWidth, targetHeight, dstRgba, dstStrideBytes,
+		[&](int y, uint8_t* row) {
+			maxon::PixelMutableBuffer rowBuffer(row, rgba8Format.GetBitsPerPixel());
+			return getPixel.GetPixel(maxon::ImagePos(0, static_cast<Int>(y), srcWidth),
+				rowBuffer, maxon::GETPIXELFLAGS::NONE) != maxon::FAILED;
+		}, hasColor);
+	if (!resized)
 		return false;
-	thread_local std::vector<uint8_t> sourceRowScratch;
-	const size_t sourceRowSize = static_cast<size_t>(sourceRowBytes);
-	if (sourceRowScratch.size() != sourceRowSize)
-		sourceRowScratch.resize(sourceRowSize, 0u);
-	if (sourceRowScratch.empty())
-		return false;
-
-	maxon::PixelMutableBuffer sourceRowBuffer(sourceRowScratch.data(), rgba8Format.GetBitsPerPixel());
-	thread_local std::vector<Int32> sourceXByOutputX;
-	thread_local Int32 sourceXMapCropX = -1;
-	thread_local Int32 sourceXMapCropW = -1;
-	thread_local Int32 sourceXMapTargetWidth = -1;
-	const size_t outputWidth = static_cast<size_t>(targetWidth);
-	if (sourceXByOutputX.size() != outputWidth
-		|| sourceXMapCropX != cropX
-		|| sourceXMapCropW != cropW
-		|| sourceXMapTargetWidth != targetWidth)
-	{
-		sourceXByOutputX.assign(outputWidth, 0);
-		sourceXMapCropX = cropX;
-		sourceXMapCropW = cropW;
-		sourceXMapTargetWidth = targetWidth;
-		for (Int32 x = 0; x < targetWidth; ++x)
-		{
-			Int32 sourceX = cropX + (x * cropW) / targetWidth;
-			if (sourceX < 0)
-				sourceX = 0;
-			if (sourceX >= srcWidth32)
-				sourceX = srcWidth32 - 1;
-			sourceXByOutputX[static_cast<size_t>(x)] = sourceX;
-		}
-	}
-	if (sourceXByOutputX.empty())
-		return false;
-
-	Int32 lastSourceY = -1;
-	Bool hasColor = false;
-	for (Int32 y = 0; y < targetHeight; ++y)
-	{
-		Int32 sourceY = cropY + (y * cropH) / targetHeight;
-		if (sourceY < 0)
-			sourceY = 0;
-		if (sourceY >= srcHeight32)
-			sourceY = srcHeight32 - 1;
-		if (sourceY != lastSourceY)
-		{
-			const auto pixelResult = getPixel.GetPixel(
-				maxon::ImagePos(0, static_cast<Int>(sourceY), srcWidth),
-				sourceRowBuffer,
-				maxon::GETPIXELFLAGS::NONE);
-			if (pixelResult == maxon::FAILED)
-				return false;
-			lastSourceY = sourceY;
-		}
-
-		uint8_t* dstRow = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(dstStrideBytes));
-		if (paddingBytes > 0)
-			std::memset(dstRow + copyStride, 0, static_cast<size_t>(paddingBytes));
-		const uint8_t* srcRow = sourceRowScratch.data();
-		for (Int32 x = 0; x < targetWidth; ++x)
-		{
-			const Int32 sourceX = sourceXByOutputX[static_cast<size_t>(x)];
-			const Int32 srcOffset = sourceX * 4;
-			const Int32 dstOffset = x * 4;
-			dstRow[dstOffset + 0] = srcRow[srcOffset + 0];
-			dstRow[dstOffset + 1] = srcRow[srcOffset + 1];
-			dstRow[dstOffset + 2] = srcRow[srcOffset + 2];
-			dstRow[dstOffset + 3] = srcRow[srcOffset + 3];
-			if (dstRow[dstOffset + 0] != 0 || dstRow[dstOffset + 1] != 0 || dstRow[dstOffset + 2] != 0)
-				hasColor = true;
-		}
-	}
 
 	if (outHasColor != nullptr)
 		*outHasColor = hasColor;
@@ -649,10 +594,12 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 	if (!g_scenehookExecuteCaptureEnabled.load())
 		return false;
-	// Called from SceneHook::Execute which in C4D 2026 runs on expression threads
-	// before the draw phase. GetViewportImage is safe because Metal has no active
-	// render encoders yet — the viewport buffer contains the last committed frame.
-	// The g_scenehookCaptureInProgress atomic below prevents concurrent captures.
+	// Execute can run on expression workers, or on the main thread before
+	// drawing in synchronous controls/viewport playback. Read the completed
+	// previous frame only in that main-thread pre-draw context. A serial capture
+	// flag alone does not make a worker's graphics context legal.
+	if (!GeIsMainThread())
+		return false;
 	if (doc == nullptr || bd == nullptr)
 		return false;
 	if (bd->IsUvViewport())
@@ -876,12 +823,11 @@ public:
 		(void)bt;
 		(void)priority;
 		(void)flags;
-		// In C4D 2026, Execute runs on expression threads (not the main thread).
-		// GetViewportImage is safe here because the expression phase runs BEFORE
-		// the draw phase — Metal has no active render encoders at this point.
-		// The viewport buffer contains the last fully committed frame.
+		// Execute can run on expression workers. Only its main-thread pre-draw
+		// invocation may resolve the viewport and read its completed prior frame.
 		if (
-			g_scenehookDrawSyncEnabled.load()
+			GeIsMainThread()
+			&& g_scenehookDrawSyncEnabled.load()
 			&& g_scenehookExecuteCaptureEnabled.load()
 			&& doc != nullptr)
 		{
@@ -1059,6 +1005,16 @@ int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms)
 	g_captureRequestTickMs.store(0);
 	g_captureRequestSerial.store(0);
 	g_drawCapturedRequestSerial.store(0);
+	g_scenehookLastCacheAttemptTickMs.store(0);
+	return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
+int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled)
+{
+	const bool requested = enabled != 0;
+	if (g_captureEnabled.exchange(requested) == requested)
+		return OMNISCIENT_NATIVE_CAPTURE_OK;
+	g_captureRequestTickMs.store(0);
 	g_scenehookLastCacheAttemptTickMs.store(0);
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
@@ -1455,7 +1411,7 @@ cinema::Bool cinema::PluginStart()
 	g_scenehookExecuteCaptureEnabled.store(executeCaptureEnabled);
 	if (!executeCaptureEnabled)
 	{
-		GePrint(String("Omniscient native boundary: scenehook execute cache refresh is disabled (default stability mode)."));
+		GePrint(String("Omniscient native boundary: scenehook execute cache refresh is disabled."));
 	}
 	g_preferCachedCaptureOnMainThread.store(ReadEnvBool("OMNISCIENT_C4D_NATIVE_PREFER_CACHE_CAPTURE", true));
 	g_directCapturePostDrawGuardMs.store(ReadEnvInt("OMNISCIENT_C4D_NATIVE_DIRECT_CAPTURE_POST_DRAW_GUARD_MS", 20, 0));

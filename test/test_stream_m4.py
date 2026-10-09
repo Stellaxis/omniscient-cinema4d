@@ -697,6 +697,9 @@ class _FakeHelperProcessConfig:
     def __init__(self, shared_memory_path: str):
         self.shared_memory_path = shared_memory_path
 
+    def ready_timeout_s(self):
+        return 30.0
+
 
 class _FakeHelperProcess:
     def __init__(self, shared_memory_path: str):

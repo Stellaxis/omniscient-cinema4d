@@ -144,7 +144,7 @@ class ViewportCapture:
         self._frame_id = 0
         self._width = 1280
         self._height = 720
-        self._target_fps = 60
+        self._target_fps = 30
         self._depth_enabled = False
         self._depth_luma_fallback = _env_true("OMNISCIENT_C4D_DEPTH_LUMA_FALLBACK", "0")
         # RenderDocument with RENDERFLAGS_NODOCUMENTCLONE is only safe in restricted contexts.
@@ -347,6 +347,13 @@ class ViewportCapture:
                 self._native_capture_suspended_until_mono = time.monotonic() + (float(duration_ms) / 1000.0)
             return suspended
 
+    def set_native_capture_enabled(self, enabled: bool) -> bool:
+        with self._lock:
+            try:
+                return bool(self._native_boundary.set_capture_enabled(enabled))
+            except Exception:
+                return False
+
     def start(self) -> bool:
         with self._lock:
             if self._running:
@@ -361,6 +368,7 @@ class ViewportCapture:
             if reset_ok:
                 logger.info("Native capture perf counters reset for new stream run.")
             self._running = True
+            self.set_native_capture_enabled(True)
             self._next_capture_deadline = 0.0
             self._last_error = None
             self._worker_native_unavailable = False
@@ -372,6 +380,7 @@ class ViewportCapture:
 
     def stop(self) -> None:
         with self._lock:
+            self.set_native_capture_enabled(False)
             self._running = False
             self._next_capture_deadline = 0.0
             self._worker_native_not_ready_streak = 0
