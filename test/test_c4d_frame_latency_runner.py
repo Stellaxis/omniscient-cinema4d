@@ -270,3 +270,19 @@ def test_step_checker_is_static_geometry_and_does_not_override_solid_mode(tmp_pa
             assert floor.faces[0] == (0, 21, 22, 1)
             instance.doc.InsertObject.assert_called_once_with(floor)
         finally:runner.sys.modules.pop('c4d_worker', None)
+
+
+def test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy(tmp_path):
+    maya = ROOT.parent / 'omniscient-maya'
+    http = runner.bench_module(maya, 'run_phone_acceptance')
+    exchange = http.Exchange('x'*32, tmp_path)
+    exchange.begin_probe(tmp_path, '0123456789abcdef')
+    with patch.object(runner, 'device_call', side_effect=AssertionError('No transfer')):
+        with pytest.raises(ValueError, match='Foreign probe'):
+            exchange.upload({'token':'x'*32,'probe_run_id':'stale','rows':[]})
+        assert exchange.upload({'token':'x'*32,'probe_run_id':'0123456789abcdef','rows':[]})['ack'] == 0
+
+
+def test_session_option_allows_one_loop_without_changing_frozen_package():
+    args = runner.parse_args(arguments('--loops','1','--phone-bench-probe','--bench-session-plan','plan.json'))
+    assert args.bench_session_plan == Path('plan.json') and args.loops == 1

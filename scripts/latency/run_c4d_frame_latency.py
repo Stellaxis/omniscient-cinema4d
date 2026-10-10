@@ -57,6 +57,7 @@ def initialize_phone_latency_trace(suite):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench-session-plan", type=Path)
     parser.add_argument('--archive', '--package', dest='archive', type=Path, required=True)
     parser.add_argument('--c4d', type=Path, default=Path(
         '/Applications/Maxon Cinema 4D 2026/Cinema 4D.app/Contents/MacOS/Cinema 4D'))
@@ -242,6 +243,8 @@ class Bench:
         if not self.exchange.wait_delivered(command, 8):
             raise RuntimeError('Phone finish was not delivered before trace retention')
         self.report['phone_finish_delivered'] = True
+        if self.report.get('live_stream_required') and not self.exchange.wait_final():
+            raise RuntimeError('Receiver16 final upload handshake missing')
 
 
 def warmup_input(suite, axis):
@@ -273,6 +276,12 @@ def run_phone(suite, args, modules):
         p.get('command_id', 0) >= command and p.get('capture_mode') == args.capture_mode
         and profile_applied(c, args.capture_mode), timeout=30)
     suite.report['applied_capture_profile'] = state['capture_profile']
+    if args.bench_session_plan:
+        sys.path.insert(0, str(args.maya_root / 'scripts/acceptance'))
+        from bench_session import run_session
+        run_session(suite, args.bench_session_plan, 'c4d')
+        suite.finish_phone()
+        return
     if args.phone_bench_probe:
         phone_bench.cooldown(suite)
     command = suite.device('replay_load')
@@ -372,6 +381,9 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=False)
     report = initial_report(args)
     suite = Bench(output, secrets.token_hex(32), report)
+    # Use receiver16's authenticated upload server from the selected Maya tools,
+    # rather than C4D's older acceptance Exchange which only carries observations.
+    shared_http = None
     server = None
     handles = []
     sandbox = latency_sandbox()
@@ -451,6 +463,8 @@ def main(argv=None):
             report['applied_capture_profile'] = state['capture_profile']
             report['preflight_capture_scope'] = 'Explicit GUI native capture/ring writes; no peer or phone presentation.'
         else:
+            shared_http = bench_module(args.maya_root, 'run_phone_acceptance')
+            suite.exchange = shared_http.Exchange(suite.token, output)
             modules = [bench_module(args.maya_root, name) for name in
                        ('recorded_ar', 'frame_latency', 'phone_trace', 'phone_bench')]
             suite.fixture = modules[0].load_fixture(args.fixture.resolve())
@@ -458,7 +472,7 @@ def main(argv=None):
                 report['step_scene'] = {'solid_geometry_checker': True, 'size_m': 20, 'tile_m': 1, 'height_m': -.56, 'cube_baseline_reset': True, 'contrast': 'Default-material tiles against background through geometric holes'}
             # Include bounded cooldown, replay, and input-step time. Long
             # retained traces must not outlive the receiver driver's deadline.
-            duration = max(1200, int(suite.fixture[1]['source_duration_s'] * args.loops * 1.5
+            duration = max(7200 if args.bench_session_plan else 1200, int(suite.fixture[1]['source_duration_s'] * args.loops * 1.5
                 + args.bench_trials * 8 + 900))
             for module in modules:
                 shutil.copyfile(module.__file__, output / Path(module.__file__).name)
@@ -470,14 +484,25 @@ def main(argv=None):
             app = args.receiver.resolve() / 'Omniscient.app'
             report['receiver'] = validate_app(app, phone)
             report['receiver_build'] = json.loads((args.receiver / 'ios-build.json').read_text())
+            report['live_stream_required'] = report['receiver_build'].get('receiver_generation') == 16
             if not report['receiver_build'].get('latency_patch_sha256'):
                 raise RuntimeError('Receiver lacks source-frame latency patch evidence')
             if args.phone_bench_probe and (not report['receiver_build'].get('bench_patch_sha256')
-                    or report['receiver_build'].get('receiver_generation') not in (14, 15)):
+                    or report['receiver_build'].get('receiver_generation') not in (14, 15, 16)):
                 raise RuntimeError('Phone bench needs receiver14 bench patch evidence')
+            if args.bench_session_plan:
+                sys.path.insert(0, str(args.maya_root / 'scripts/acceptance'))
+                from bench import wait_for_machine, ensure_phone_idle
+                report['bench_machine_wait_s'] = wait_for_machine(owned_pid=suite.host_process.pid)
+                ensure_phone_idle(output)
             device_call(['device', 'install', 'app', '--device', suite.device_id, str(app)], timeout=90)
-            initialize_phone_latency_trace(suite)
-            server = http_server(suite.exchange)
+            if report['receiver_build'].get('receiver_generation') == 16:
+                suite.exchange.begin_probe(output, report['frame_latency_run_id'])
+                report['phone_frame_trace_initialization'] = {'probe_enabled': True,
+                    'probe_run_id': report['frame_latency_run_id'], 'scope': 'Receiver16 resets trace at launch and every segment; live HTTP'}
+            else:
+                initialize_phone_latency_trace(suite)
+            server = shared_http.http_server(suite.exchange)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             phone_env = {'OMNI_BLENDER_RECEIVER_TEST_URL': f'http://{host_ip}:{server.server_port}/receiver',
                 'OMNI_BLENDER_RECEIVER_TEST_TOKEN': suite.token, 'OMNI_BLENDER_RECEIVER_TEST_DURATION': str(duration),
@@ -486,9 +511,12 @@ def main(argv=None):
                 'NSUnbufferedIO': 'YES'}
             if args.phone_bench_probe:
                 phone_env['OMNI_PHONE_BENCH_PROBE'] = '1'
-            suite.phone_process = subprocess.Popen(['xcrun', 'devicectl', 'device', 'process', 'launch',
-                '--device', suite.device_id, '--terminate-existing', '--console', '--timeout', str(duration + 20),
-                '--environment-variables', json.dumps(phone_env), BUNDLE], stdout=subprocess.PIPE,
+            launch_command = ['xcrun', 'devicectl', 'device', 'process', 'launch',
+                '--device', suite.device_id, '--console', '--timeout', str(duration + 20),
+                '--environment-variables', json.dumps(phone_env), BUNDLE]
+            if not args.bench_session_plan:
+                launch_command.insert(8, '--terminate-existing')
+            suite.phone_process = subprocess.Popen(launch_command, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
             def phone_log():
                 with (output / 'device-driver.log').open('w') as target:
@@ -504,7 +532,7 @@ def main(argv=None):
         if suite.phone_process and suite.phone_process.poll() is None:
             try:
                 suite.finish_phone()
-                if report['status'] == 'failed' and not report.get('frame_latency'):
+                if not args.bench_session_plan and report['status'] == 'failed' and not report.get('frame_latency'):
                     bench_module(args.maya_root, 'frame_latency').retain_phone_trace(suite)
             except Exception as error:
                 report['cleanup_errors'].append(redact(error))
@@ -521,12 +549,12 @@ def main(argv=None):
                 stop_owned_group(process)
             except Exception as error:
                 report['cleanup_errors'].append(redact(error))
-        if args.phone_bench_probe and suite.device_id and not (output / 'phone-bench.jsonl').exists():
+        if not args.bench_session_plan and args.phone_bench_probe and suite.device_id and not (output / 'phone-bench.jsonl').exists():
             try:
                 bench_module(args.maya_root, 'phone_bench').retain_bench(suite)
             except Exception as error:
                 report['cleanup_errors'].append('Independent phone bench retention: ' + redact(error))
-        if args.phone_bench_probe and suite.device_id:
+        if not args.bench_session_plan and args.phone_bench_probe and suite.device_id:
             try:
                 retain_host_replay_timing(suite, bench_module(args.maya_root, 'recorded_ar'))
             except Exception as error:

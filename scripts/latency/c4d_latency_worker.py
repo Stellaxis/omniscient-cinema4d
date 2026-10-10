@@ -88,7 +88,7 @@ class LatencyWorker(AcceptanceWorker):
                     self.live_release_event = int(payload.get('controlEventId', 0))
             self.runtime.actions._emit_control_trace_applied = observed_apply
             self.release_observer_installed = True
-        if command.get('action') == 'restore':
+        if command.get('action') in ('restore', 'bench_reset'):
             if self.live_release_event != command['release_event']:
                 raise RuntimeError('Phone camera release has not been applied')
             self.runtime.actions._set_document_frame(self.doc, 0, 30)
@@ -96,6 +96,12 @@ class LatencyWorker(AcceptanceWorker):
             self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(c4d.Matrix(self.baseline))
             self.runtime.actions._reset_camera_input_state()
             self.runtime.actions.request_redraw()
+            c4d.EventAdd()
+        elif command.get('action') == 'checker_ground':
+            old = self.doc.SearchObject('Acceptance geometric checker ground')
+            if old:
+                old.Remove()
+            self.make_step_checker_ground()
             c4d.EventAdd()
         elif command.get('action') == 'source_idle':
             pass  # Three static cubes already provide the idle image baseline.
