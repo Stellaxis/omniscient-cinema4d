@@ -1,5 +1,7 @@
 """Observer-only message worker staged as .pyp in the disposable bench install."""
 import math
+import json
+import time
 import os
 from pathlib import Path
 import sys
@@ -38,6 +40,8 @@ class LatencyWorker(AcceptanceWorker):
             cube[c4d.ID_BASEOBJECT_USECOLOR] = c4d.ID_BASEOBJECT_USECOLOR_ALWAYS
             cube[c4d.ID_BASEOBJECT_COLOR] = c4d.Vector(
                 *[1 if channel == index else .15 for channel in range(3)])
+        if os.environ.get('C4D_LATENCY_STEP_INPUT'):
+            self.make_step_checker_ground()
         bd = self.doc.GetActiveBaseDraw()
         editor = bd.GetEditorCamera()
         editor.SetMg(c4d.Matrix(self.baseline))
@@ -51,11 +55,35 @@ class LatencyWorker(AcceptanceWorker):
                                    'mode': os.environ['C4D_LATENCY_CAPTURE_MODE']})
         c4d.EventAdd()
 
+    def make_step_checker_ground(self):
+        # Geometric holes preserve contrast in production Solid without textures.
+        points = [c4d.Vector((x - 10) * 100, -56, (z - 10) * 100)
+                  for z in range(21) for x in range(21)]
+        faces = [(z * 21 + x, (z + 1) * 21 + x,
+                  (z + 1) * 21 + x + 1, z * 21 + x + 1)
+                 for z in range(20) for x in range(20) if (x + z) % 2 == 0]
+        floor = c4d.PolygonObject(len(points), len(faces))
+        floor.SetName('Acceptance geometric checker ground')
+        floor.SetAllPoints(points)
+        for i, face in enumerate(faces):
+            floor.SetPolygon(i, c4d.CPolygon(*face))
+        floor[c4d.ID_BASEOBJECT_USECOLOR] = c4d.ID_BASEOBJECT_USECOLOR_ALWAYS
+        floor[c4d.ID_BASEOBJECT_COLOR] = c4d.Vector(.8)
+        floor.Message(c4d.MSG_UPDATE)
+        self.doc.InsertObject(floor)
+
     def execute(self, command):
         if not self.release_observer_installed:
             original = self.runtime.actions._emit_control_trace_applied
             def observed_apply(payload, *args, **kwargs):
                 original(payload, *args, **kwargs)
+                if not isinstance(payload, dict):
+                    return
+                # Observe the actual production apply; never drive the action queue.
+                if payload.get('controlEventId'):
+                    with (Path(os.environ['C4D_ACCEPTANCE_RUN_DIR']) / 'host-control-applied.jsonl').open('a') as log:
+                        log.write(json.dumps({'event': payload['controlEventId'],
+                            'applied_monotonic': time.monotonic()}) + '\n')
                 if payload.get('action') == 'release_live_camera':
                     self.live_release_event = int(payload.get('controlEventId', 0))
             self.runtime.actions._emit_control_trace_applied = observed_apply

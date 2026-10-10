@@ -151,3 +151,122 @@ def test_shared_analyzer_creates_phone_trace_and_summary_by_read_only_path(tmp_p
     assert summary['analysis_source'] == 'frame-latency-analysis.py'
     assert summary['trace_file'] == 'phone-frame-latency.jsonl'
     assert (tmp_path / 'frame-latency-analysis.py').read_bytes() == latency._LOADED_SOURCE
+
+
+def test_stale_host_state_reports_crash_instead_of_release_timeout(tmp_path):
+    (tmp_path / 'c4d-state.json').write_text(json.dumps({'observed_at': 10, 'error': ''}))
+    suite = runner.Bench(tmp_path, 'token', {})
+    suite.host_process = SimpleNamespace(poll=lambda: None)
+    with patch.object(runner.time, 'time', return_value=25):
+        with pytest.raises(RuntimeError, match='C4D worker observations became stale'):
+            suite.states(require_phone=False)
+
+
+def test_host_timing_joins_actual_applies_without_frame_trace(tmp_path):
+    (tmp_path / 'host-control-applied.jsonl').write_text(
+        '\n'.join(json.dumps({'event': i, 'applied_monotonic': i / 30}) for i in range(1, 4)) + '\n')
+    (tmp_path / 'phone-bench.jsonl').write_text(
+        '\n'.join(json.dumps({'kind': 'replay_send', 'event': i, 'pass': 0,
+            'source_ns': int(i * 1e9 / 30)}) for i in range(1, 4)) + '\n')
+    report = {'checks': [{'name': 'host_replay_real_time', 'status': 'failed'}]}
+    replay = SimpleNamespace(replay_timing=Mock(return_value={'passed': True}))
+    runner.retain_host_replay_timing(SimpleNamespace(output=tmp_path, report=report), replay)
+    assert report['host_replay_timing'] == {'0': {'passed': True}}
+    assert report['checks'] == [{'name': 'host_replay_real_time', 'status': 'passed',
+        'timing': {'0': {'passed': True}}}]
+    samples = replay.replay_timing.call_args.args[0]
+    assert len(samples) == 3 and samples[1]['observed_at_monotonic'] == 2 / 30
+    assert not (tmp_path / 'phone-frame-latency.jsonl').exists()
+
+
+def test_long_tmpdir_uses_internal_short_socket_parent():
+    with patch.object(runner.tempfile, 'gettempdir', return_value='/private/tmp/' + 'x' * 120), \
+         patch.object(runner.tempfile, 'TemporaryDirectory') as temporary:
+        runner.latency_sandbox()
+    temporary.assert_called_once_with(prefix='c4d-frame-latency-', dir='/private/tmp')
+
+
+def test_final_status_replaces_provisional_timing_failure_but_preserves_errors():
+    report = {'status': 'failed', 'checks': [{'status': 'passed'}], 'cleanup_errors': []}
+    assert runner.final_status(report) == 'passed'
+    report['error'] = 'release failed'
+    assert runner.final_status(report) == 'failed'
+    report.pop('error')
+    report['cleanup_errors'].append('prefs cleanup failed')
+    assert runner.final_status(report) == 'failed'
+
+
+def test_apply_observer_preserves_nullable_production_controls(tmp_path):
+    worker = tmp_path / 'latency.pyp'
+    worker.write_bytes((ROOT / 'scripts/latency/c4d_latency_worker.py').read_bytes())
+    (tmp_path / 'c4d_worker.py').write_text(
+        'class AcceptanceWorker: pass\nPluginMessage = bootstrap = lambda *args: None\n')
+    original = Mock()
+    with patch.dict(runner.sys.modules, {'c4d': SimpleNamespace()}), \
+         patch.object(runner.sys, 'path', list(runner.sys.path)), \
+         patch.dict(runner.os.environ, {'C4D_ACCEPTANCE_RUN_DIR': str(tmp_path)}):
+        runner.sys.modules.pop('c4d_worker', None)
+        try:
+            loaded = runpy.run_path(str(worker))
+            instance = loaded['LatencyWorker']()
+            instance.runtime = SimpleNamespace(actions=SimpleNamespace(_emit_control_trace_applied=original))
+            instance.execute({'action': 'source_idle'})
+            observer = instance.runtime.actions._emit_control_trace_applied
+            observer(None)
+            original.assert_called_once_with(None)
+            assert not (tmp_path / 'host-control-applied.jsonl').exists()
+            observer({'action': 'release_live_camera', 'controlEventId': 123})
+            assert instance.live_release_event == 123
+            assert json.loads((tmp_path / 'host-control-applied.jsonl').read_text())['event'] == 123
+        finally:
+            runner.sys.modules.pop('c4d_worker', None)
+
+
+def test_fresh_trace_initialization_cannot_relabel_stale_measurements(tmp_path):
+    suite = SimpleNamespace(output=tmp_path, device_id='fake', report={'frame_latency_run_id': 'current'})
+    with patch.object(runner, 'device_call') as copy:
+        runner.initialize_phone_latency_trace(suite)
+    args = copy.call_args.args[0]
+    assert args[:3] == ['device', 'copy', 'to']
+    assert args[args.index('--destination') + 1] == 'Documents/maya-frame-latency.jsonl'
+    assert Path(args[args.index('--source') + 1]).read_bytes() == b''
+    evidence = suite.report['phone_frame_trace_initialization']
+    assert evidence['probe_run_id'] == 'current' and evidence['probe_enabled'] is True
+    assert 'unavailable joins' in evidence['scope']
+
+
+def test_warmup_uses_production_sender_and_acknowledges_completion():
+    suite = SimpleNamespace(device=Mock(return_value=7), wait=Mock(), report={})
+    runner.warmup_input(suite, 'yaw')
+    assert suite.device.call_args.kwargs['trials'] == 4
+    assert suite.device.call_args.kwargs['axis'] == 'yaw'
+    predicate = suite.wait.call_args.args[1]
+    assert predicate({}, {'command_id': 7, 'input_step': {'completed': 4, 'running': False}})
+    assert not predicate({}, {'command_id': 7, 'input_step': {'completed': 4, 'running': True}})
+    assert 'excluded' in suite.report['input_warmup']['scope']
+
+
+def test_step_checker_is_static_geometry_and_does_not_override_solid_mode(tmp_path):
+    worker = tmp_path / 'latency.pyp'
+    worker.write_bytes((ROOT / 'scripts/latency/c4d_latency_worker.py').read_bytes())
+    (tmp_path / 'c4d_worker.py').write_text('class AcceptanceWorker: pass\nPluginMessage = bootstrap = lambda *args: None\n')
+    class Floor(dict):
+        def SetName(self, name): self.name = name
+        def SetAllPoints(self, points): self.points = points
+        def SetPolygon(self, i, face): self.faces[i] = face
+        def Message(self, message): pass
+    floor = Floor();floor.faces = {}
+    api = SimpleNamespace(Vector=lambda *x: x, CPolygon=lambda *x: x,
+        PolygonObject=Mock(return_value=floor), ID_BASEOBJECT_USECOLOR=1,
+        ID_BASEOBJECT_USECOLOR_ALWAYS=2, ID_BASEOBJECT_COLOR=3, MSG_UPDATE=4)
+    with patch.dict(runner.sys.modules, {'c4d': api}), patch.object(runner.sys, 'path', list(runner.sys.path)):
+        runner.sys.modules.pop('c4d_worker', None)
+        try:
+            loaded = runpy.run_path(str(worker));instance = loaded['LatencyWorker']()
+            instance.doc = SimpleNamespace(InsertObject=Mock())
+            instance.make_step_checker_ground()
+            api.PolygonObject.assert_called_once_with(441, 200)
+            assert (0, -56, 0) in floor.points
+            assert floor.faces[0] == (0, 21, 22, 1)
+            instance.doc.InsertObject.assert_called_once_with(floor)
+        finally:runner.sys.modules.pop('c4d_worker', None)

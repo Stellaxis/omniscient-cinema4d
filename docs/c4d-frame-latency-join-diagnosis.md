@@ -1,0 +1,36 @@
+# C4D build 30 exact-frame join diagnosis
+
+Evidence root (read-only): `/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/output/acceptance/latency-matrix-03/`.
+Below, R19/R21 mean `01-core-ar/19-c4d-camera-ar-A-receiver15-h27-B-retry/` and `01-core-ar/21-c4d-camera-ar-B-receiver15-h27-B-retry/`.
+
+## 1. Phone checkpoints and host metadata
+
+The retained phone trace is stale, not an untagged current C4D trace. Each of the two `phone-frame-latency-transfer-*.partial` files in each run contains 5,195 rows, all with `probe_run_id=96fcee812ae0cb8e` and connection `ObjectIdentifier(0x000000010a129e00)`. All four files have SHA-256 `7fbc3bc2f09135883826f5d3c432397d1eab261261a15d3356c3423dcdeae900`. In each, 2,406 rows have positive controlEventId, client-send and apply checkpoints; zero have positive receive checkpoints. Presentation epochs range from 1791557217906847232 to 1791557391086162432. `01-core-ar/14-blender-viewport-ar-A-receiver15-h27-B/summary.json` owns that probe ID. These rows cannot establish current C4D receiver metadata coverage.
+
+Current C4D does emit tags. R19 `latency-observations.jsonl` has 655 observations, 27 with non-null `capture_profile.last_payload_control_event_id`; R21 has 600, 44 tagged. These are periodic last-payload samples, not exhaustive frame counts. R19 line 124, while replay iteration 1 is playing (frame_index 88), has event 94, capture 1791577893364112000 and rendered pose 1791577893337395000. R21 line 67, iteration 1/frame_index 64, has event 65, capture 1791578265708467000 and rendered pose 1791578265674405000. Both profiles report camera mode and telemetry enabled. `viewport_capture.py:447-449` retains payload metadata only after successful shared-memory write; `:2495-2498` attaches normalized control checkpoints only after pose matching; `:2529-2532` requires all four positive fields. Thus a universal missing-fields/gate-rejection explanation is contradicted by the host samples.
+
+For comparison, `01-core-ar/03-maya-camera-ar-A-receiver15-h27-B/phone-frame-latency.jsonl` has 6,297 rows all matching its summary ID 96116b2597c3a460; 3,769 carry positive event IDs.
+
+## 2. Gate conditions: what is and is not established
+
+No individual rejecting condition can be identified from these retained real-stream diagnostics. Observations retain capture profile/times/event only, not applied and captured identities/matrices, expiry, or rejection reason. R19/R21 `c4d-state.json` native cache-copy and cache-publication counters are all zero; these counters do not support blaming native cached-copy provenance for these runs. The tagged replay samples establish that identity, mode, draw-after-apply timing and exact matrices can all pass in the real stream. They also contradict a universal epoch-unit mismatch. They do not explain the other sampled untagged payloads.
+
+The gate is at `viewport_capture.py:2486-2498`: telemetry enabled, native pose, no reused pixels, unexpired trace and `control_trace.py:30-41` identity/mode/render epoch/exact world and view matrices. Lifetime defaults to 0.75 seconds (`viewport_capture.py:2504`); reused frames explicitly remove checkpoint metadata (`:1135-1138`). Hypothesis only: frequent control applies can supersede an applied pose before capture, producing conservative untagging. Do not widen lifetime or relax matrix/identity checks without paired per-frame proof. The prior disposable long-lifetime/fresh-capture GUI experiment in `docs/c4d-frame-latency-phase1.md` is not evidence of a specific rejection in R19/R21.
+
+## 3. Immediate cause and proposed repair outside C4D tagging
+
+R19 expects 431d3885b6b1798b; R21 expects 866cee14f50af9e2 (`summary.json`). Neither ID occurs in any transferred row. Both summaries report “Phone latency trace belongs to another run or has no matched source frames”. Shared analyzer `scripts/acceptance/frame_latency.py:205-206` rejects this before analysis. It does not reject a connection against a run's expected connection: connection scopes deduplication in `analyze`, while probe_run_id validates the transfer. Keeping this rejection is correct.
+
+The immediate, proven cause of unavailable joined results is stale phone output. Why the current receiver produced no replacement joined file remains unresolved. Retained receiver source under `00-preflight/sources-02/receiver15/Omniscient/src/tools/streaming/ARStreamCoordinator.swift` joins metadata and presentations by owner/frame ID (`:11922-11968`); it opens/replaces `maya-frame-latency.jsonl` only when a joined row drains (`:11984-11991`). Thus a no-join run can leave an older file intact. Runner launch supplies the correct probe environment (`scripts/latency/run_c4d_frame_latency.py:450-460`); source inspection alone cannot verify runtime probe state. Renderer callback only forwards presentation when in-band metadata lookup succeeds (`ARStreamCoordinator.swift:1129-1132`). Missing SEI lookup, metadata/presentation key mismatch, disabled probe or file-write failure remain hypotheses.
+
+Proposed receiver repair: when the enabled probe starts, explicitly truncate/create the output once on its serial output queue, check/report creation and write errors, and publish probe run ID plus metadata/presentation/join counts. Preserve exact owner/frame-ID joins. Count missing SEI lookups at the presentation callback and record a bounded sample of each join key. Proposed analyzer diagnostic: distinguish empty current trace from stale/mixed IDs and report expected/observed IDs and counts, retaining strict rejection. This makes the next failure attributable; it does not by itself repair an unproven no-join cause. Do not accept the old rows or substitute latest metadata.
+
+No plugin, receiver, analyzer or native source was changed: there is no evidenced small C4D tagging fix. Telemetry-off implementation is unchanged. No native change/build is proposed from this evidence. Resume notes `00-preflight/resume-03/new-run-statuses.json` and `driver-corrected.log` independently retain the same R19/R21 transfer failure and R20 crash/stale-worker failure.
+
+## Next physical run
+
+Verify fresh probe output has only the new run ID and current epochs; count camera metadata, SEI-identified actual presentations and owner/frame-ID joins before evaluating control checkpoints. Correlate a successfully written tagged C4D frame (all four control fields) through helper metadata to the same presented SEI frame. Retain paired applied/captured pose, expiry and rejection reason for a bounded sample of untagged frames before changing any gate. Keep telemetry-off behavior and stale-pixel rejection intact. A current trace must pass strict run validation and produce complete-loop AR first-response samples; stale Blender rows are never admissible.
+
+## Validation and changed files
+
+Executed `PYTHONDONTWRITEBYTECODE=1 python -m pytest -q test` in one process: **302 passed in 53.25s**. `git diff --check` passed. This task changed only this new diagnosis document; pre-existing edits to the two latency scripts and `test/test_c4d_frame_latency_runner.py` were left intact. No GUI, helper, phone, simulator or build was started. Telemetry-off source behavior is unchanged; no new physical verification is claimed.

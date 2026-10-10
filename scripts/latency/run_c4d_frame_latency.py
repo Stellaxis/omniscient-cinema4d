@@ -41,6 +41,20 @@ def bench_module(root, name):
     return importlib.import_module(namespace + '.' + name)
 
 
+def initialize_phone_latency_trace(suite):
+    """Clear only our diagnostic output before launch; never reuse prior joins."""
+    seed = suite.output / 'phone-frame-latency-initial-empty.jsonl'
+    seed.write_bytes(b'')
+    device_call(['device', 'copy', 'to', '--device', suite.device_id,
+        '--domain-type', 'appDataContainer', '--domain-identifier', BUNDLE,
+        '--source', str(seed), '--destination', 'Documents/maya-frame-latency.jsonl'], timeout=30)
+    suite.report['phone_frame_trace_initialization'] = {
+        'probe_run_id': suite.report['frame_latency_run_id'], 'probe_enabled': True,
+        'source': seed.name, 'source_sha256': hashlib.sha256(b'').hexdigest(),
+        'destination': 'Documents/maya-frame-latency.jsonl',
+        'scope': 'Harness cleared prior diagnostic rows; receiver writes only real frame joins. Empty output means unavailable joins, never a measurement.'}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', '--package', dest='archive', type=Path, required=True)
@@ -62,13 +76,16 @@ def parse_args(argv=None):
     parser.add_argument('--bench-input', choices=('forward', 'yaw', 'touch'))
     parser.add_argument('--bench-trials', type=int, default=140)
     parser.add_argument('--bench-input-ab', action='store_true')
+    parser.add_argument('--bench-record-seconds', type=int, default=0)
     args = parser.parse_args(argv)
-    if not 1 <= args.loops <= 10:
+    if not 1 <= args.loops <= (24 if args.phone_bench_probe else 10):
         parser.error('Use 1–10 replay loops')
     if not 1 <= args.bench_trials <= 1000:
         parser.error('Use 1–1000 input trials')
     if not args.preflight_only and not all((args.receiver, args.fixture, args.reuse_phone_trace)):
         parser.error('Physical bench needs receiver, fixture and the exact retained phone trace')
+    if args.bench_record_seconds and (not args.phone_bench_probe or args.bench_record_seconds != 120):
+        parser.error('Recording context requires diagnostic phone bench and 120 seconds')
     if (args.bench_input or args.bench_input_ab or args.diagnostic_continue_on_gate) and not args.phone_bench_probe:
         parser.error('Input probes require receiver14 phone bench telemetry')
     if args.bench_input and args.bench_input_ab:
@@ -128,6 +145,20 @@ def stop_owned_group(process):
         pass
 
 
+def latency_sandbox():
+    # macOS Unix sockets have a small SUN_LEN limit. A task's TMPDIR can be
+    # far longer than the helper.sock path permits; /private/tmp is internal.
+    parent = tempfile.gettempdir()
+    if len(os.fsencode(parent)) + 50 >= 104:
+        parent = '/private/tmp'
+    return tempfile.TemporaryDirectory(prefix='c4d-frame-latency-', dir=parent)
+
+
+def final_status(report):
+    return 'failed' if (report.get('error') or report['cleanup_errors'] or
+        any(c['status'] == 'failed' for c in report['checks'])) else 'passed'
+
+
 class DeliveredExchange(Exchange):
     """Finish returns from the receiver loop; it has delivery, not a later ack."""
     def __init__(self, token, output):
@@ -171,6 +202,8 @@ class Bench:
             raise RuntimeError('Owned C4D exited')
         path = self.output / 'c4d-state.json'
         state = json.loads(path.read_text()) if path.is_file() else {}
+        if state and time.time() - state.get('observed_at', 0) > 14:
+            raise RuntimeError('C4D worker observations became stale; inspect c4d.log for a host crash')
         if state.get('error'):
             raise RuntimeError('C4D worker: ' + state['error'])
         phone, contact = self.exchange.state()
@@ -211,6 +244,19 @@ class Bench:
         self.report['phone_finish_delivered'] = True
 
 
+def warmup_input(suite, axis):
+    # Calibrate the required idle after motion has exercised the capture path.
+    # Warmup uses the same production sender; its records stay in the trace.
+    command = suite.device('input_step', input_mode='touch' if axis == 'touch' else 'joystick',
+        axis='pan' if axis == 'touch' else axis, magnitude=1.0, hold_ms=400,
+        trials=4, min_gap_ms=1600, max_gap_ms=2400, seed=27)
+    suite.wait('input_warmup_completed', lambda c, p: p.get('command_id', 0) >= command
+        and p.get('input_step', {}).get('completed') == 4
+        and not p['input_step'].get('running', True), timeout=30)
+    suite.report['input_warmup'] = {'trials': 4,
+        'scope': 'Production motion before required six-second measured idle; excluded using last input_config'}
+
+
 def run_phone(suite, args, modules):
     replay, latency, trace, phone_bench = modules
     frames, fixture = suite.fixture
@@ -233,13 +279,16 @@ def run_phone(suite, args, modules):
     suite.wait('original_trace_loaded', lambda c, p: p.get('command_id', 0) >= command
         and p.get('replay', {}).get('ready') and p['replay'].get('frame_count') == len(frames), timeout=60)
     suite.report['replay_passes'] = []
+    if args.bench_record_seconds:
+        phone_bench.run_recording_context(suite, args.bench_record_seconds)
     if args.bench_input:
         if args.scenario == 'recording-context':
             start_recording(suite)
+        warmup_input(suite, args.bench_input)
         phone_bench.run_steps(suite)
     if args.bench_input_ab:
         suite.phone_command('input_ab')
-    for index in range(0 if args.bench_input else args.loops):
+    for index in range(0 if args.bench_input or args.bench_record_seconds else args.loops):
         command = suite.device('replay_release')
         _, phone = suite.wait('release_' + str(index + 1), lambda c, p: p.get('command_id', 0) >= command
             and p.get('replay', {}).get('release_event', 0) > 0
@@ -278,6 +327,32 @@ def run_phone(suite, args, modules):
             'required_events': 100, 'scope': 'Complete-loop AR responses, excluding mode/record/cooldown controls'})
 
 
+def retain_host_replay_timing(suite, replay):
+    """Join receiver replay sends to observed production applies, independent of pixels."""
+    host = suite.output / 'host-control-applied.jsonl'
+    phone = suite.output / 'phone-bench.jsonl'
+    if not host.exists() or not phone.exists():
+        return
+    applied = {}
+    for line in host.read_text().splitlines():
+        row = json.loads(line)
+        applied.setdefault(row['event'], row['applied_monotonic'])
+    groups = {}
+    for line in phone.read_text().splitlines():
+        row = json.loads(line)
+        if row.get('kind') == 'replay_send' and row['event'] in applied:
+            groups.setdefault(str(row['pass']), []).append({
+                'payload': {'replaySourceTimestampNs': row['source_ns']},
+                'observed_at_monotonic': applied[row['event']]})
+    timing = {key: replay.replay_timing(samples) for key, samples in groups.items() if len(samples) >= 2}
+    suite.report['host_replay_timing'] = timing
+    suite.report['host_replay_timing_source'] = 'host-control-applied.jsonl: observer after production apply'
+    checks = suite.report['checks']
+    checks[:] = [c for c in checks if c['name'] != 'host_replay_real_time']
+    checks.append({'name': 'host_replay_real_time', 'status': 'passed' if timing and
+        all(t['passed'] for t in timing.values()) else 'failed', 'timing': timing})
+
+
 def start_recording(suite):
     suite.phone_command('timeline_range', start=0, end=600, end_infinite=True)
     command = suite.device('record', record_action='start', autoplay=True)
@@ -299,7 +374,7 @@ def main(argv=None):
     suite = Bench(output, secrets.token_hex(32), report)
     server = None
     handles = []
-    sandbox = tempfile.TemporaryDirectory(prefix='c4d-frame-latency-')
+    sandbox = latency_sandbox()
     try:
         temporary = Path(sandbox.name)
         saved_package = output / 'package.zip'
@@ -322,6 +397,7 @@ def main(argv=None):
         env.update(C4D_ACCEPTANCE_RUN_DIR=str(output), C4D_ACCEPTANCE_PLUGIN_ROOT=str(plugin),
             C4D_ACCEPTANCE_TOKEN=suite.token, C4D_LATENCY_CAPTURE_MODE=args.capture_mode,
             OMNISCIENT_SESSION_ID='c4d-latency-' + report['frame_latency_run_id'],
+            C4D_LATENCY_STEP_INPUT=args.bench_input or '',
             OMNISCIENT_C4D_SHM_PATH=str(temporary / 'viewport.shm'),
             OMNISCIENT_C4D_HELPER_SOCKET=str(temporary / 'helper.sock'), OMNISCIENT_C4D_HELPER_TCP_PORT='0',
             OMNISCIENT_C4D_CONTROL_UDP_PORT=str(udp_port()), OMNISCIENT_C4D_TO_IOS_UDP_PORT=str(udp_port()),
@@ -329,6 +405,8 @@ def main(argv=None):
             OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
             OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
             OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
+        if 'OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS' in os.environ:
+            env['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS'] = os.environ['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS']
         log = (output / 'c4d.log').open('w'); handles.append(log)
         suite.host_process = subprocess.Popen(isolated_command(args.c4d, temporary), env=env,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -376,13 +454,15 @@ def main(argv=None):
             modules = [bench_module(args.maya_root, name) for name in
                        ('recorded_ar', 'frame_latency', 'phone_trace', 'phone_bench')]
             suite.fixture = modules[0].load_fixture(args.fixture.resolve())
+            if args.bench_input:
+                report['step_scene'] = {'solid_geometry_checker': True, 'size_m': 20, 'tile_m': 1, 'height_m': -.56, 'cube_baseline_reset': True, 'contrast': 'Default-material tiles against background through geometric holes'}
             # Include bounded cooldown, replay, and input-step time. Long
             # retained traces must not outlive the receiver driver's deadline.
             duration = max(1200, int(suite.fixture[1]['source_duration_s'] * args.loops * 1.5
                 + args.bench_trials * 8 + 900))
             for module in modules:
                 shutil.copyfile(module.__file__, output / Path(module.__file__).name)
-            phone = select_phone(args.device_name)
+            phone = bench_module(args.maya_root, 'device_support').select_phone(args.device_name)
             suite.device_id = phone['identifier']
             report['phone'] = {'name': phone.get('deviceProperties', {}).get('name'),
                 'model': phone.get('hardwareProperties', {}).get('marketingName'),
@@ -393,9 +473,10 @@ def main(argv=None):
             if not report['receiver_build'].get('latency_patch_sha256'):
                 raise RuntimeError('Receiver lacks source-frame latency patch evidence')
             if args.phone_bench_probe and (not report['receiver_build'].get('bench_patch_sha256')
-                    or report['receiver_build'].get('receiver_generation') != 14):
+                    or report['receiver_build'].get('receiver_generation') not in (14, 15)):
                 raise RuntimeError('Phone bench needs receiver14 bench patch evidence')
             device_call(['device', 'install', 'app', '--device', suite.device_id, str(app)], timeout=90)
+            initialize_phone_latency_trace(suite)
             server = http_server(suite.exchange)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             phone_env = {'OMNI_BLENDER_RECEIVER_TEST_URL': f'http://{host_ip}:{server.server_port}/receiver',
@@ -440,15 +521,29 @@ def main(argv=None):
                 stop_owned_group(process)
             except Exception as error:
                 report['cleanup_errors'].append(redact(error))
+        if args.phone_bench_probe and suite.device_id and not (output / 'phone-bench.jsonl').exists():
+            try:
+                bench_module(args.maya_root, 'phone_bench').retain_bench(suite)
+            except Exception as error:
+                report['cleanup_errors'].append('Independent phone bench retention: ' + redact(error))
+        if args.phone_bench_probe and suite.device_id:
+            try:
+                retain_host_replay_timing(suite, bench_module(args.maya_root, 'recorded_ar'))
+            except Exception as error:
+                report['cleanup_errors'].append('Host replay timing retention: ' + redact(error))
         if server:
             server.shutdown(); server.server_close()
         for handle in handles:
             handle.close()
-        sandbox.cleanup()
+        try:
+            sandbox.cleanup()
+        except Exception as error:
+            report['cleanup_errors'].append('Disposable prefs cleanup: ' + redact(error))
         (output / 'c4d-command.json').unlink(missing_ok=True)
         report['finished_at'] = datetime.now(timezone.utc).isoformat()
-        if report['cleanup_errors']:
-            report['status'] = 'failed'
+        # The shared analyzer's provisional timing check has now been replaced
+        # by the independent host join, and all cleanup errors are retained.
+        report['status'] = final_status(report)
         write_json(output / 'summary.json', report)
         print('Report: ' + str(output / 'summary.json'), flush=True)
     return 0 if report['status'] == 'passed' and not report['cleanup_errors'] else 1
