@@ -139,6 +139,9 @@ class StreamRuntime:
         self._event_state_lock = threading.Lock()
         self._event_state = MainThreadEventState()
         self._capture_request_pending = False
+        self._joystick_redraw_requested = False
+        self._last_joystick_prime_ts = None
+        self._early_joystick_redraw = os.environ.get("OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW") == "1"
         self._capture_activity = CaptureActivity()
         self._poll_stop = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
@@ -654,12 +657,20 @@ class StreamRuntime:
         elif msg_type == "camera_record":
             self._prepare_camera_record_transition(payload)
 
+        if (self.session.config.latency_telemetry_enabled
+                and msg_type in ("cam_fps", "cam_motion", "cam_pose")):
+            self.session.viewport_capture.record_host_checkpoint(
+                "hostReceive", payload.get("controlEventId", payload.get("control_event_id")), recv_epoch_ns)
         result = self.actions.dispatch(msg_type, payload)
         if not result.success:
             self.diagnostics.record("warning", "control", result.message, {"type": msg_type})
         else:
             self.diagnostics.increment("control_messages_applied")
-            if msg_type in ("viewport_mode", "render_mode"):
+            if msg_type == "cam_fps" and self._early_joystick_redraw:
+                with self._event_state_lock:
+                    self._joystick_redraw_requested = True
+                self._post_main_thread_event()
+            elif msg_type in ("viewport_mode", "render_mode"):
                 self._post_main_thread_event()
 
         if msg_type == "config":
@@ -1214,6 +1225,10 @@ class StreamRuntime:
             self.diagnostics.increment("state_publish_udp_errors")
 
     def _publish_state(self, msg_type: str, payload: Dict[str, Any]) -> None:
+        if msg_type == "host_checkpoint":
+            self.session.viewport_capture.record_host_checkpoint(
+                payload["stage"], payload["controlEventId"], payload["epochNs"])
+            return
         if msg_type == "control_trace_applied":
             try:
                 self.session.viewport_capture.update_control_trace(payload)
@@ -2502,16 +2517,29 @@ class StreamRuntime:
             with self._event_state_lock:
                 capture_requested = self._capture_request_pending
                 self._capture_request_pending = False
+                joystick_redraw_requested = self._joystick_redraw_requested
+                self._joystick_redraw_requested = False
             should_capture_on_main = (capture_requested and should_pump_capture
                                       and (not self._use_worker_native_capture()))
 
             try:
-                # While main-thread video is active, extra controls/status
-                # callbacks leave redraw pending for the next frame ticket.
-                # They cannot shift its cadence or issue an adjacent redraw.
+                # Default behavior leaves extra control redraws pending for
+                # the next video ticket. Opt-in joystick priming is independently
+                # cadence-limited even when the redraw-rate override is faster.
+                joystick_prime_due = False
+                if self._early_joystick_redraw and joystick_redraw_requested and applied > 0:
+                    with self.actions._ar_state_lock:
+                        joystick_prime_due = (not self.actions._timeline_recording
+                                              and not self.actions._timeline_playing
+                                              and time.monotonic() >= self.actions._ar_active_until)
+                    if joystick_prime_due and self._last_joystick_prime_ts is not None:
+                        prime_interval = 1.0 / max(1.0, self._effective_capture_fps(now))
+                        joystick_prime_due = now - self._last_joystick_prime_ts >= prime_interval
                 redraw_due = (should_capture_on_main or not should_pump_capture
-                              or self._use_worker_native_capture())
+                              or self._use_worker_native_capture() or joystick_prime_due)
                 if redraw_due and self.actions.flush_redraw(capture_due=should_capture_on_main):
+                    if joystick_prime_due:
+                        self._last_joystick_prime_ts = now
                     self.diagnostics.increment("main_thread_redraw_flushes")
             except Exception:
                 logger.exception("Flushing redraw request failed on main thread")

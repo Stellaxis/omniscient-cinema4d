@@ -200,7 +200,7 @@ def helper_build(helper_root, work, developer_dir, *, offline=False,
 
 def package(*, helper_root, output_dir, helper_developer_dir, native_developer_dir,
             native_build_dir=None, offline=False, blender_root=None, shared_helper_package=None,
-            rebuild_helper=False, verify_helper_head=False):
+            rebuild_helper=False, verify_helper_head=False, candidate_build=None):
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         raise RuntimeError('This release candidate targets macOS arm64; build on Apple Silicon')
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -264,6 +264,8 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
                 if p.is_file() and p.suffix in ('.cpp', '.h', '.sh') and not any(s.startswith('_sdk_build') for s in p.parts)]),
             'artifacts': {}, 'files': {},
         }
+        if candidate_build is not None:
+            manifest['candidate_build'] = candidate_build
         for component, path in (('helper', helper_dest), ('native_bridge', native_dest)):
             manifest['artifacts'][component] = {'path': path.relative_to(stage).as_posix(),
                 'sha256': sha256(path), **audit_macho(path, native=component == 'native_bridge')}
@@ -300,6 +302,7 @@ def main():
     parser.add_argument('--helper-developer-dir', default='/Applications/Xcode 26.6.app/Contents/Developer')
     parser.add_argument('--native-developer-dir', default='/Applications/Xcode 16.4.app/Contents/Developer')
     parser.add_argument('--native-build-dir', type=Path, default=ROOT / 'native/c4d_bridge/_sdk_build_release16')
+    parser.add_argument('--candidate-build', type=int)
     parser.add_argument('--audit', type=Path)
     parser.add_argument('--offline', action='store_true', help='Require every locked Cargo dependency to be cached')
     args = parser.parse_args()
@@ -312,7 +315,8 @@ def main():
                     helper_developer_dir=args.helper_developer_dir, native_developer_dir=args.native_developer_dir,
                     native_build_dir=args.native_build_dir, offline=args.offline,
                     blender_root=args.blender_root.resolve(), shared_helper_package=args.shared_helper_package,
-                    rebuild_helper=args.rebuild_helper, verify_helper_head=args.verify_helper_head or not args.offline)
+                    rebuild_helper=args.rebuild_helper, verify_helper_head=args.verify_helper_head or not args.offline,
+                    candidate_build=args.candidate_build)
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         parser.exit(1, f'Package failed: {error}\n')
 

@@ -83,6 +83,15 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithPose(
     int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
     int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity);
 
+// Optional per-call diagnostics: two uint64s, captureSource [0] and
+// captureRenderEpochNs [1]. Source: 0 unknown, 1 fresh, 2 cached,
+// 3 cached_then_fresh; epoch ns belongs to the returned pixels (0 if unproven).
+// Only populated when pose/latency telemetry is enabled. Existing ABI is unchanged.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithDiagnostics(
+    int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
+    int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity,
+    uint64_t* capture_diagnostics);
+
 // Offscreen BaseDraw capture — renders at arbitrary resolution without
 // affecting the user's visible viewport.  Experimental.
 // out_diag_flags (optional): bitmask of diagnostic info about the capture path.

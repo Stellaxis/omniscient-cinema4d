@@ -132,6 +132,7 @@ class C4DActions:
         self._camera_manual_control_hold_s = 0.25
         self._current_focal_mm = 35.0
         self._latency_telemetry_enabled = False
+        self._draw_control_ids = []
         self._redraw_pending = False
         self._document_update_pending = False
         self._redraw_lock = threading.Lock()
@@ -1028,6 +1029,7 @@ class C4DActions:
 
     def set_latency_telemetry_enabled(self, enabled: bool) -> None:
         self._latency_telemetry_enabled = bool(enabled)
+        self._draw_control_ids.clear()
 
     def _control_trace_payload(
         self,
@@ -1069,6 +1071,11 @@ class C4DActions:
         trace = self._control_trace_payload(payload)
         if trace:
             if self._latency_telemetry_enabled and camera is not None:
+                self._draw_control_ids.append(trace["controlEventId"])
+                del self._draw_control_ids[:-128]
+                self._emit_state("host_checkpoint", {"stage": "apply",
+                    "controlEventId": trace["controlEventId"],
+                    "epochNs": trace["controlVirtualCameraApplyEpochNs"]})
                 try:
                     doc = self._active_doc()
                     bd = doc.GetActiveBaseDraw()
@@ -1097,7 +1104,7 @@ class C4DActions:
         self._request_redraw()
 
     @staticmethod
-    def _sync_draw_views(c4d_mod, animate: bool = False) -> None:
+    def _sync_draw_views(c4d_mod, animate: bool = False) -> bool:
         """Synchronous viewport redraw so the next capture tick sees the update.
 
         EventAdd() is asynchronous — by the time C4D processes it the capture
@@ -1116,9 +1123,10 @@ class C4DActions:
                 if not animate:
                     dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_NO_ANIMATION", 0))
                 dv_flags |= int(getattr(c4d_mod, "DRAWFLAGS_ONLY_ACTIVE_VIEW", 0))
-                draw_views(dv_flags)
+                return draw_views(dv_flags) is not False
         except Exception:
             pass
+        return False
 
     def _refresh_camera_view_after_control(self, *, animate: bool = False) -> None:
         if c4d is None:
@@ -1299,6 +1307,12 @@ class C4DActions:
         if not should_redraw:
             return False
         try:
+            if self._latency_telemetry_enabled:
+                draw_ids = tuple(self._draw_control_ids)
+                request_ns = time.time_ns()
+                for event_id in draw_ids:
+                    self._emit_state("host_checkpoint", {"stage": "drawRequest",
+                        "controlEventId": event_id, "epochNs": request_ns})
             if document_update_due:
                 # Live camera edits need complete document updates even while
                 # the timeline is stopped. Ordinary notifications alone can
@@ -1320,7 +1334,13 @@ class C4DActions:
                 # Skipping an active threaded draw did not sustain fresh
                 # recording images in phone qualification; retain completion.
                 # Native copies retain their post-draw safety guard.
-                self._sync_draw_views(c4d)
+                draw_completed = self._sync_draw_views(c4d)
+                if self._latency_telemetry_enabled and draw_completed:
+                    complete_ns = time.time_ns()
+                    for event_id in draw_ids:
+                        self._emit_state("host_checkpoint", {"stage": "drawComplete",
+                            "controlEventId": event_id, "epochNs": complete_ns})
+                    self._draw_control_ids.clear()
             return True
         except Exception:
             if document_update_due:

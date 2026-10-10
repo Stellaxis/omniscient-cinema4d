@@ -191,6 +191,8 @@ class ViewportCapture:
         self._latest_control_trace: Optional[Dict[str, int]] = None
         self._latest_control_trace_expires_mono = 0.0
         self._latency_telemetry_enabled = False
+        self._host_checkpoints = deque(maxlen=128)
+        self._host_frame_checkpoints = deque(maxlen=32)
         self._applied_control_pose = None
         self._captured_pose = None
         self._last_payload_metadata = None
@@ -408,7 +410,11 @@ class ViewportCapture:
             requested_width = int(self._width)
             requested_height = int(self._height)
             capture_started = time.perf_counter()
+            if self._latency_telemetry_enabled:
+                capture_start_ns = time.time_ns()
             frame = self._capture_frame()
+            if self._latency_telemetry_enabled:
+                capture_return_ns = time.time_ns()
             capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
             self._last_capture_duration_s = capture_elapsed_s
             self._stats.last_capture_ms = capture_elapsed_s * 1000.0
@@ -427,6 +433,13 @@ class ViewportCapture:
                 if not (frame.width == requested_width and frame.height == requested_height):
                     self.configure(frame.width, frame.height, None)
 
+            if self._latency_telemetry_enabled:
+                frame.metadata.update(hostCaptureStartEpochNs=capture_start_ns,
+                                      hostCaptureReturnEpochNs=capture_return_ns,
+                                      hostPublishEpochNs=time.time_ns(),
+                                      hostCheckpoints=[dict(row, frameId=frame.frame_id)
+                                                       for row in self._host_checkpoints],
+                                      hostFrameCheckpoints=list(self._host_frame_checkpoints))
             meta_json = json.dumps(frame.metadata, separators=(",", ":")).encode("utf-8")
             write_started = time.perf_counter()
             ok = self._shm_writer.write_frame(
@@ -447,6 +460,7 @@ class ViewportCapture:
             self._stats.frames_written += 1
             if self._latency_telemetry_enabled:
                 self._last_payload_metadata = dict(frame.metadata)
+                self._record_written_frame(frame)
             self._stats.last_frame_width = frame.width
             self._stats.last_frame_height = frame.height
             self._last_error = None
@@ -491,7 +505,11 @@ class ViewportCapture:
             )
 
             capture_started = time.perf_counter()
+            if self._latency_telemetry_enabled:
+                capture_start_ns = time.time_ns()
             frame = self._capture_frame_native_cached_only(width, height)
+            if self._latency_telemetry_enabled:
+                capture_return_ns = time.time_ns()
             capture_elapsed_s = max(0.0, time.perf_counter() - capture_started)
             self._last_capture_duration_s = capture_elapsed_s
             self._stats.last_capture_ms = capture_elapsed_s * 1000.0
@@ -508,6 +526,13 @@ class ViewportCapture:
                 if not (frame.width == requested_width and frame.height == requested_height):
                     self.configure(frame.width, frame.height, None)
 
+            if self._latency_telemetry_enabled:
+                frame.metadata.update(hostCaptureStartEpochNs=capture_start_ns,
+                                      hostCaptureReturnEpochNs=capture_return_ns,
+                                      hostPublishEpochNs=time.time_ns(),
+                                      hostCheckpoints=[dict(row, frameId=frame.frame_id)
+                                                       for row in self._host_checkpoints],
+                                      hostFrameCheckpoints=list(self._host_frame_checkpoints))
             meta_json = json.dumps(frame.metadata, separators=(",", ":")).encode("utf-8")
             write_started = time.perf_counter()
             ok = self._shm_writer.write_frame(
@@ -528,6 +553,7 @@ class ViewportCapture:
             self._stats.frames_written += 1
             if self._latency_telemetry_enabled:
                 self._last_payload_metadata = dict(frame.metadata)
+                self._record_written_frame(frame)
             self._stats.last_frame_width = frame.width
             self._stats.last_frame_height = frame.height
             self._last_error = None
@@ -569,6 +595,9 @@ class ViewportCapture:
                 "native_auto_enable_error": str(self._native_auto_enable_error or ""),
                 "last_error": self._last_error,
                 "capture": self._stats.to_dict(),
+                **({"hostCheckpoints": list(self._host_checkpoints),
+                    "hostFrameCheckpoints": list(self._host_frame_checkpoints)}
+                   if self._latency_telemetry_enabled else {}),
                 "capture_heartbeat_interval": int(self._capture_heartbeat_interval),
                 "shared_memory": {
                     "frames_written": int(self._shm_writer.stats.frames_written),
@@ -2472,12 +2501,36 @@ class ViewportCapture:
         self._attach_rendered_control(metadata)
         return metadata
 
+    def _record_written_frame(self, frame) -> None:
+        # Completion cannot be inserted into a slot already published. Retain
+        # it in the host snapshot and carry the bounded history on later frames.
+        complete_ns = time.time_ns()
+        self._last_payload_metadata["hostPublishCompleteEpochNs"] = complete_ns
+        self._host_frame_checkpoints.append({
+            "frameId": frame.frame_id, "controlEventId": frame.metadata.get("controlEventId", 0),
+            **{key: frame.metadata[key] for key in (
+                "hostCaptureStartEpochNs", "hostCaptureReturnEpochNs", "hostPublishEpochNs",
+                "nativeCaptureSource", "nativeCaptureRenderEpochNs") if key in frame.metadata},
+            "hostPublishCompleteEpochNs": complete_ns})
+
+    def record_host_checkpoint(self, stage, event_id, epoch_ns) -> None:
+        if not self._latency_telemetry_enabled:
+            return
+        from .control_trace import positive_uint64
+        event_id = positive_uint64(event_id)
+        if event_id:
+            with self._lock:
+                self._host_checkpoints.append({"stage": stage, "controlEventId": event_id,
+                                               "epochNs": int(epoch_ns)})
+
     def set_latency_telemetry_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
         with self._lock:
             if enabled == self._latency_telemetry_enabled:
                 return
             self._latency_telemetry_enabled = enabled
+            self._host_checkpoints.clear()
+            self._host_frame_checkpoints.clear()
             self._latest_control_trace = self._applied_control_pose = self._captured_pose = None
             self._last_payload_metadata = None
             self._latest_control_trace_expires_mono = 0.0
@@ -2486,6 +2539,10 @@ class ViewportCapture:
     def _attach_rendered_control(self, metadata) -> None:
         if not self._latency_telemetry_enabled:
             return
+        metadata.update(nativeCaptureSource=getattr(self._native_boundary, "last_capture_source", "unknown")
+                        if self._last_color_source == "native" and not self._last_frame_reused else "unknown",
+                        nativeCaptureRenderEpochNs=getattr(self._native_boundary, "last_capture_render_epoch_ns", 0)
+                        if self._last_color_source == "native" and not self._last_frame_reused else 0)
         from .control_trace import pose_matches
         pose = self._captured_pose if self._last_color_source == "native" else None
         if pose and not metadata.get("colorFrameReused", self._last_frame_reused):

@@ -91,6 +91,7 @@ std::mutex g_poseMutex;
 std::unordered_map<const BaseDraw*, CapturePose> g_drawPoses;
 CapturePose g_captureCachePose;
 thread_local CapturePose g_copiedPose;
+thread_local uint64_t g_captureSource = 0;
 
 void CopyMatrix(const Matrix4d& matrix, double* dst)
 {
@@ -405,6 +406,7 @@ Bool CaptureViewportImageRGBA(
 		std::lock_guard<std::mutex> guard(g_poseMutex);
 		const auto found = g_drawPoses.find(&baseDraw);
 		g_copiedPose = found != g_drawPoses.end() ? found->second : CapturePose{};
+		g_captureSource = g_captureSource == 2 ? 3 : 1;
 	}
 
 	const Int srcWidth = viewportImage.GetWidth();
@@ -550,7 +552,10 @@ Bool TryCopyCachedCaptureFrame(
 	const Int32 copyStride = width * 4;
 	const uint64_t copyStartNs = MonotonicNanoseconds();
 	if (g_poseTelemetryEnabled.load())
+	{
 		g_copiedPose = g_captureCachePose;
+		g_captureSource = 2;
+	}
 	if (strideBytes == copyStride)
 	{
 		std::memcpy(dstRgba, g_captureCacheRgba.data(), expectedSize);
@@ -1137,6 +1142,26 @@ int32_t OmniscientNative_CaptureViewportRGBAWithPose(
 	std::copy(g_copiedPose.matrices, g_copiedPose.matrices + 32, matrices);
 	std::copy(g_copiedPose.identity, g_copiedPose.identity + 5, identity);
 	return rc;
+}
+
+int32_t OmniscientNative_CaptureViewportRGBAWithDiagnostics(
+    int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
+    int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity,
+    uint64_t* capture_diagnostics)
+{
+    if (capture_diagnostics == nullptr)
+        return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+    const bool telemetry = g_poseTelemetryEnabled.load();
+    if (telemetry)
+        g_captureSource = 0;
+    const int32_t rc = OmniscientNative_CaptureViewportRGBAWithPose(
+        width, height, stride_bytes, dst_rgba, dst_size_bytes, flags, matrices, identity);
+    if (telemetry)
+    {
+        capture_diagnostics[0] = rc == OMNISCIENT_NATIVE_CAPTURE_OK ? g_captureSource : 0;
+        capture_diagnostics[1] = rc == OMNISCIENT_NATIVE_CAPTURE_OK ? g_copiedPose.identity[3] : 0;
+    }
+    return rc;
 }
 
 int32_t OmniscientNative_CaptureViewportRGBA(

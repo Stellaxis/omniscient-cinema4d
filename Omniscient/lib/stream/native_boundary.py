@@ -229,6 +229,9 @@ class NativeCaptureBoundary:
         self._suspend_capture_fn: Optional[Any] = None
         self._set_capture_enabled_fn: Optional[Any] = None
         self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
+        self._capture_diagnostics_fn = None
+        self.last_capture_source = "unknown"
+        self.last_capture_render_epoch_ns = 0
         self._pose_telemetry_enabled = False
         self.last_capture_pose = None
         self._loaded_path = ""
@@ -415,9 +418,18 @@ class NativeCaptureBoundary:
             try:
                 if self._pose_telemetry_enabled:
                     self.last_capture_pose = None
+                    self.last_capture_source = "unknown"
+                    self.last_capture_render_epoch_ns = 0
                     if self._capture_pose_fn is not None:
                         matrices, identity = (ctypes.c_double * 32)(), (ctypes.c_uint64 * 5)()
-                        rc = int(self._capture_pose_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity))
+                        if self._capture_diagnostics_fn is not None:
+                            diagnostic = (ctypes.c_uint64 * 2)()
+                            rc = int(self._capture_diagnostics_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity, diagnostic))
+                            if rc == NATIVE_CAPTURE_OK:
+                                self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh"}.get(diagnostic[0], "unknown")
+                                self.last_capture_render_epoch_ns = int(diagnostic[1])
+                        else:
+                            rc = int(self._capture_pose_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity))
                         if rc == NATIVE_CAPTURE_OK:
                             self.last_capture_pose = self._decode_pose(matrices, identity)
                     else:
@@ -682,11 +694,12 @@ class NativeCaptureBoundary:
         suspend_capture_fn = getattr(library, "OmniscientNative_SuspendCaptureForMs", None)
         set_capture_enabled_fn = getattr(library, "OmniscientNative_SetCaptureEnabled", None)
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
-        set_pose_fn = snapshot_pose_fn = capture_pose_fn = None
+        set_pose_fn = snapshot_pose_fn = capture_pose_fn = capture_diagnostics_fn = None
         if self._pose_telemetry_enabled:
             set_pose_fn = getattr(library, "OmniscientNative_SetPoseTelemetryEnabled", None)
             snapshot_pose_fn = getattr(library, "OmniscientNative_SnapshotCameraPose", None)
             capture_pose_fn = getattr(library, "OmniscientNative_CaptureViewportRGBAWithPose", None)
+            capture_diagnostics_fn = getattr(library, "OmniscientNative_CaptureViewportRGBAWithDiagnostics", None)
 
         if not callable(abi_fn) or not callable(ready_fn) or not callable(capture_fn):
             self._last_error = "native boundary is missing required symbols"
@@ -708,6 +721,7 @@ class NativeCaptureBoundary:
                 ("SetPoseTelemetryEnabled", set_pose_fn),
                 ("SnapshotCameraPose", snapshot_pose_fn),
                 ("CaptureViewportRGBAWithPose", capture_pose_fn),
+                ("CaptureViewportRGBAWithDiagnostics", capture_diagnostics_fn),
             ):
                 if not callable(function):
                     continue
@@ -747,6 +761,9 @@ class NativeCaptureBoundary:
             if callable(capture_pose_fn):
                 capture_pose_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64)]
                 capture_pose_fn.restype = ctypes.c_int32
+            if callable(capture_diagnostics_fn):
+                capture_diagnostics_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+                capture_diagnostics_fn.restype = ctypes.c_int32
             if callable(perf_counter_fn):
                 perf_counter_fn.argtypes = [ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64)]
                 perf_counter_fn.restype = ctypes.c_int32
@@ -797,6 +814,7 @@ class NativeCaptureBoundary:
         self._api_version_fn = api_version_fn if callable(api_version_fn) else None
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
+        self._capture_diagnostics_fn = capture_diagnostics_fn if callable(capture_diagnostics_fn) else None
         if all(callable(fn) for fn in (set_pose_fn, snapshot_pose_fn, capture_pose_fn)):
             self._set_pose_telemetry_fn, self._snapshot_pose_fn, self._capture_pose_fn = set_pose_fn, snapshot_pose_fn, capture_pose_fn
         else:
