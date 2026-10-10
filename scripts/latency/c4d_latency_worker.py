@@ -11,6 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from c4d_worker import AcceptanceWorker, PluginMessage, bootstrap
 
 
+def retain_frame_checkpoints(frame, capture, output):
+    row = dict(frame_id=frame.frame_id, captureTimeNs=frame.metadata.get('captureTimeNs'),
+        hostCheckpoints=frame.metadata.get('hostCheckpoints', []),
+        hostFrameCheckpoints=list(capture._host_frame_checkpoints),
+        nativeCaptureSource=frame.metadata.get('nativeCaptureSource', 'unknown'))
+    with (output / 'host-frame-checkpoints.jsonl').open('a') as log:
+        log.write(json.dumps(row) + '\n')
+
+
 class LatencyWorker(AcceptanceWorker):
     def __init__(self):
         super().__init__()
@@ -19,6 +28,8 @@ class LatencyWorker(AcceptanceWorker):
         self.release_observer_installed = False
         self.preflight_capture_ok = False
         self.preflight_capture_error = ''
+        self.record_insert_frames = []
+        self.bench_observers_installed = False
 
     def make_scene(self):
         super().make_scene()
@@ -73,6 +84,21 @@ class LatencyWorker(AcceptanceWorker):
         self.doc.InsertObject(floor)
 
     def execute(self, command):
+        if command.get('action') == 'start' and not self.bench_observers_installed:
+            capture = self.runtime.session.viewport_capture
+            original_frame = capture._record_written_frame
+            def observed_frame(frame):
+                original_frame(frame)
+                retain_frame_checkpoints(frame, capture, Path(os.environ['C4D_ACCEPTANCE_RUN_DIR']))
+            capture._record_written_frame = observed_frame
+            original_insert = self.runtime.actions._insert_camera_record_keyframes
+            def observed_insert(*args, **kwargs):
+                result = original_insert(*args, **kwargs)
+                if result:
+                    self.record_insert_frames.append(kwargs['frame'])
+                return result
+            self.runtime.actions._insert_camera_record_keyframes = observed_insert
+            self.bench_observers_installed = True
         if not self.release_observer_installed:
             original = self.runtime.actions._emit_control_trace_applied
             def observed_apply(payload, *args, **kwargs):
@@ -136,6 +162,10 @@ class LatencyWorker(AcceptanceWorker):
             if camera is not None:
                 focal_length = float(camera[c4d.CAMERAOBJECT_APERTURE]) / (
                     2 * math.tan(float(camera[c4d.CAMERAOBJECT_FOV]) / 2))
+        keys, transforms = self.runtime.actions._camera_keyframes(self.cam, self.doc.GetFps())
+        result['recorded_key_frames'] = sorted(transforms)
+        result['record_insert_frames'] = list(self.record_insert_frames)
+        result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,
             source_frames=capture.stats.frames_written, active_capture_backend=capture._last_color_source,

@@ -286,3 +286,20 @@ def test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy(tm
 def test_session_option_allows_one_loop_without_changing_frozen_package():
     args = runner.parse_args(arguments('--loops','1','--phone-bench-probe','--bench-session-plan','plan.json'))
     assert args.bench_session_plan == Path('plan.json') and args.loops == 1
+
+
+def test_host_frame_checkpoint_observer_retains_exact_source_and_history(tmp_path):
+    import ast
+    path=ROOT/'scripts/latency/c4d_latency_worker.py'
+    tree=ast.parse(path.read_text())
+    fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='retain_frame_checkpoints')
+    namespace=dict(json=json)
+    exec(compile(ast.Module(body=[fn],type_ignores=[]),str(path),'exec'),namespace)
+    checkpoint=dict(frameId=7,controlEventId=42,stage='apply',epochNs=20)
+    frame=SimpleNamespace(frame_id=7,metadata=dict(hostCheckpoints=[checkpoint],nativeCaptureSource='fresh'))
+    capture=SimpleNamespace(_host_frame_checkpoints=[dict(frameId=7,hostPublishCompleteEpochNs=30)])
+    namespace['retain_frame_checkpoints'](frame,capture,tmp_path)
+    row=json.loads((tmp_path/'host-frame-checkpoints.jsonl').read_text())
+    assert row['frame_id']==7 and row['hostCheckpoints']==[checkpoint]
+    assert row['hostFrameCheckpoints'][0]['hostPublishCompleteEpochNs']==30
+    assert row['nativeCaptureSource']=='fresh'
