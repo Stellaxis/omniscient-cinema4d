@@ -215,8 +215,9 @@ class Bench:
                 raise RuntimeError('Phone observations became stale')
         return state, phone
 
-    def wait(self, name, predicate, timeout=45, require_phone=True):
+    def wait(self, name, predicate, timeout=45, require_phone=True, hold=0):
         deadline = time.monotonic() + timeout
+        stable = None
         while time.monotonic() < deadline:
             state, phone = self.states(require_phone)
             if state:
@@ -226,8 +227,13 @@ class Bench:
                         'phone_replay': phone.get('replay'), 'phone_sequence': phone.get('sequence'),
                         'phone_presented': phone.get('frames_presented')}) + '\n')
             if predicate(state, phone):
+                stable = time.monotonic() if stable is None else stable
+                if time.monotonic()-stable < hold:
+                    time.sleep(.2)
+                    continue
                 self.report['checks'].append({'name': name, 'status': 'passed'})
                 return state, phone
+            stable = None
             time.sleep(.2)
         raise RuntimeError('Timed out waiting for ' + name)
 
@@ -402,6 +408,9 @@ def main(argv=None):
                 (ROOT / 'scripts/acceptance/c4d_worker.py', 'c4d_worker.py')):
             shutil.copyfile(source, worker_dir / destination)
             shutil.copyfile(source, output / source.name)
+        if args.bench_session_plan:
+            shutil.copyfile(args.maya_root / 'scripts/acceptance/bench_fault_worker.py',
+                            worker_dir / 'bench_fault_worker.py')
         shutil.copyfile(Path(__file__), output / Path(__file__).name)
         host_ip = args.host_ip or lan_ip()
         report['host_ip'] = host_ip

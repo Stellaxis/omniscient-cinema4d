@@ -11,11 +11,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from c4d_worker import AcceptanceWorker, PluginMessage, bootstrap
 
 
-def retain_frame_checkpoints(frame, capture, output):
+def retain_frame_checkpoints(frame, capture, output, *, cycle=0, scene=0):
     row = dict(frame_id=frame.frame_id, captureTimeNs=frame.metadata.get('captureTimeNs'),
         hostCheckpoints=frame.metadata.get('hostCheckpoints', []),
         hostFrameCheckpoints=list(capture._host_frame_checkpoints),
-        nativeCaptureSource=frame.metadata.get('nativeCaptureSource', 'unknown'))
+        nativeCaptureSource=frame.metadata.get('nativeCaptureSource', 'unknown'),
+        nativeAcquisitionId=frame.metadata.get('nativeAcquisitionId'),
+        nativeCaptureRenderEpochNs=frame.metadata.get('nativeRenderEpochNs', frame.metadata.get('nativeCaptureRenderEpochNs')),
+        streamGeneration=frame.metadata.get('streamGeneration'), sourceRenderId=frame.metadata.get('sourceRenderId'),
+        presentationGeneration=frame.metadata.get('presentationGeneration'),
+        colorFrameReused=frame.metadata.get('colorFrameReused'), cycle=cycle, scene=scene)
     with (output / 'host-frame-checkpoints.jsonl').open('a') as log:
         log.write(json.dumps(row) + '\n')
 
@@ -30,6 +35,10 @@ class LatencyWorker(AcceptanceWorker):
         self.preflight_capture_error = ''
         self.record_insert_frames = []
         self.bench_observers_installed = False
+        self.bench_cycle = 0
+        self.bench_scene = 0
+        self.bench_documents = []
+        self.bench_faults = None
 
     def make_scene(self):
         super().make_scene()
@@ -84,12 +93,35 @@ class LatencyWorker(AcceptanceWorker):
         self.doc.InsertObject(floor)
 
     def execute(self, command):
+        if os.environ.get('OMNI_BENCH_ISOLATED_ROOT'):
+            if self.bench_faults is None:
+                from bench_fault_worker import FaultWorker
+                self.bench_faults = FaultWorker(self.runtime, Path(os.environ['C4D_ACCEPTANCE_RUN_DIR']), 'c4d')
+            if self.bench_faults.execute(command):
+                return
+        if command.get('action') == 'stop':
+            self.runtime.stop_stream()
+            self.bench_cycle += 1
+            return
+        if command.get('action') == 'bench_scene_switch':
+            self.bench_documents.append(self.doc)
+            self.doc = self.cam = None
+            self.bench_scene += 1
+            self.make_scene()
+            c4d.documents.SetActiveDocument(self.doc)
+            return
+        if command.get('action') == 'finish':
+            if self.bench_faults:
+                self.bench_faults.close()
+            for doc in self.bench_documents:
+                c4d.documents.KillDocument(doc)
+            self.bench_documents.clear()
         if command.get('action') == 'start' and not self.bench_observers_installed:
             capture = self.runtime.session.viewport_capture
             original_frame = capture._record_written_frame
             def observed_frame(frame):
                 original_frame(frame)
-                retain_frame_checkpoints(frame, capture, Path(os.environ['C4D_ACCEPTANCE_RUN_DIR']))
+                retain_frame_checkpoints(frame, capture, Path(os.environ['C4D_ACCEPTANCE_RUN_DIR']), cycle=self.bench_cycle, scene=self.bench_scene)
             capture._record_written_frame = observed_frame
             original_insert = self.runtime.actions._insert_camera_record_keyframes
             def observed_insert(*args, **kwargs):
@@ -163,6 +195,14 @@ class LatencyWorker(AcceptanceWorker):
                 focal_length = float(camera[c4d.CAMERAOBJECT_APERTURE]) / (
                     2 * math.tan(float(camera[c4d.CAMERAOBJECT_FOV]) / 2))
         keys, transforms = self.runtime.actions._camera_keyframes(self.cam, self.doc.GetFps())
+        result['bench_cycle'] = self.bench_cycle
+        result['bench_scene'] = self.bench_scene
+        if self.bench_faults:
+            result['bench_fault'] = self.bench_faults.observe()
+        result['viewport_frame'] = dict(metadata)
+        result['helper_pid'] = self.runtime.helper_process.pid
+        result['resources'] = dict(shared_memory=self.runtime.helper_process.config.shared_memory_path,
+            helper_socket=self.runtime.helper_process.config.socket_path)
         result['recorded_key_frames'] = sorted(transforms)
         result['record_insert_frames'] = list(self.record_insert_frames)
         result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')

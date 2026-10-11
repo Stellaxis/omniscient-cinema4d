@@ -296,10 +296,34 @@ def test_host_frame_checkpoint_observer_retains_exact_source_and_history(tmp_pat
     namespace=dict(json=json)
     exec(compile(ast.Module(body=[fn],type_ignores=[]),str(path),'exec'),namespace)
     checkpoint=dict(frameId=7,controlEventId=42,stage='apply',epochNs=20)
-    frame=SimpleNamespace(frame_id=7,metadata=dict(hostCheckpoints=[checkpoint],nativeCaptureSource='fresh'))
+    frame=SimpleNamespace(frame_id=7,metadata=dict(hostCheckpoints=[checkpoint],nativeCaptureSource='fresh', nativeAcquisitionId=9, captureTimeNs=100, nativeCaptureRenderEpochNs=90, colorFrameReused=False))
     capture=SimpleNamespace(_host_frame_checkpoints=[dict(frameId=7,hostPublishCompleteEpochNs=30)])
-    namespace['retain_frame_checkpoints'](frame,capture,tmp_path)
+    namespace['retain_frame_checkpoints'](frame,capture,tmp_path,cycle=99,scene=1)
     row=json.loads((tmp_path/'host-frame-checkpoints.jsonl').read_text())
     assert row['frame_id']==7 and row['hostCheckpoints']==[checkpoint]
     assert row['hostFrameCheckpoints'][0]['hostPublishCompleteEpochNs']==30
     assert row['nativeCaptureSource']=='fresh'
+    assert row['nativeAcquisitionId']==9 and row['captureTimeNs']==100 and row['cycle']==99 and row['scene']==1
+
+
+def test_cycle_scene_commands_are_owned_and_cleanup_faults_documents(tmp_path):
+    worker = tmp_path / 'latency.pyp'
+    worker.write_bytes((ROOT / 'scripts/latency/c4d_latency_worker.py').read_bytes())
+    (tmp_path/'c4d_worker.py').write_text('class AcceptanceWorker:\n    def execute(self, command): pass\nPluginMessage = bootstrap = lambda *args: None\n')
+    stopped=[];killed=[];active=[];closed=[]
+    api=SimpleNamespace(documents=SimpleNamespace(KillDocument=killed.append,SetActiveDocument=active.append))
+    with patch.dict(runner.sys.modules, {'c4d':api}), patch.object(runner.sys,'path',list(runner.sys.path)), patch.dict(runner.os.environ,{},clear=True):
+        runner.sys.modules.pop('c4d_worker',None)
+        try:
+            loaded=runpy.run_path(str(worker));instance=loaded['LatencyWorker']()
+            instance.runtime=SimpleNamespace(stop_stream=lambda:stopped.append(True))
+            instance.doc='old';instance.cam='camera';instance.release_observer_installed=True
+            instance.make_scene=lambda:setattr(instance,'doc','new')
+            for _ in range(100):instance.execute({'action':'stop'})
+            assert instance.bench_cycle==100 and len(stopped)==100
+            instance.execute({'action':'bench_scene_switch'})
+            assert instance.bench_scene==1 and active==['new']
+            instance.bench_faults=SimpleNamespace(close=lambda:closed.append(True))
+            instance.execute({'action':'finish'})
+            assert killed==['old'] and closed and not instance.bench_documents
+        finally:runner.sys.modules.pop('c4d_worker',None)
