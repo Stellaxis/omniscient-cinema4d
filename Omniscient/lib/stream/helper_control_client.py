@@ -43,6 +43,8 @@ class HelperControlClient:
         self.connect_timeout_s = float(connect_timeout_s)
         self._socket: Optional[socket.socket] = None
         self._lock = threading.RLock()
+        self._recv_buffer = bytearray()
+        self._pending_response: Optional[str] = None
 
     def is_connected(self) -> bool:
         return self._socket is not None
@@ -73,6 +75,8 @@ class HelperControlClient:
             return False
 
     def close(self) -> None:
+        self._recv_buffer.clear()
+        self._pending_response = None
         if self._socket is None:
             return
         try:
@@ -94,32 +98,37 @@ class HelperControlClient:
             self.close()
             return False
 
-    def _recv_exact(self, size: int) -> Optional[bytes]:
-        if self._socket is None:
-            return None
-        data = b""
-        while len(data) < size:
-            chunk = self._socket.recv(size - len(data))
-            if not chunk:
-                return None
-            data += chunk
-        return data
-
     def _recv_response(self, timeout_s: float) -> Optional[ControlResponse]:
         if self._socket is None:
             return None
 
-        self._socket.settimeout(max(timeout_s, 0.05))
+        deadline = time.monotonic() + max(timeout_s, 0.0)
         try:
-            length_buf = self._recv_exact(4)
-            if not length_buf:
-                return None
-            length = struct.unpack(">I", length_buf)[0]
-            payload = self._recv_exact(length)
-            if not payload:
-                return None
-            obj = json.loads(payload.decode("utf-8"))
-            return ControlResponse.from_dict(obj)
+            while self._socket is not None:
+                if len(self._recv_buffer) >= 4:
+                    length = struct.unpack(">I", self._recv_buffer[:4])[0]
+                    if length <= 0 or length > 1024 * 1024:
+                        raise ValueError("Invalid helper response length")
+                    if len(self._recv_buffer) >= 4 + length:
+                        payload = bytes(self._recv_buffer[4:4 + length])
+                        del self._recv_buffer[:4 + length]
+                        obj = json.loads(payload.decode("utf-8"))
+                        if not isinstance(obj, dict) or obj.get("type") != self._pending_response:
+                            raise ValueError("Helper response command type mismatch")
+                        self._pending_response = None
+                        return ControlResponse.from_dict(obj)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                self._socket.settimeout(remaining)
+                chunk = self._socket.recv(65536)
+                if not chunk:
+                    self.close()
+                    return None
+                self._recv_buffer.extend(chunk)
+        except socket.timeout:
+            # Keep both the connection and partial framing for the late reply.
+            return None
         except (OSError, ValueError, struct.error):
             self.close()
             return None
@@ -137,6 +146,16 @@ class HelperControlClient:
             if self._socket is None and not self.connect():
                 return None
 
+            deadline = time.monotonic() + max(timeout_s, 0.0)
+            if self._pending_response is not None:
+                response = self._recv_response(timeout_s=timeout_s)
+                if response is None:
+                    return None
+                if msg_type == "status" and response.msg_type == "status":
+                    return response
+                # Drain a late response before sending a different command;
+                # a delayed status must never acknowledge stop/pause/configure.
+
             payload: Dict[str, Any] = {"type": msg_type}
             if config is not None:
                 payload["config"] = config.to_dict()
@@ -147,8 +166,8 @@ class HelperControlClient:
 
             if not self._send_message(payload):
                 return None
-
-            return self._recv_response(timeout_s=timeout_s)
+            self._pending_response = "pong" if msg_type == "ping" else msg_type
+            return self._recv_response(timeout_s=max(0.0, deadline - time.monotonic()))
 
     def start(
         self,

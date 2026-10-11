@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from array import array
+import copy
 import json
 import logging
 import math
@@ -142,6 +143,15 @@ class ViewportCapture:
         self._lock = threading.RLock()
         self._running = False
         self._frame_id = 0
+        self._last_good_frame = None
+        self._capture_document = None
+        self._native_document_identity = None
+        self._stream_generation = 0
+        self._presentation_generation = 0
+        self._presentation_signature = None
+        self._presentation_framing = {"camera": "fit", "viewport": "fill"}
+        self._generation_started_epoch_ns = 0
+        self.last_fresh_publish_mono = 0.0
         self._width = 1280
         self._height = 720
         self._target_fps = 30
@@ -360,6 +370,61 @@ class ViewportCapture:
             except Exception:
                 return False
 
+    def _invalidate_frame_cache(self) -> None:
+        self._stream_generation += 1
+        self._presentation_generation += 1
+        self._generation_started_epoch_ns = time.time_ns()
+        self._last_good_frame = None
+        self._last_payload_metadata = None
+        self._last_good_rgba = self._last_rgba_top_down = None
+        self._last_good_width = self._last_good_height = 0
+        self._captured_pose = self._applied_control_pose = self._latest_control_trace = None
+        self._latest_control_trace_expires_mono = 0.0
+        self._last_frame_reused = False
+        self.last_fresh_publish_mono = 0.0
+        self._host_checkpoints.clear()
+        self._host_frame_checkpoints.clear()
+        try:
+            self._native_boundary.reset_capture_cache()
+        except Exception:
+            pass
+
+    def _cache_acquired_frame(self, frame: ViewportFrame) -> ViewportFrame:
+        acquisition = getattr(self._native_boundary, "last_capture_acquisition", None) if self._last_color_source == "native" else None
+        source_id = frame.frame_id
+        if isinstance(acquisition, dict):
+            frame.metadata["nativeAcquisitionId"] = acquisition["id"]
+            frame.metadata["nativeRenderEpochNs"] = self._captured_pose["renderEpochNs"]
+            frame.capture_time_ns = acquisition["captureTimeNs"]
+            frame.metadata["captureTimeNs"] = frame.capture_time_ns
+        frame.metadata.update(sourceRenderId=source_id, streamGeneration=self._stream_generation,
+                              freshCapture=True, colorFrameReused=False)
+        self._last_good_frame = copy.deepcopy(frame)
+        self._last_good_rgba = frame.rgba_bytes
+        self._last_good_width, self._last_good_height = frame.width, frame.height
+        return frame
+
+    def _native_repeat_or_obsolete(self, doc, width, height):
+        acquisition = getattr(self._native_boundary, "last_capture_acquisition", None)
+        if not isinstance(acquisition, dict):
+            return False, None
+        pose = self._captured_pose
+        if (acquisition["captureTimeNs"] < self._generation_started_epoch_ns or not pose or
+                pose.get("renderEpochNs", 0) < self._generation_started_epoch_ns):
+            return True, None  # A new generation must wait for its first draw.
+        identity = pose.get("identity", [None])[0]
+        if self._native_document_identity is not None and identity != self._native_document_identity:
+            self._native_document_identity = identity
+            self._invalidate_frame_cache()
+            return True, None
+        self._native_document_identity = identity
+        cached = self._last_good_frame
+        if cached and (cached.metadata.get("nativeAcquisitionId") == acquisition["id"] or
+                       cached.metadata.get("nativeRenderEpochNs") == pose["renderEpochNs"]):
+            return True, self._build_reused_frame(c4d_module=None, doc=doc, width=width, height=height,
+                                                   reason="native_acquisition_repeat")
+        return False, None
+
     def start(self) -> bool:
         with self._lock:
             if self._running:
@@ -373,6 +438,8 @@ class ViewportCapture:
                 reset_ok = False
             if reset_ok:
                 logger.info("Native capture perf counters reset for new stream run.")
+            self._invalidate_frame_cache()
+            self._capture_document = self._native_document_identity = None
             self._running = True
             self.set_native_capture_enabled(True)
             self._next_capture_deadline = 0.0
@@ -388,6 +455,8 @@ class ViewportCapture:
         with self._lock:
             self.set_native_capture_enabled(False)
             self._running = False
+            self._invalidate_frame_cache()
+            self._capture_document = self._native_document_identity = None
             self._next_capture_deadline = 0.0
             self._worker_native_not_ready_streak = 0
             self._native_capture_suspended_until_mono = 0.0
@@ -433,7 +502,7 @@ class ViewportCapture:
                 if not (frame.width == requested_width and frame.height == requested_height):
                     self.configure(frame.width, frame.height, None)
 
-            if self._latency_telemetry_enabled:
+            if self._latency_telemetry_enabled and not frame.metadata.get("colorFrameReused", False):
                 frame.metadata.update(hostCaptureStartEpochNs=capture_start_ns,
                                       hostCaptureReturnEpochNs=capture_return_ns,
                                       hostPublishEpochNs=time.time_ns(),
@@ -458,6 +527,8 @@ class ViewportCapture:
                 return False
 
             self._stats.frames_written += 1
+            if not frame.metadata.get("colorFrameReused", False):
+                self.last_fresh_publish_mono = time.monotonic()
             if self._latency_telemetry_enabled:
                 self._last_payload_metadata = dict(frame.metadata)
                 self._record_written_frame(frame)
@@ -526,7 +597,7 @@ class ViewportCapture:
                 if not (frame.width == requested_width and frame.height == requested_height):
                     self.configure(frame.width, frame.height, None)
 
-            if self._latency_telemetry_enabled:
+            if self._latency_telemetry_enabled and not frame.metadata.get("colorFrameReused", False):
                 frame.metadata.update(hostCaptureStartEpochNs=capture_start_ns,
                                       hostCaptureReturnEpochNs=capture_return_ns,
                                       hostPublishEpochNs=time.time_ns(),
@@ -551,6 +622,8 @@ class ViewportCapture:
                 return False
 
             self._stats.frames_written += 1
+            if not frame.metadata.get("colorFrameReused", False):
+                self.last_fresh_publish_mono = time.monotonic()
             if self._latency_telemetry_enabled:
                 self._last_payload_metadata = dict(frame.metadata)
                 self._record_written_frame(frame)
@@ -757,12 +830,20 @@ class ViewportCapture:
         except Exception:
             doc = None
 
+        if self._capture_document is not None and doc != self._capture_document:
+            self._invalidate_frame_cache()
+        self._capture_document = doc
+        if doc is None:
+            return None
         main_thread_no_draw = self._is_main_thread_and_no_draw_thread(c4d)
         rgba_top_down = self._capture_rgba_native(width, height)
         native_last_rc_fn = getattr(self._native_boundary, "last_capture_rc", None)
         native_last_rc = native_last_rc_fn() if callable(native_last_rc_fn) else None
         if rgba_top_down is not None:
             self._last_color_source = "native"
+            handled, repeated = self._native_repeat_or_obsolete(doc, width, height)
+            if handled:
+                return repeated
         elif (
             native_last_rc == NATIVE_CAPTURE_NOT_READY
             or time.monotonic() < float(self._native_capture_suspended_until_mono)
@@ -859,14 +940,8 @@ class ViewportCapture:
                     and self._last_good_width == width
                     and self._last_good_height == height
                 ):
-                    rgba_bottom_up = self._last_good_rgba
-                    self._last_frame_reused = True
-                    if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
-                        logger.warning(
-                            "Viewport capture produced black frame; reusing last good frame (%dx%d).",
-                            width,
-                            height,
-                        )
+                    return self._build_reused_frame(c4d_module=c4d, doc=doc, width=width, height=height,
+                                                    reason="black_frame")
                 else:
                     self._record_error("Viewport render capture produced black frame")
                     if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
@@ -955,7 +1030,7 @@ class ViewportCapture:
         if depth_source:
             metadata["depthSource"] = depth_source
 
-        return ViewportFrame(
+        return self._cache_acquired_frame(ViewportFrame(
             frame_id=self._frame_id,
             width=width,
             height=height,
@@ -963,7 +1038,7 @@ class ViewportCapture:
             depth_bytes=depth_bytes,
             metadata=metadata,
             capture_time_ns=capture_time_ns,
-        )
+        ))
 
     def _capture_frame_native_cached_only(self, width: int, height: int) -> Optional[ViewportFrame]:
         rgba_top_down = self._capture_rgba_native(width, height)
@@ -1005,6 +1080,10 @@ class ViewportCapture:
                 self._worker_native_unavailable = True
             return None
         self._worker_native_not_ready_streak = 0
+        self._last_color_source = "native"
+        handled, repeated = self._native_repeat_or_obsolete(None, width, height)
+        if handled:
+            return repeated
 
         expected_len = int(width) * int(height) * 4
         if len(rgba_top_down) != expected_len:
@@ -1092,8 +1171,9 @@ class ViewportCapture:
             "colorFrameIdenticalStreak": int(self._identical_frame_streak),
             "colorCaptureMode": "native_cached_only",
         }
+        self._attach_presentation(metadata, None)
         self._attach_rendered_control(metadata)
-        return ViewportFrame(
+        return self._cache_acquired_frame(ViewportFrame(
             frame_id=self._frame_id,
             width=width,
             height=height,
@@ -1101,7 +1181,7 @@ class ViewportCapture:
             depth_bytes=None,
             metadata=metadata,
             capture_time_ns=capture_time_ns,
-        )
+        ))
 
     def _build_reused_frame(
         self,
@@ -1112,69 +1192,20 @@ class ViewportCapture:
         height: int,
         reason: str,
     ) -> Optional[ViewportFrame]:
-        if (
-            not self._last_good_rgba
-            or self._last_good_width != int(width)
-            or self._last_good_height != int(height)
-        ):
+        cached = self._last_good_frame
+        if cached is None or cached.width != int(width) or cached.height != int(height):
             return None
-
-        capture_time_ns = int(time.time_ns())
-        self._frame_id += 1
+        frame = copy.deepcopy(cached)
+        self._frame_id += 1  # Publication identity is separate from acquisition.
+        frame.frame_id = self._frame_id
+        frame.metadata["frame_id"] = frame.frame_id
+        frame.metadata.update(colorFrameReused=True, colorFrameIdentical=True,
+                              freshCapture=False, colorReuseReason=str(reason))
+        for key in tuple(frame.metadata):
+            if key.startswith("control") or key.startswith("host"):
+                del frame.metadata[key]
         self._last_frame_reused = True
-        self._identical_frame_streak += 1
-        if self._identical_frame_streak > self._max_identical_frame_streak:
-            self._max_identical_frame_streak = int(self._identical_frame_streak)
-
-        metadata = {
-            "frame_id": int(self._frame_id),
-            "width": int(width),
-            "height": int(height),
-            "viewMatrix": list(_IDENTITY_4X4_COL_MAJOR),
-            "projectionMatrix": list(_IDENTITY_4X4_COL_MAJOR),
-            "near": 0.1,
-            "far": 1000.0,
-            "isOrtho": False,
-            "isReverseZ": False,
-            "captureTimeNs": int(capture_time_ns),
-        }
-        if doc is not None:
-            try:
-                metadata = self._build_frame_metadata(
-                    c4d_module=c4d_module,
-                    doc=doc,
-                    frame_id=self._frame_id,
-                    width=width,
-                    height=height,
-                    capture_time_ns=capture_time_ns,
-                )
-            except Exception:
-                pass
-
-        metadata["depthEnabled"] = bool(self._depth_enabled)
-        metadata["depthAvailable"] = False
-        metadata["depthSource"] = "none"
-        metadata["colorLumaAvg"] = float(self._last_frame_luma_avg)
-        metadata["colorNonBlackRatio"] = float(self._last_frame_nonblack_ratio)
-        metadata["colorFrameReused"] = True
-        metadata["colorFrameIdentical"] = True
-        metadata["colorFrameIdenticalStreak"] = int(self._identical_frame_streak)
-        metadata["colorReuseReason"] = str(reason)
-        if self._latency_telemetry_enabled:
-            # Reused pixels have no new rendered-pose proof.
-            for key in tuple(metadata):
-                if key.startswith("control"):
-                    del metadata[key]
-
-        return ViewportFrame(
-            frame_id=self._frame_id,
-            width=width,
-            height=height,
-            rgba_bytes=self._last_good_rgba,
-            depth_bytes=None,
-            metadata=metadata,
-            capture_time_ns=capture_time_ns,
-        )
+        return frame
 
     def _capture_depth_buffer(
         self,
@@ -1835,8 +1866,14 @@ class ViewportCapture:
     def _call_native_capture(self, width: int, height: int, flags: int) -> Optional[bytes]:
         started = time.perf_counter()
         rgba = self._native_boundary.capture_rgba(width, height, flags=flags)
-        if self._latency_telemetry_enabled:
-            self._captured_pose = self._native_boundary.last_capture_pose if rgba is not None else None
+        self._captured_pose = getattr(self._native_boundary, "last_capture_pose", None) if rgba is not None else None
+        document_identity = getattr(self._native_boundary, "last_capture_document_identity", 0)
+        if isinstance(document_identity, int) and document_identity:
+            if self._native_document_identity is not None and document_identity != self._native_document_identity:
+                self._native_document_identity = document_identity
+                self._invalidate_frame_cache()
+                return None
+            self._native_document_identity = document_identity
         elapsed_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
         threshold_ms = float(self._native_call_slow_ms)
         if threshold_ms <= 0.0 or elapsed_ms < threshold_ms:
@@ -2498,8 +2535,48 @@ class ViewportCapture:
             "isReverseZ": bool(is_reverse_z),
             "captureTimeNs": int(capture_time_ns),
         }
+        self._attach_presentation(metadata, doc)
         self._attach_rendered_control(metadata)
         return metadata
+
+    def set_presentation_framing(self, framing: Dict[str, str]) -> None:
+        with self._lock:
+            for mode, value in framing.items():
+                if mode in self._presentation_framing and value in ("fit", "fill"):
+                    self._presentation_framing[mode] = value
+
+    def _attach_presentation(self, metadata, doc) -> None:
+        # Helper 0dff3d6 src/protocol/frame.rs:101-141 requires these
+        # mode/framing/generation fields to construct presentation SEI.
+        pose = self._captured_pose if self._last_color_source == "native" else None
+        acquisition = getattr(self._native_boundary, "last_capture_acquisition", None)
+        mode = pose.get("mode") if pose else None
+        if mode not in ("camera", "viewport") and doc is not None:
+            try:
+                mode = "camera" if doc.GetActiveBaseDraw().HasCameraLink() else "viewport"
+            except Exception:
+                pass
+        if mode not in ("camera", "viewport"):
+            mode = (self._last_good_frame.metadata["captureMode"] if self._last_good_frame else "viewport")
+        framing = self._presentation_framing[mode]
+        signature = (mode, framing, metadata["width"], metadata["height"])
+        if signature != self._presentation_signature:
+            self._presentation_signature = signature
+            self._presentation_generation += 1
+        metadata.update(captureMode=mode, framingMode=framing,
+                        presentationGeneration=self._presentation_generation,
+                        contentRect=[0, 0, metadata["width"], metadata["height"]],
+                        projectionAvailable=False)
+        if pose and isinstance(acquisition, dict):
+            metadata.update(viewMatrix=list(pose["viewMatrix"]),
+                            projectionMatrix=list(acquisition["projectionMatrix"]),
+                            projectionAvailable=True)
+            # C4D projection has perspective w=-z, orthographic w=1.
+            metadata["isOrtho"] = metadata["projectionMatrix"][15] != 0
+            near, far = acquisition.get("near"), acquisition.get("far")
+            if (isinstance(near, (int, float)) and isinstance(far, (int, float))
+                    and math.isfinite(near) and math.isfinite(far) and 0 < near < far):
+                metadata.update(near=near, far=far)
 
     def _record_written_frame(self, frame) -> None:
         # Completion cannot be inserted into a slot already published. Retain

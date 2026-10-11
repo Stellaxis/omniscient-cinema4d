@@ -242,7 +242,7 @@ class RuntimeDefaultsTests(unittest.TestCase):
         runtime = StreamRuntime()
         try:
             transitions = []
-            runtime.actions.clear_live_control_buffers = lambda: transitions.append("cleared")
+            runtime.actions.clear_live_control_buffers = lambda **_kwargs: transitions.append("cleared")
             runtime.actions.action_queue.clear = lambda: 2
 
             runtime.session.status.phase = SessionPhase.RUNNING
@@ -274,7 +274,7 @@ class RuntimeDefaultsTests(unittest.TestCase):
             runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
             self.assertGreater(runtime._ready_connecting_since, 0.0)
 
-            runtime._ready_connecting_since = time.monotonic() - 0.02
+            runtime._ready_connecting_since = time.monotonic() - 10.02
             runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
 
             self.assertEqual(calls, [("ready_connect_timeout", True)])

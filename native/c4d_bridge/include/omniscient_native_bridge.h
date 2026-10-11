@@ -72,6 +72,13 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetPerfCounter(
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ResetPerfCounters(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms);
 // Persistent scene-hook capture gate. The shared-memory ring remains open.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ResetCaptureCache(void);
+/* Additive ABI: projection[18] = matrix, near, far; acquisition[4] = id, epoch ns, source, active document. */
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithPresentation(
+    int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
+    int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity,
+    double* projection, uint64_t* acquisition);
+
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled);
 
 // Optional latency ABI: 32 column-major doubles (camera, view); five uint64s

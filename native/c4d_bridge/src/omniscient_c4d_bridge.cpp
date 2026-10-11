@@ -84,9 +84,13 @@ uint64_t g_captureCacheDrawSerial = 0;
 struct CapturePose
 {
 	double matrices[32] = {};
+	double projection[18] = {};
+	uint64_t acquisitionId = 0;
+	uint64_t acquisitionEpochNs = 0;
 	uint64_t identity[5] = {};
 };
 std::atomic<bool> g_poseTelemetryEnabled{false};
+std::atomic<uint64_t> g_acquisitionId{0};
 std::mutex g_poseMutex;
 std::unordered_map<const BaseDraw*, CapturePose> g_drawPoses;
 CapturePose g_captureCachePose;
@@ -122,6 +126,12 @@ CapturePose ReadCameraPose(BaseDocument* doc, BaseDraw* bd, bool rendered)
 		view.v3.z = -view.v3.z; view.v4.z = -view.v4.z;
 	}
 	CopyMatrix(view, pose.matrices + 16);
+	if (rendered)
+	{
+		CopyMatrix(bd->GetViewMatrix(DRAW_GET_VIEWMATRIX_PROJECTION), pose.projection);
+		pose.projection[16] = bd->ZSensitiveNearClipping();
+		pose.projection[17] = bd->ZSensitiveFarClipping();
+	}
 	if (rendered)
 	{
 		// SDK draw inversion can differ from the apply inversion by FP64
@@ -401,12 +411,15 @@ Bool CaptureViewportImageRGBA(
 	}
 	if (viewportImage == nullptr)
 		return false;
-	if (g_poseTelemetryEnabled.load())
+	// Presentation provenance is independent of control telemetry.
 	{
 		std::lock_guard<std::mutex> guard(g_poseMutex);
 		const auto found = g_drawPoses.find(&baseDraw);
 		g_copiedPose = found != g_drawPoses.end() ? found->second : CapturePose{};
 		g_captureSource = g_captureSource == 2 ? 3 : 1;
+		g_copiedPose.acquisitionId = g_acquisitionId.fetch_add(1) + 1;
+		g_copiedPose.acquisitionEpochNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count());
 	}
 
 	const Int srcWidth = viewportImage.GetWidth();
@@ -527,6 +540,8 @@ Bool TryCopyCachedCaptureFrame(
 	g_perfCacheCopyAttempts.fetch_add(1u);
 
 	TimedCacheMutexLock guard(g_captureCacheMutex);
+	if (g_captureCachePose.identity[0] != reinterpret_cast<uintptr_t>(GetActiveDocument()))
+		return false;
 	if (g_captureCacheWidth != width || g_captureCacheHeight != height)
 	{
 		g_perfCacheCopyMisses.fetch_add(1u);
@@ -551,7 +566,7 @@ Bool TryCopyCachedCaptureFrame(
 
 	const Int32 copyStride = width * 4;
 	const uint64_t copyStartNs = MonotonicNanoseconds();
-	if (g_poseTelemetryEnabled.load())
+	// Presentation provenance is independent of control telemetry.
 	{
 		g_copiedPose = g_captureCachePose;
 		g_captureSource = 2;
@@ -592,6 +607,8 @@ Bool HasCachedCaptureFrame(
 	g_perfCachePresenceChecks.fetch_add(1u);
 
 	TimedCacheMutexLock guard(g_captureCacheMutex);
+	if (g_captureCachePose.identity[0] != reinterpret_cast<uintptr_t>(GetActiveDocument()))
+		return false;
 	if (g_captureCacheWidth != width || g_captureCacheHeight != height)
 		return false;
 	if (g_captureCacheFlags != flags)
@@ -632,8 +649,7 @@ void UpdateCachedCaptureFrame(
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
 	g_captureCacheRgba.swap(rgba);
-	if (g_poseTelemetryEnabled.load())
-		g_captureCachePose = g_copiedPose;
+	g_captureCachePose = g_copiedPose;
 	g_perfCachePublishUpdates.fetch_add(1u);
 	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
 }
@@ -659,8 +675,7 @@ void UpdateCachedCaptureFrameOwned(
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
 	g_captureCacheRgba = std::move(ownedRgba);
-	if (g_poseTelemetryEnabled.load())
-		g_captureCachePose = g_copiedPose;
+	g_captureCachePose = g_copiedPose;
 	g_perfCachePublishUpdates.fetch_add(1u);
 	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
 }
@@ -921,7 +936,7 @@ public:
 
 	virtual Bool Draw(BaseSceneHook* node, BaseDocument* doc, BaseDraw* bd, BaseDrawHelp* bh, BaseThread* bt, SCENEHOOKDRAW flags) override
 	{
-		if (g_poseTelemetryEnabled.load() && flags == SCENEHOOKDRAW::DRAW_PASS)
+		if (flags == SCENEHOOKDRAW::DRAW_PASS)
 		{
 			const CapturePose pose = ReadCameraPose(doc, bd, true);
 			std::lock_guard<std::mutex> guard(g_poseMutex);
@@ -1094,6 +1109,20 @@ int32_t OmniscientNative_SuspendCaptureForMs(int32_t duration_ms)
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
 
+int32_t OmniscientNative_ResetCaptureCache(void)
+{
+	{
+		std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+		g_captureCacheRgba.clear();
+		g_captureCachePose = CapturePose{};
+	}
+	{
+		std::lock_guard<std::mutex> guard(g_poseMutex);
+		g_drawPoses.clear();
+	}
+	return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
 int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled)
 {
 	const bool requested = enabled != 0;
@@ -1101,20 +1130,12 @@ int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled)
 		return OMNISCIENT_NATIVE_CAPTURE_OK;
 	g_captureRequestTickMs.store(0);
 	g_scenehookLastCacheAttemptTickMs.store(0);
+	OmniscientNative_ResetCaptureCache();
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
 
 int32_t OmniscientNative_SetPoseTelemetryEnabled(int32_t enabled)
 {
-	g_poseTelemetryEnabled.store(false);
-	{
-		std::lock_guard<std::mutex> guard(g_poseMutex);
-		g_drawPoses.clear();
-	}
-	{
-		std::lock_guard<std::mutex> guard(g_captureCacheMutex);
-		g_captureCachePose = CapturePose{};
-	}
 	g_poseTelemetryEnabled.store(enabled != 0);
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
@@ -1142,6 +1163,24 @@ int32_t OmniscientNative_CaptureViewportRGBAWithPose(
 	std::copy(g_copiedPose.matrices, g_copiedPose.matrices + 32, matrices);
 	std::copy(g_copiedPose.identity, g_copiedPose.identity + 5, identity);
 	return rc;
+}
+
+int32_t OmniscientNative_CaptureViewportRGBAWithPresentation(
+    int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
+    int32_t dst_size_bytes, uint32_t flags, double* matrices, uint64_t* identity,
+    double* projection, uint64_t* acquisition)
+{
+    if (!matrices || !identity || !projection || !acquisition)
+        return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
+    g_captureSource = 0;
+    const int32_t rc = OmniscientNative_CaptureViewportRGBAWithPose(
+        width, height, stride_bytes, dst_rgba, dst_size_bytes, flags, matrices, identity);
+    std::copy(g_copiedPose.projection, g_copiedPose.projection + 18, projection);
+    acquisition[0] = g_copiedPose.acquisitionId;
+    acquisition[1] = g_copiedPose.acquisitionEpochNs;
+    acquisition[2] = g_captureSource;
+    acquisition[3] = reinterpret_cast<uintptr_t>(GetActiveDocument());
+    return rc;
 }
 
 int32_t OmniscientNative_CaptureViewportRGBAWithDiagnostics(

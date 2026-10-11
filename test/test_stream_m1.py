@@ -355,7 +355,7 @@ class RuntimeReceiverMitigationTests(unittest.TestCase):
         time.sleep(0.02)
         self.assertFalse(runtime._watchdogs_suppressed())
 
-    def test_reset_health_tracking_preserves_prior_webrtc_connection(self):
+    def test_reset_health_tracking_starts_a_new_webrtc_connection_episode(self):
         runtime = self._make_runtime_stub()
         runtime._webrtc_connected_once = True
         runtime._helper_reachable_state = object()
@@ -374,7 +374,7 @@ class RuntimeReceiverMitigationTests(unittest.TestCase):
 
         StreamRuntime._reset_health_tracking(runtime)
 
-        self.assertTrue(runtime._webrtc_connected_once)
+        self.assertFalse(runtime._webrtc_connected_once)
 
 
 if __name__ == "__main__":

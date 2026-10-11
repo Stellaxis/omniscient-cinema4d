@@ -14,7 +14,7 @@ if LIB_ROOT not in sys.path:
 
 from stream.native_boundary import NATIVE_CAPTURE_BLACK_FRAME, NativeCaptureBoundary
 from stream.c4d_actions import ActionResult, C4DActions, MainThreadActionQueue
-from stream.viewport_capture import ViewportCapture
+from stream.viewport_capture import ViewportCapture, ViewportFrame
 
 
 class NativeBoundaryTests(unittest.TestCase):
@@ -193,6 +193,9 @@ class NativeBoundaryTests(unittest.TestCase):
         capture._last_good_rgba = bytes([1, 2, 3, 255])
         capture._last_good_width = 1
         capture._last_good_height = 1
+        capture._last_good_frame = ViewportFrame(frame_id=1, width=capture._last_good_width,
+            height=capture._last_good_height, rgba_bytes=capture._last_good_rgba, depth_bytes=None,
+            metadata={"captureTimeNs": 123, "sourceRenderId": 1, "captureMode": "viewport"}, capture_time_ns=123)
         frame = capture._capture_frame_native_cached_only(1, 1)
         self.assertIsNotNone(frame)
         self.assertTrue(frame.metadata.get("colorFrameReused"))
@@ -1002,6 +1005,9 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
         capture._last_good_rgba = bytes([7, 8, 9, 255] * 4)
         capture._last_good_width = 2
         capture._last_good_height = 2
+        capture._last_good_frame = ViewportFrame(frame_id=1, width=capture._last_good_width,
+            height=capture._last_good_height, rgba_bytes=capture._last_good_rgba, depth_bytes=None,
+            metadata={"captureTimeNs": 123, "sourceRenderId": 1, "captureMode": "viewport"}, capture_time_ns=123)
         capture._capture_rgba_bitmap = lambda *_args: self.fail("bitmap fallback should not run")
 
         class _Boundary:
@@ -1046,10 +1052,12 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
         capture._depth_enabled = False
         capture._capture_rgba_bitmap = lambda *_args: bytes([16, 32, 64, 255] * 4)
 
+        active_doc = object()
+
         class _Docs:
             @staticmethod
             def GetActiveDocument():
-                return object()
+                return active_doc
 
         class _Threading:
             @staticmethod
@@ -1114,10 +1122,12 @@ class ViewportNativeCaptureIntegrationTests(unittest.TestCase):
         capture._force_main_view_redraw = _force_redraw
         capture._capture_rgba_native = _native_refresh
 
+        active_doc = object()
+
         class _Docs:
             @staticmethod
             def GetActiveDocument():
-                return object()
+                return active_doc
 
         class _Threading:
             @staticmethod
@@ -2447,7 +2457,7 @@ class ViewportModeTests(unittest.TestCase):
         self.assertFalse(keyed)
         self.assertEqual(cam.tracks, {})
 
-    def test_cam_motion_does_not_coalesce_during_recording_playback(self):
+    def test_cam_motion_coalesces_during_recording_playback(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
         actions._timeline_recording = True
@@ -2458,9 +2468,9 @@ class ViewportModeTests(unittest.TestCase):
 
         self.assertTrue(first.success)
         self.assertTrue(second.success)
-        self.assertEqual(queue.size(), 2)
+        self.assertEqual(queue.size(), 1)
 
-    def test_cam_fps_does_not_coalesce_during_recording_playback(self):
+    def test_cam_fps_coalesces_during_recording_playback(self):
         queue = MainThreadActionQueue()
         actions = C4DActions(action_queue=queue)
         actions._timeline_recording = True
@@ -2471,7 +2481,7 @@ class ViewportModeTests(unittest.TestCase):
 
         self.assertTrue(first.success)
         self.assertTrue(second.success)
-        self.assertEqual(queue.size(), 2)
+        self.assertEqual(queue.size(), 1)
 
     def test_cam_motion_is_queued_during_plain_timeline_playback(self):
         queue = MainThreadActionQueue()
@@ -2483,7 +2493,7 @@ class ViewportModeTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.message, "Queued cam_motion")
         self.assertEqual(queue.size(), 1)
-        self.assertIsNotNone(actions._cam_motion_pending)
+        self.assertIn("cam_motion", actions._coalesced_payloads)
         self.assertTrue(actions._timeline_playing)
 
     def test_cam_fps_is_queued_during_plain_timeline_playback(self):

@@ -232,6 +232,9 @@ class NativeCaptureBoundary:
         self._capture_diagnostics_fn = None
         self.last_capture_source = "unknown"
         self.last_capture_render_epoch_ns = 0
+        self._capture_presentation_fn = self._reset_capture_cache_fn = None
+        self.last_capture_acquisition = None
+        self.last_capture_document_identity = 0
         self._pose_telemetry_enabled = False
         self.last_capture_pose = None
         self._loaded_path = ""
@@ -357,6 +360,12 @@ class NativeCaptureBoundary:
             except Exception:
                 return False
 
+    def reset_capture_cache(self) -> bool:
+        with self._lock:
+            self.last_capture_acquisition = self.last_capture_pose = None
+            fn = self._reset_capture_cache_fn
+            return bool(callable(fn) and int(fn()) == NATIVE_CAPTURE_OK)
+
     def capture_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
         with self._lock:
             if not self._enabled or self._capture_fn is None:
@@ -416,7 +425,20 @@ class NativeCaptureBoundary:
                 return None
 
             try:
-                if self._pose_telemetry_enabled:
+                self.last_capture_acquisition = None
+                if self._capture_presentation_fn is not None:
+                    matrices, identity = (ctypes.c_double * 32)(), (ctypes.c_uint64 * 5)()
+                    projection, acquisition = (ctypes.c_double * 18)(), (ctypes.c_uint64 * 4)()
+                    rc = int(self._capture_presentation_fn(w, h, stride, buffer, payload_size, int(flags),
+                                                         matrices, identity, projection, acquisition))
+                    self.last_capture_document_identity = int(acquisition[3])
+                    self.last_capture_pose = self._decode_pose(matrices, identity) if rc == NATIVE_CAPTURE_OK else None
+                    self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh"}.get(acquisition[2], "unknown")
+                    self.last_capture_render_epoch_ns = int(identity[3])
+                    if rc == NATIVE_CAPTURE_OK and acquisition[0] and acquisition[1]:
+                        self.last_capture_acquisition = {"id": int(acquisition[0]), "captureTimeNs": int(acquisition[1]),
+                                                         "projectionMatrix": list(projection[:16]), "near": float(projection[16]), "far": float(projection[17])}
+                elif self._pose_telemetry_enabled:
                     self.last_capture_pose = None
                     self.last_capture_source = "unknown"
                     self.last_capture_render_epoch_ns = 0
@@ -694,6 +716,8 @@ class NativeCaptureBoundary:
         suspend_capture_fn = getattr(library, "OmniscientNative_SuspendCaptureForMs", None)
         set_capture_enabled_fn = getattr(library, "OmniscientNative_SetCaptureEnabled", None)
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
+        capture_presentation_fn = getattr(library, "OmniscientNative_CaptureViewportRGBAWithPresentation", None)
+        reset_capture_cache_fn = getattr(library, "OmniscientNative_ResetCaptureCache", None)
         set_pose_fn = snapshot_pose_fn = capture_pose_fn = capture_diagnostics_fn = None
         if self._pose_telemetry_enabled:
             set_pose_fn = getattr(library, "OmniscientNative_SetPoseTelemetryEnabled", None)
@@ -718,6 +742,8 @@ class NativeCaptureBoundary:
                 ("SuspendCaptureForMs", suspend_capture_fn),
                 ("SetCaptureEnabled", set_capture_enabled_fn),
                 ("CaptureOffscreenRGBA", offscreen_fn),
+                ("CaptureViewportRGBAWithPresentation", capture_presentation_fn),
+                ("ResetCaptureCache", reset_capture_cache_fn),
                 ("SetPoseTelemetryEnabled", set_pose_fn),
                 ("SnapshotCameraPose", snapshot_pose_fn),
                 ("CaptureViewportRGBAWithPose", capture_pose_fn),
@@ -761,6 +787,12 @@ class NativeCaptureBoundary:
             if callable(capture_pose_fn):
                 capture_pose_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64)]
                 capture_pose_fn.restype = ctypes.c_int32
+            if callable(capture_presentation_fn):
+                capture_presentation_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64)]
+                capture_presentation_fn.restype = ctypes.c_int32
+            if callable(reset_capture_cache_fn):
+                reset_capture_cache_fn.argtypes = []
+                reset_capture_cache_fn.restype = ctypes.c_int32
             if callable(capture_diagnostics_fn):
                 capture_diagnostics_fn.argtypes = capture_fn.argtypes + [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
                 capture_diagnostics_fn.restype = ctypes.c_int32
@@ -819,6 +851,8 @@ class NativeCaptureBoundary:
             self._set_pose_telemetry_fn, self._snapshot_pose_fn, self._capture_pose_fn = set_pose_fn, snapshot_pose_fn, capture_pose_fn
         else:
             self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
+        self._capture_presentation_fn = capture_presentation_fn if callable(capture_presentation_fn) else None
+        self._reset_capture_cache_fn = reset_capture_cache_fn if callable(reset_capture_cache_fn) else None
         self._lifecycle_fn = lifecycle_fn if callable(lifecycle_fn) else None
         self._perf_counter_fn = perf_counter_fn if callable(perf_counter_fn) else None
         self._reset_perf_counters_fn = (

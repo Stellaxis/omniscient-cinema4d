@@ -13,6 +13,7 @@ from queue import Empty, Queue
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .timeline_protocol import timeline_payload
+from .control_trace import positive_uint64
 
 try:
     import c4d  # type: ignore
@@ -136,6 +137,9 @@ class C4DActions:
         self._redraw_pending = False
         self._document_update_pending = False
         self._redraw_lock = threading.Lock()
+        self._dispatch_lock = threading.RLock()
+        self._control_generation = 0
+        self._release_control_event_id = 0
         self._coalesced_lock = threading.Lock()
         self._coalesced_payloads: Dict[str, Dict[str, Any]] = {}
         self._coalesced_enqueued: Dict[str, bool] = {}
@@ -351,7 +355,22 @@ class C4DActions:
         handler = getattr(self, handler_name, None)
         if handler is None:
             return ActionResult(success=False, message="Unhandled control message: {0}".format(msg_type))
-        return handler(payload)
+        with self._dispatch_lock:
+            barrier = msg_type not in ("cam_motion", "cam_pose", "cam_fps", "focal_length")
+            if msg_type == "timeline" and payload.get("action") in ("seek", "set_frame", "scrub"):
+                barrier = False
+            if barrier:
+                # Seal slots in their original FIFO positions. Later controls
+                # belong to new slots after this mode/record/release barrier.
+                with self._coalesced_lock:
+                    self._coalesced_payloads = {}
+                    self._coalesced_enqueued = {}
+            if msg_type == "timeline" and payload.get("action") == "release_live_camera":
+                self._release_control_event_id = max(self._release_control_event_id,
+                    positive_uint64(payload.get("controlEventId", payload.get("control_event_id"))))
+            if msg_type == "viewport_mode":
+                self._handle_config(payload)
+            return handler(payload)
 
     @staticmethod
     def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -1145,26 +1164,37 @@ class C4DActions:
         apply_payload: Callable[[Dict[str, Any]], ActionResult],
     ) -> None:
         payload_copy = dict(payload or {})
+        if key in ("cam_motion", "cam_fps"):
+            payload_copy.setdefault("__live_rx_mono", time.monotonic())
         with self._coalesced_lock:
-            self._coalesced_payloads[key] = payload_copy
-            if self._coalesced_enqueued.get(key, False):
+            slots, enqueued = self._coalesced_payloads, self._coalesced_enqueued
+            previous = slots.get(key)
+            if (key == "cam_motion" and previous and previous.get("originId") == payload_copy.get("originId")
+                    and payload_copy["__live_rx_mono"] - previous["__live_rx_mono"] <= 0.25):
+                if not isinstance(payload_copy.get("initialViewMatrix"), dict):
+                    payload_copy["initialViewMatrix"] = previous.get("initialViewMatrix")
+                before, after = previous.get("deltaTranslation"), payload_copy.get("deltaTranslation")
+                before = before if isinstance(before, (list, tuple)) else []
+                after = after if isinstance(after, (list, tuple)) else []
+                payload_copy["deltaTranslation"] = [
+                    self._safe_float(before[i] if i < len(before) else 0) +
+                    self._safe_float(after[i] if i < len(after) else 0) for i in range(3)]
+            slots[key] = payload_copy
+            if enqueued.get(key, False):
                 return
-            self._coalesced_enqueued[key] = True
+            enqueued[key] = True
+            generation = self._control_generation
 
         def _drain_latest() -> ActionResult:
-            with self._coalesced_lock:
-                latest_payload = dict(self._coalesced_payloads.pop(key, {}))
-                self._coalesced_enqueued[key] = False
-
-            result = apply_payload(latest_payload)
-
-            with self._coalesced_lock:
-                should_resubmit = (key in self._coalesced_payloads) and not self._coalesced_enqueued.get(key, False)
-                if should_resubmit:
-                    self._coalesced_enqueued[key] = True
-            if should_resubmit:
-                self.action_queue.submit(_drain_latest)
-            return result
+            with self._dispatch_lock:
+                with self._coalesced_lock:
+                    latest_payload = slots.pop(key, None)
+                    enqueued[key] = False
+                if generation != self._control_generation or latest_payload is None:
+                    return ActionResult(True, "Discarded old control generation")
+                if key in ("cam_motion", "cam_fps") and time.monotonic() - latest_payload["__live_rx_mono"] > 0.25:
+                    return ActionResult(True, "Expired live camera control")
+                return apply_payload(latest_payload)
 
         self.action_queue.submit(_drain_latest)
 
@@ -1349,17 +1379,22 @@ class C4DActions:
                     self._redraw_pending = True
             return False
 
-    def clear_live_control_buffers(self) -> None:
+    def clear_live_control_buffers(self, *, reset_watermarks: bool = False) -> None:
         """Drop queued camera/timeline live-control state to prevent stale replay."""
+        self._control_generation += 1
         with self._cam_motion_lock:
             self._cam_motion_pending = None
             self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
             self._cam_motion_enqueued = False
-            self._cam_motion_last_rx_seq = 0
-            self._cam_motion_rx_origin_id = None
+            if reset_watermarks:
+                self._cam_motion_last_rx_seq = 0
+                self._cam_motion_rx_origin_id = None
+                self._release_control_event_id = 0
         with self._coalesced_lock:
-            self._coalesced_payloads.clear()
-            self._coalesced_enqueued.clear()
+            self._coalesced_payloads = {}
+            self._coalesced_enqueued = {}
+        with self._recording_tick_lock:
+            self._recording_tick_enqueued = False
         with self._scan_lock:
             self._pending_full_scan_payload = None
             self._pending_scan_upserts_by_anchor.clear()
@@ -2366,9 +2401,6 @@ class C4DActions:
         self.action_queue.submit(_apply)
 
     def queue_release_live_camera(self) -> None:
-        if not self._camera_anim_override_active:
-            return
-
         def _apply() -> ActionResult:
             self._restore_camera_anim_override(self._active_doc(), None)
             self._reset_camera_input_state()
@@ -2608,64 +2640,21 @@ class C4DActions:
             return ActionResult(True, "Applied cam_motion (simple)")
 
         payload = dict(payload or {})
+        payload["__live_rx_mono"] = time.monotonic()
         with self._cam_motion_lock:
             origin = self._safe_int(payload.get("originId"), -1)
-            sequence = self._safe_int(payload.get("motionSeq"), 0)
-            if origin != self._cam_motion_rx_origin_id:
-                self._cam_motion_rx_origin_id = origin
-                self._cam_motion_last_rx_seq = 0
-                self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
-            if sequence > 0:
-                if sequence <= self._cam_motion_last_rx_seq:
-                    return ActionResult(True, "Ignored duplicate/stale cam_motion")
+            sequence = positive_uint64(payload.get("motionSeqEnd", payload.get("motionSeq")))
+            event_id = positive_uint64(payload.get("controlEventId", payload.get("control_event_id")))
+            if event_id and event_id <= self._release_control_event_id:
+                return ActionResult(True, "Ignored pre-release cam_motion")
+            if self._cam_motion_rx_origin_id is not None and origin < self._cam_motion_rx_origin_id:
+                return ActionResult(True, "Ignored old cam_motion origin")
+            if sequence and sequence <= self._cam_motion_last_rx_seq:
+                return ActionResult(True, "Ignored duplicate/stale cam_motion")
+            if sequence:
                 self._cam_motion_last_rx_seq = sequence
-
-        if self._timeline_recording and self._timeline_playing:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
-            return ActionResult(True, "Queued cam_motion")
-
-        # Coalesce cam_motion: keep only the latest rotation payload but
-        # SUM deltaTranslation across all messages so no movement is lost.
-        p = dict(payload or {})
-        dt_raw = p.get("deltaTranslation")
-        with self._cam_motion_lock:
-            previous = self._cam_motion_pending
-            if (previous and previous.get("originId") == p.get("originId")
-                    and not isinstance(p.get("initialViewMatrix"), dict)
-                    and isinstance(previous.get("initialViewMatrix"), dict)):
-                p["initialViewMatrix"] = previous["initialViewMatrix"]
-            # Accumulate delta
-            if isinstance(dt_raw, (list, tuple)) and len(dt_raw) >= 2:
-                self._cam_motion_accumulated_delta[0] += self._safe_float(dt_raw[0])
-                self._cam_motion_accumulated_delta[1] += self._safe_float(dt_raw[1])
-                if len(dt_raw) > 2:
-                    self._cam_motion_accumulated_delta[2] += self._safe_float(dt_raw[2])
-            # Always store latest payload (rotation, matrices, originId)
-            self._cam_motion_pending = p
-            if self._cam_motion_enqueued:
-                return ActionResult(True, "Coalesced cam_motion")
-            self._cam_motion_enqueued = True
-
-        def _drain_cam_motion() -> ActionResult:
-            with self._cam_motion_lock:
-                latest = self._cam_motion_pending
-                self._cam_motion_pending = None
-                acc = list(self._cam_motion_accumulated_delta)
-                self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
-                self._cam_motion_enqueued = False
-            if latest is None:
-                return ActionResult(False, "cam_motion: no pending payload")
-            # Inject accumulated delta into the payload for _apply_from_payload
-            latest["deltaTranslation"] = acc
-            result = _apply_from_payload(latest)
-            # Re-enqueue if more arrived during apply
-            with self._cam_motion_lock:
-                if self._cam_motion_pending is not None and not self._cam_motion_enqueued:
-                    self._cam_motion_enqueued = True
-                    self.action_queue.submit(_drain_cam_motion)
-            return result
-
-        self.action_queue.submit(_drain_cam_motion)
+            self._cam_motion_rx_origin_id = origin
+        self._submit_coalesced_action("cam_motion", payload, _apply_from_payload)
         return ActionResult(True, "Queued cam_motion")
 
     # ------------------------------------------------------------------
@@ -3294,11 +3283,8 @@ class C4DActions:
             payload["moveMode"] = self._last_move_mode
             payload["moveMultiplier"] = self._last_move_multiplier
 
-        if self._timeline_recording and self._timeline_playing:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
-            return ActionResult(True, "Queued cam_fps")
-
-        if self._coalesce_camera_controls:
+        payload["__live_rx_mono"] = time.monotonic()
+        if self._coalesce_camera_controls or (self._timeline_recording and self._timeline_playing):
             self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
         else:
             self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
@@ -3560,17 +3546,26 @@ class C4DActions:
         return ActionResult(True, "Queued scan (coalesced)")
 
     def _handle_config(self, payload: Dict[str, Any]) -> ActionResult:
+        framing = {}
+        for mode in ("camera", "viewport"):
+            value = payload.get(mode + "Framing", payload.get(mode + "_framing"))
+            if payload.get("mode") == mode:
+                value = payload.get("framingMode", value)
+            if value in ("fit", "fill"):
+                framing[mode] = value
+        if framing:
+            def _apply() -> ActionResult:
+                self._emit_state("presentation_framing", framing)
+                self._request_redraw()
+                return ActionResult(True, "Applied presentation framing")
+            self.action_queue.submit(_apply)
         return ActionResult(True, "Accepted config")
 
     def _handle_focal_length(self, payload: Dict[str, Any]) -> ActionResult:
-        mm = self._safe_float(
-            payload.get("mm", payload.get("focal_length", payload.get("focalLength", 35.0))),
-            35.0,
-        )
-        mm = max(1.0, min(mm, 1000.0))
-        self._current_focal_mm = mm
-
-        def _apply() -> ActionResult:
+        def _apply(current_payload) -> ActionResult:
+            mm = max(1.0, min(self._safe_float(current_payload.get("mm",
+                current_payload.get("focal_length", current_payload.get("focalLength", 35.0))), 35.0), 1000.0))
+            self._current_focal_mm = mm
             if c4d is None:
                 return ActionResult(False, "c4d module unavailable")
 
@@ -3595,25 +3590,24 @@ class C4DActions:
                     "ts": time.time(),
                 },
             )
-            self._emit_control_trace_applied(payload)
+            self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied focal_length")
 
-        self.action_queue.submit(_apply)
+        self._submit_coalesced_action("focal_length", payload, _apply)
         return ActionResult(True, "Queued focal_length")
 
     def _handle_camera_record(self, payload: Dict[str, Any]) -> ActionResult:
         action = str(payload.get("action", "")).strip().lower()
-        if action == "start":
-            self._timeline_recording = True
-            self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
-            self._reset_camera_record_state()
-            self._record_bake_every_frame = True
-        elif action in ("stop", "pause"):
-            self._timeline_recording = False
-            self._timeline_playing = False
-            self._reset_camera_record_state()
-
         def _apply() -> ActionResult:
+            if action == "start":
+                self._timeline_recording = True
+                self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
+                self._reset_camera_record_state()
+                self._record_bake_every_frame = True
+            elif action in ("stop", "pause"):
+                self._timeline_recording = False
+                self._timeline_playing = False
+                self._reset_camera_record_state()
             doc = self._active_doc()
             if doc is not None:
                 if action == "start":
