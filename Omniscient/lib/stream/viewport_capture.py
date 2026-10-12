@@ -201,6 +201,8 @@ class ViewportCapture:
         self._latest_control_trace: Optional[Dict[str, int]] = None
         self._latest_control_trace_expires_mono = 0.0
         self._latency_telemetry_enabled = False
+        self._recent_control_traces = deque(maxlen=8)
+        self._control_tag_reject = None
         self._host_checkpoints = deque(maxlen=128)
         self._host_frame_checkpoints = deque(maxlen=32)
         self._applied_control_pose = None
@@ -384,6 +386,9 @@ class ViewportCapture:
         self.last_fresh_publish_mono = 0.0
         self._host_checkpoints.clear()
         self._host_frame_checkpoints.clear()
+        if self._latency_telemetry_enabled:
+            self._recent_control_traces.clear()
+        self._control_tag_reject = None
         try:
             self._native_boundary.reset_capture_cache()
         except Exception:
@@ -2588,7 +2593,9 @@ class ViewportCapture:
             **{key: frame.metadata[key] for key in (
                 "hostCaptureStartEpochNs", "hostCaptureReturnEpochNs", "hostPublishEpochNs",
                 "nativeCaptureSource", "nativeCaptureRenderEpochNs") if key in frame.metadata},
-            "hostPublishCompleteEpochNs": complete_ns})
+            "hostPublishCompleteEpochNs": complete_ns,
+            **(self._control_tag_reject[1] if self._control_tag_reject
+               and self._control_tag_reject[0] == frame.frame_id else {})})
 
     def record_host_checkpoint(self, stage, event_id, epoch_ns) -> None:
         if not self._latency_telemetry_enabled:
@@ -2608,6 +2615,8 @@ class ViewportCapture:
             self._latency_telemetry_enabled = enabled
             self._host_checkpoints.clear()
             self._host_frame_checkpoints.clear()
+            self._recent_control_traces.clear()
+            self._control_tag_reject = None
             self._latest_control_trace = self._applied_control_pose = self._captured_pose = None
             self._last_payload_metadata = None
             self._latest_control_trace_expires_mono = 0.0
@@ -2620,16 +2629,36 @@ class ViewportCapture:
                         if self._last_color_source == "native" and not self._last_frame_reused else "unknown",
                         nativeCaptureRenderEpochNs=getattr(self._native_boundary, "last_capture_render_epoch_ns", 0)
                         if self._last_color_source == "native" and not self._last_frame_reused else 0)
-        from .control_trace import pose_matches
-        pose = self._captured_pose if self._last_color_source == "native" else None
-        if pose and not metadata.get("colorFrameReused", self._last_frame_reused):
+        from .control_trace import pose_matches, pose_mismatch_reason, matrix_max_ulp
+        self._control_tag_reject = None
+        if self._last_color_source != "native" or metadata.get("colorFrameReused", self._last_frame_reused):
+            return
+        pose = self._captured_pose
+        if pose:
             metadata.update(viewMatrix=pose['viewMatrix'], captureMode=pose['mode'],
                             renderedCameraMatrix=pose['cameraMatrix'],
                             renderedPoseEpochNs=pose['renderEpochNs'])
-            trace = self._control_trace_overlay()
-            if trace and pose_matches(pose, self._applied_control_pose,
-                                      trace['controlVirtualCameraApplyEpochNs']):
-                metadata.update(trace)
+        now = time.monotonic()
+        with self._lock:
+            entries = list(reversed(self._recent_control_traces))
+        fresh = [entry for entry in entries if now <= entry['expiresMono']]
+        for entry in fresh:
+            if pose_matches(pose, entry['pose'], entry['applyNs']):
+                metadata.update(entry['trace'])
+                return
+        # Diagnose the newest eligible apply, not a newer control which could
+        # never label these pixels. Rejections travel only in checkpoint rows.
+        rendered_ns = pose.get('renderEpochNs', 0) if pose else 0
+        entry = next((e for e in fresh if e['applyNs'] <= rendered_ns), fresh[0] if fresh else None)
+        applied = entry['pose'] if entry else None
+        reason = ('no_trace' if not entries else 'all_expired' if not fresh
+                  else pose_mismatch_reason(pose, applied, entry['applyNs']))
+        self._control_tag_reject = (metadata['frame_id'], {
+            'controlTagReject': reason,
+            'controlTagCameraMaxUlp': matrix_max_ulp(pose.get('cameraMatrix') if pose else None,
+                                                   applied.get('cameraMatrix') if applied else None),
+            'controlTagViewMaxUlp': matrix_max_ulp(pose.get('viewMatrix') if pose else None,
+                                                 applied.get('viewMatrix') if applied else None)})
 
     def update_control_trace(
         self,
@@ -2641,6 +2670,9 @@ class ViewportCapture:
             with self._lock:
                 self._latest_control_trace = None
                 self._latest_control_trace_expires_mono = 0.0
+                if self._latency_telemetry_enabled:
+                    self._applied_control_pose = None
+                    self._recent_control_traces.clear()
             return
 
         normalized: Dict[str, int] = {}
@@ -2666,6 +2698,9 @@ class ViewportCapture:
             with self._lock:
                 self._latest_control_trace = None
                 self._latest_control_trace_expires_mono = 0.0
+                if self._latency_telemetry_enabled:
+                    self._applied_control_pose = None
+                    self._recent_control_traces.clear()
             return
 
         with self._lock:
@@ -2675,6 +2710,11 @@ class ViewportCapture:
                                               else self._native_boundary.snapshot_camera_pose())
             self._latest_control_trace = normalized
             self._latest_control_trace_expires_mono = time.monotonic() + max(0.0, float(expires_after_s))
+            if self._latency_telemetry_enabled:
+                self._recent_control_traces.append({
+                    'trace': normalized, 'pose': self._applied_control_pose,
+                    'applyNs': normalized['controlVirtualCameraApplyEpochNs'],
+                    'expiresMono': self._latest_control_trace_expires_mono})
 
     def _control_trace_overlay(self) -> Dict[str, int]:
         now_mono = time.monotonic()

@@ -39,3 +39,42 @@ def pose_matches(rendered, applied, applied_ns):
             and positive_uint64(rendered.get('renderEpochNs')) >= applied_ns > 0
             and matrix_matches(rendered.get('cameraMatrix'), applied.get('cameraMatrix'))
             and matrix_matches(rendered.get('viewMatrix'), applied.get('viewMatrix')))
+
+
+def pose_mismatch_reason(rendered, applied, applied_ns):
+    """Explain the unchanged exact pose predicate (telemetry only)."""
+    if not rendered:
+        return 'no_rendered_pose'
+    if not applied:
+        return 'no_applied_pose'
+    identity = applied.get('identity')
+    if (not isinstance(identity, (list, tuple)) or len(identity) != 3
+            or not all(positive_uint64(v) for v in identity)
+            or tuple(rendered.get('identity', ())) != tuple(identity)):
+        return 'identity_mismatch'
+    if rendered.get('mode') != applied.get('mode'):
+        return 'mode_mismatch'
+    if not positive_uint64(rendered.get('renderEpochNs')) >= applied_ns > 0:
+        return 'render_before_apply'
+    if not matrix_matches(rendered.get('cameraMatrix'), applied.get('cameraMatrix')):
+        return 'camera_matrix_mismatch'
+    if not matrix_matches(rendered.get('viewMatrix'), applied.get('viewMatrix')):
+        return 'view_matrix_mismatch'
+    return None
+
+
+def matrix_max_ulp(rendered, applied):
+    """Maximum FP64 ULP distance; null when either matrix is unavailable."""
+    def ordered(value):
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError('nonfinite matrix')
+        bits = struct.unpack('>Q', struct.pack('>d', value))[0]
+        # Make +/-0 equal and preserve numeric ordering across the sign bit.
+        return (1 << 63) - (bits & ((1 << 63) - 1)) if bits >> 63 else (1 << 63) + bits
+    try:
+        if len(rendered) != 16 or len(applied) != 16:
+            return None
+        return max(abs(ordered(a) - ordered(b)) for a, b in zip(rendered, applied))
+    except (TypeError, ValueError, OverflowError, struct.error):
+        return None

@@ -87,7 +87,7 @@ def test_newer_control_never_labels_old_pixels():
     newer['cameraMatrix'][12] += 1
     capture._native_boundary.snapshot_camera_pose.return_value = newer
     capture.update_control_trace(dict(TRACE, controlEventId=43))
-    assert 'controlEventId' not in metadata(capture)
+    assert metadata(capture)['controlEventId'] == 42  # Never 43.
 
 
 def test_camera_view_identity_mode_and_render_time_all_must_match():
@@ -118,6 +118,7 @@ def test_reused_and_fallback_images_are_not_tagged():
 
 def test_control_of_a_camera_outside_the_rendered_view_is_not_tagged():
     capture = capture_with_trace()
+    capture.update_control_trace(None)
     capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
     assert 'controlEventId' not in metadata(capture)
 
@@ -128,6 +129,7 @@ def test_telemetry_off_preserves_activity_without_pose_work_and_disable_clears_i
     capture.update_control_trace(TRACE)
     assert capture._has_recent_control_trace()  # Existing stale-image recovery signal.
     assert 'controlEventId' not in metadata(capture)
+    assert not capture._recent_control_traces
     capture._native_boundary.snapshot_camera_pose.assert_not_called()
     capture._native_boundary.set_pose_telemetry_enabled.assert_not_called()
     capture = capture_with_trace()
@@ -271,3 +273,73 @@ def test_missing_applied_event_identity_clears_previous_tag():
     actions.set_latency_telemetry_enabled(True)
     actions._emit_control_trace_applied({'clientSendEpochNs': 101})
     assert 'controlEventId' not in metadata(capture)
+
+
+def test_recent_controls_select_newest_matching_apply_before_render():
+    capture = capture_with_trace()
+    newer = pose()
+    newer['cameraMatrix'][12] += 1
+    capture._native_boundary.snapshot_camera_pose.return_value = newer
+    capture.update_control_trace(dict(TRACE, controlEventId=43, controlVirtualCameraApplyEpochNs=500))
+    assert metadata(capture)['controlEventId'] == 42
+    capture._captured_pose['renderEpochNs'] = 600
+    assert metadata(capture)['controlEventId'] == 42
+    capture._captured_pose = dict(newer, renderEpochNs=600)
+    assert metadata(capture)['controlEventId'] == 43
+    # Consecutive identical poses: time still excludes the newer apply.
+    capture._native_boundary.snapshot_camera_pose.return_value = newer
+    capture.update_control_trace(dict(TRACE, controlEventId=44, controlVirtualCameraApplyEpochNs=700))
+    assert metadata(capture)['controlEventId'] == 43
+    capture._captured_pose['renderEpochNs'] = 800
+    assert metadata(capture)['controlEventId'] == 44
+
+
+def test_ring_expiry_bound_and_housekeeping():
+    capture = capture_with_trace()
+    for event in range(43, 53):
+        capture.update_control_trace(dict(TRACE, controlEventId=event))
+    assert len(capture._recent_control_traces) == 8
+    assert metadata(capture)['controlEventId'] == 52
+    with patch('stream.viewport_capture.time.monotonic', return_value=capture._latest_control_trace_expires_mono + 1):
+        assert 'controlEventId' not in metadata(capture)
+        assert capture._control_tag_reject[1]['controlTagReject'] == 'all_expired'
+    capture.update_control_trace(None)
+    assert not capture._recent_control_traces
+    capture.update_control_trace(TRACE)
+    capture.set_latency_telemetry_enabled(False)
+    assert not capture._recent_control_traces
+
+
+def test_reject_reasons_are_checkpoint_only_with_matrix_ulp_distances():
+    cases = [('cameraMatrix', [2.] * 16, 'camera_matrix_mismatch'),
+             ('viewMatrix', [2.] * 16, 'view_matrix_mismatch'),
+             ('identity', [1, 2, 4], 'identity_mismatch'),
+             ('mode', 'viewport', 'mode_mismatch'),
+             ('renderEpochNs', 302, 'render_before_apply'),
+             (None, None, 'no_rendered_pose')]
+    for field, value, reason in cases:
+        capture = capture_with_trace()
+        if field:
+            capture._captured_pose[field] = value
+        else:
+            capture._captured_pose = None
+        row = metadata(capture)
+        assert 'controlEventId' not in row
+        assert 'controlTagReject' not in row
+        capture._last_payload_metadata = row
+        capture._record_written_frame(SimpleNamespace(frame_id=7, metadata=row))
+        checkpoint = capture._host_frame_checkpoints[-1]
+        assert checkpoint['controlTagReject'] == reason
+        assert 'controlTagCameraMaxUlp' in checkpoint and 'controlTagViewMaxUlp' in checkpoint
+        if field == 'cameraMatrix':
+            assert checkpoint['controlTagCameraMaxUlp'] > 0
+    capture = capture_with_trace()
+    capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
+    # The earlier valid entry may still label its own pixels.
+    assert metadata(capture)['controlEventId'] == 42
+    capture.update_control_trace(None)
+    assert 'controlEventId' not in metadata(capture)
+    assert capture._control_tag_reject[1]['controlTagReject'] == 'no_trace'
+    capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
+    assert 'controlEventId' not in metadata(capture)
+    assert capture._control_tag_reject[1]['controlTagReject'] == 'no_applied_pose'
