@@ -435,6 +435,11 @@ def main(argv=None):
             OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
             OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
             OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
+        if args.preflight_moving:
+            # This fixed-resolution comparator fixture must not silently change
+            # dimensions when a local GUI capture exceeds the adaptive budget.
+            env['OMNISCIENT_C4D_AUTO_DOWNSCALE'] = '0'
+            report['preflight_auto_downscale'] = False
         if args.sandbox_root:
             env['C4D_LATENCY_SOCKET_CWD'] = str(ROOT)
         if 'OMNISCIENT_C4D_POST_DRAW_PUBLISH' in os.environ:

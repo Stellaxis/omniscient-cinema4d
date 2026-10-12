@@ -51,7 +51,8 @@ The retained SDK root is `/Users/raphael/SDKs/Maxon/Cinema4D/current`.
 `frameworks/cinema.framework/source/c4d_general.h:792` says
 “Stops all draw views thread.” Its DrawViews comment at lines 885–890 says
 “Must be called from the main thread.” and returns true on success.
-`frameworks/cinema.framework/source/ge_prepass.h:2898` declares:
+`frameworks/cinema.framework/source/ge_prepass.h:2884` explicitly describes
+`NO_THREAD` as “Synchronous call.” Line 2898 declares:
 
 ```cpp
 PRIVATE_NO_WAIT_GL_FINISHED = (1 << 3), ///< @markPrivate
@@ -69,7 +70,103 @@ and even an assertion-free smoke does not establish safety for every renderer.
 
 ## Build 34 results
 
-Build/audit/test/smoke evidence and SHA-256 identities will be recorded below.
+The final sealed archive uses clean source commit
+`0181523e1b6af9c798d02c2884b162c43d1a5b62`; the native-source and all 29 packaged
+Python file hashes match this worktree. Its manifest covers 50 files. Native
+rebuild reports `BUILD SUCCEEDED`; archive audit and arm64/dependency/signature
+checks pass. Helper bytes still match frozen Blender 3.0.28 exactly. The later
+moving-smoke worker changes are external fixture tooling copied into each run,
+not packaged plugin changes.
+
+Final full suite: **365 passed, 1 skipped in 62.29 s**. The skip remains the existing
+sibling-helper broker test. Interpreter: `/Users/raphael/miniforge3/bin/python3`
+(Python 3.12.8, pytest 8.4.1). Exact commands/results are also retained in
+`output/performance-release-34/checks.json`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `4ce4751f8577c5b748ff03f6532647a6f006aeb880f0e1f0a667946d707cd134` |
+| Packaged native bridge | `57c442fd151cba9d60a850ac395faa987c6f606fe41c258e2f1600af3b13808c` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+| Native source digest | `3d2e12e83010f915861671aede2d3e1acc4cd9ed73c5745fad3f0470831d355f` |
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-34/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-34 --candidate-build 34
+PYTHONDONTWRITEBYTECODE=1 python3 package.py --audit output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+PYTHONDONTWRITEBYTECODE=1 python3 output/performance-release-34/verify_build.py
+git diff --check
+```
+
+The moving smoke explicitly issues an extra **unarmed** native request after
+its real frame and executes C4D’s expression preparation/synchronous draw. That
+exercises the original Execute tenth-skip comparator on a genuine pending
+request. The extra probes are not published as stream frames and must be
+excluded when interpreting the moving run’s hit ratio. The moving fixture alone
+sets `OMNISCIENT_C4D_AUTO_DOWNSCALE=0` in its disposable child environment to keep
+the requested 1280×720 image; the production adaptive default is unchanged. It
+snapshots each actual written metadata row before expression/document events can
+invalidate the cached diagnostic row.
+
+Earlier attempts remain local evidence: the first sealed candidate at `688d44d`
+passed flag OFF but safely refused all 31 flag-ON captures (completed auxiliary
+passes were being treated as generation races). `0181523` corrects that accounting
+while preserving pending callback rejection; the final stationary flag-ON run
+has 30/30 hits, age p50 0.5–0.6 ms, and zero assertions. Moving attempt 01 exercised
+14 equal comparisons before a not-ready extra probe caused a fixture error;
+attempt 02 continued counting these probes but failed the requested 720p profile
+because production auto-downscale reduced dimensions. Zero mismatches/assertions
+in either attempt do not make those failed fixtures passing evidence. Their
+summaries and captured states remain under the named output directory.
+
+| Final run | Result | Post-draw evidence | Assertions / cleanup |
+| --- | --- | --- | --- |
+| `smoke-off-02` | passed | exact native 1280×720 frame; no post-draw counters probed | 0 / clean |
+| `smoke-on-02` | passed | 30 attempts / 30 hits; p50 0.5–0.6 ms; no comparisons | 0 / clean |
+| `smoke-moving-03` | passed | 30 camera moves; 29 frame hits, 1 draw-expiry fallback; 30 extra unarmed probes; 5 equal comparisons / 0 mismatches; p50 1.3–1.4 ms | 0 / clean |
+
+Moving native readback totals 1,366.549212 ms over 29 hits (mean **47.122 ms**);
+stationary totals 446.559958 ms over 30 hits (mean **14.885 ms**). The age histogram
+measures capture start minus recorded normal draw epoch, not read completion or
+phone presentation. These explicit GUI commands are not a video-clock test; the
+moving read cost does not demonstrate sustained 30 fresh fps. The extra redraw,
+GPU/read costs, throttling and fallbacks need full physical-phone measurement.
+
+All final launches use the exact sealed ZIP, disposable preferences under
+`output/s34/`, one matching loaded native image, and only owned-process cleanup.
+Computer Use observed the disposable C4D scene. No physical phone run was performed. The
+default stays OFF; pending physical acceptance remains the full checklist in the
+historical section: matched controls/first response and tags, >=29.9 distinct
+fresh frames/s, source-4 p50 <5 ms, draw/capture budgets and <=66.7 ms publish
+gaps, recording keys/ten-minute playback, Viewport mode, mouse orbit, 10 Hz
+updates, stalls/recovery and clean shutdown with zero assertions/mismatches.
+
+Exact final flag-OFF, flag-ON and moving commands:
+
+```sh
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-34/smoke-off-02 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-34/smoke-on-02 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --preflight-moving --output-dir output/performance-release-34/smoke-moving-03 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+```
+
+Changed files for build 34:
+
+- Capture/attribution: `Omniscient/lib/stream/c4d_actions.py`,
+  `Omniscient/lib/stream/viewport_capture.py`,
+  `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`.
+- Requested regressions: `test/native_post_draw_regressions.cpp`,
+  `test/test_stream_post_draw_gate.py`, `test/test_stream_control_trace.py`;
+  existing fixtures adjusted in `test/test_stream_protocol.py` and
+  `test/test_c4d_frame_latency_runner.py`.
+- Isolated smoke tooling: `scripts/latency/c4d_latency_worker.py`,
+  `scripts/latency/run_c4d_frame_latency.py`.
+- This report, plus build/check/smoke evidence, hashes, reproducible verification
+  script and retained xcconfig under `output/performance-release-34/`.
+
+Commits: `688d44d` implements the review fixes and native/Python regressions;
+`0181523` admits completed auxiliary passes within the owned synchronous draw.
+The final commit seals build-34 evidence and fixed-resolution moving-smoke tooling. No merge, push or installed-plugin
+changes were performed.
 
 ---
 

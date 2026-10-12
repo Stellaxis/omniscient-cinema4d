@@ -34,6 +34,8 @@ class LatencyWorker(AcceptanceWorker):
         self.preflight_capture_ok = False
         self.preflight_capture_error = ''
         self.preflight_motion_steps = 0
+        self.preflight_frame_metadata = {}
+        self.preflight_probe_failures = 0
         self.record_insert_frames = []
         self.bench_observers_installed = False
         self.bench_cycle = 0
@@ -188,6 +190,21 @@ class LatencyWorker(AcceptanceWorker):
                     capture.arm_post_draw_publish()
             self.preflight_capture_ok = bool(capture.capture_tick(force=True))
             self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
+            # Keep the actual just-written row before expression preparation
+            # can invalidate the publication cache via document events.
+            self.preflight_frame_metadata = dict(capture._last_payload_metadata or {})
+            if command.get('moving') and self.preflight_capture_ok:
+                # GUI-only comparator probe: create a real pending request for
+                # the just-published draw, then run the normal pre-draw producer.
+                # Never publish the extra probe as a phone/stream frame.
+                cfg = self.runtime.session.config
+                if capture._native_boundary.capture_rgba(cfg.width, cfg.height,
+                        flags=capture._native_capture_flags) is None:
+                    self.preflight_probe_failures += 1
+                else:
+                    self.doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
+                    self.runtime.actions._sync_draw_views(c4d, animate=True)
+
         else:
             super().execute(command)
         if command.get('action') == 'start':
@@ -209,7 +226,7 @@ class LatencyWorker(AcceptanceWorker):
         native = capture._native_boundary
         if not getattr(native, '_capture_pose_fn', None):
             raise RuntimeError('Package lacks exact rendered-pose latency ABI; build candidate 30 first')
-        metadata = getattr(capture, '_last_payload_metadata', None) or {}
+        metadata = getattr(capture, '_last_payload_metadata', None) or self.preflight_frame_metadata
         cfg = self.runtime.session.config
         focal_length = None
         if self.doc is not None:
@@ -234,6 +251,7 @@ class LatencyWorker(AcceptanceWorker):
         result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
             preflight_motion_steps=self.preflight_motion_steps,
+            preflight_probe_failures=self.preflight_probe_failures,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,
             source_frames=capture.stats.frames_written, active_capture_backend=capture._last_color_source,
             capture_profile={'scene_capture_mode': result.get('capture_mode'),

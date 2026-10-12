@@ -74,7 +74,7 @@ def test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path(tmp_pat
             instance.release_observer_installed = True
             draw, capture = Mock(), Mock(return_value=True)
             instance.runtime = SimpleNamespace(actions=SimpleNamespace(_sync_draw_views=draw),
-                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture)))
+                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture, _last_payload_metadata={})))
             instance.execute({'action': 'preflight_draw'})
             draw.assert_called_once()
             capture.assert_not_called()
