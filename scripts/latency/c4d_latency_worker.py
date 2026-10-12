@@ -33,6 +33,7 @@ class LatencyWorker(AcceptanceWorker):
         self.release_observer_installed = False
         self.preflight_capture_ok = False
         self.preflight_capture_error = ''
+        self.preflight_motion_steps = 0
         self.record_insert_frames = []
         self.bench_observers_installed = False
         self.bench_cycle = 0
@@ -175,6 +176,12 @@ class LatencyWorker(AcceptanceWorker):
             # This explicit GUI-only command checks one real native/ring frame;
             # it neither fakes a connection nor drains production actions.
             capture = self.runtime.session.viewport_capture
+            if command.get('moving'):
+                self.preflight_motion_steps += 1
+                matrix = c4d.Matrix(self.baseline)
+                matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
+                self.cam.SetMg(matrix)
+                self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
             if os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1':
                 c4d.documents.SetActiveDocument(self.doc)
                 if self.runtime.actions._sync_draw_views(c4d):
@@ -226,6 +233,7 @@ class LatencyWorker(AcceptanceWorker):
         result['record_insert_frames'] = list(self.record_insert_frames)
         result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
+            preflight_motion_steps=self.preflight_motion_steps,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,
             source_frames=capture.stats.frames_written, active_capture_backend=capture._last_color_source,
             capture_profile={'scene_capture_mode': result.get('capture_mode'),

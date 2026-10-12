@@ -318,7 +318,7 @@ class RedrawClockTests(unittest.TestCase):
         actions._redraw_hz_override = 10
         actions._min_redraw_interval_s = .1
         redraw = Mock()
-        with patch('stream.c4d_actions.c4d', SimpleNamespace(EventAdd=redraw)), \
+        with patch('stream.c4d_actions.c4d', SimpleNamespace(EventAdd=redraw, DrawViews=Mock(return_value=True))), \
                 patch('stream.c4d_actions.time.monotonic', side_effect=[100,100.03,100.11]):
             actions.request_redraw()
             self.assertTrue(actions.flush_redraw(capture_due=True))

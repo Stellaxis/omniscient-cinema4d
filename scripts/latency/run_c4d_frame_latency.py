@@ -71,6 +71,7 @@ def parse_args(argv=None):
     parser.add_argument('--device-name', default='iPhone 13')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--preflight-only', action='store_true')
+    parser.add_argument('--preflight-moving', action='store_true', help='Move the isolated camera and require byte-compare samples')
     parser.add_argument('--sandbox-root', type=Path, help='Keep disposable C4D prefs inside this directory')
     parser.add_argument('--scenario', choices=('replay', 'recording-context'), default='replay')
     parser.add_argument('--phone-bench-probe', action='store_true')
@@ -84,6 +85,8 @@ def parse_args(argv=None):
         parser.error('Use 1–10 replay loops')
     if not 1 <= args.bench_trials <= 1000:
         parser.error('Use 1–1000 input trials')
+    if args.preflight_moving and not args.preflight_only:
+        parser.error('Moving GUI smoke requires --preflight-only')
     if not args.preflight_only and not all((args.receiver, args.fixture, args.reuse_phone_trace)):
         parser.error('Physical bench needs receiver, fixture and the exact retained phone trace')
     if args.bench_record_seconds and (not args.phone_bench_probe or args.bench_record_seconds != 120):
@@ -468,24 +471,30 @@ def main(argv=None):
             # Flag-off retains separate guarded ticks; flag-on draws/arms/reads
             # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + (120 if args.preflight_moving else 30)
             post_draw = env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
             successes = 0
             while time.monotonic() < deadline:
-                command = suite.host('preflight_capture')
+                command = suite.host('preflight_capture', moving=args.preflight_moving)
                 state, _ = suite.wait('preflight_capture_ack', lambda c, p:
                     c.get('command_id', 0) >= command, timeout=10, require_phone=False)
                 report['preflight_capture_attempts'].append({'ok': state.get('preflight_capture_ok'),
                     'error': state.get('preflight_capture_error'), 'native': state.get('native')})
                 if state.get('preflight_capture_ok') and profile_applied(state, args.capture_mode):
                     successes += 1
-                    if successes >= (30 if post_draw else 1):
+                    samples = state.get('native', {}).get('perf_counters', {}).get('post_draw_verify_equal', 0)
+                    if successes >= (30 if post_draw else 1) and (not args.preflight_moving or samples >= 3):
                         report['checks'].append({'name': 'requested_capture_profile_applied', 'status': 'passed'})
                         break
             else:
                 raise RuntimeError('GUI capture profile not ready: ' + str(report['preflight_capture_attempts'][-1]))
             counters = state.get('native', {}).get('perf_counters', {})
             report['preflight_native_counters'] = counters
+            report['preflight_motion_steps'] = state.get('preflight_motion_steps', 0)
+            if args.preflight_moving:
+                report['checks'].append({'name': 'moving_camera_and_byte_compare_exercised',
+                    'status': 'passed' if state.get('preflight_motion_steps', 0) >= 30
+                        and counters.get('post_draw_verify_equal', 0) >= 3 else 'failed'})
             if post_draw:
                 hits = counters.get('post_draw_hits', 0)
                 report['checks'].append({'name': 'post_draw_hits_positive',

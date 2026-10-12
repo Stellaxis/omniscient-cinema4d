@@ -86,8 +86,8 @@ def test_newer_control_never_labels_old_pixels():
     newer = pose()
     newer['cameraMatrix'][12] += 1
     capture._native_boundary.snapshot_camera_pose.return_value = newer
-    capture.update_control_trace(dict(TRACE, controlEventId=43))
-    assert metadata(capture)['controlEventId'] == 42  # Never 43.
+    capture.update_control_trace(dict(TRACE, controlEventId=43, controlVirtualCameraApplyEpochNs=500))
+    assert metadata(capture)['controlEventId'] == 42  # Draw=404, before B=500.
 
 
 def test_camera_view_identity_mode_and_render_time_all_must_match():
@@ -276,15 +276,16 @@ def test_missing_applied_event_identity_clears_previous_tag():
     assert 'controlEventId' not in metadata(capture)
 
 
-def test_recent_controls_select_newest_matching_apply_before_render():
+def test_recent_controls_select_newest_apply_before_draw_without_pose_fallback():
     capture = capture_with_trace()
     newer = pose()
     newer['cameraMatrix'][12] += 1
     capture._native_boundary.snapshot_camera_pose.return_value = newer
     capture.update_control_trace(dict(TRACE, controlEventId=43, controlVirtualCameraApplyEpochNs=500))
     assert metadata(capture)['controlEventId'] == 42
+    # Review reproduction: A=303, B=500, new PA draw=600 must not tag A.
     capture._captured_pose['renderEpochNs'] = 600
-    assert metadata(capture)['controlEventId'] == 42
+    assert 'controlEventId' not in metadata(capture)
     capture._captured_pose = dict(newer, renderEpochNs=600)
     assert metadata(capture)['controlEventId'] == 43
     # Consecutive identical poses: time still excludes the newer apply.
@@ -336,8 +337,8 @@ def test_reject_reasons_are_checkpoint_only_with_matrix_ulp_distances():
             assert checkpoint['controlTagCameraMaxUlp'] > 0
     capture = capture_with_trace()
     capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
-    # The earlier valid entry may still label its own pixels.
-    assert metadata(capture)['controlEventId'] == 42
+    # A newer apply with no rendered camera must not resurrect an old ID.
+    assert 'controlEventId' not in metadata(capture)
     capture.update_control_trace(None)
     assert 'controlEventId' not in metadata(capture)
     assert capture._control_tag_reject[1]['controlTagReject'] == 'no_trace'
@@ -370,3 +371,13 @@ def test_native_source_four_and_optional_arm_are_flag_gated():
     boundary._arm_post_draw_fn.assert_called_once_with()
     boundary._arm_post_draw_fn = None  # Old native modules remain supported.
     assert not boundary.arm_post_draw_publish()
+
+
+def test_capture_due_failed_draw_is_not_reported_as_completed():
+    actions = C4DActions()
+    actions._eventadd_redraw_enabled = True
+    actions.request_redraw(document_changed=False)
+    fake = SimpleNamespace(DrawViews=Mock(return_value=False), EventAdd=Mock())
+    with patch('stream.c4d_actions.c4d', fake):
+        assert not actions.flush_redraw(capture_due=True)
+    fake.DrawViews.assert_called_once()

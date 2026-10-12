@@ -2648,16 +2648,18 @@ class ViewportCapture:
         with self._lock:
             entries = list(reversed(self._recent_control_traces))
         fresh = [entry for entry in entries if now <= entry['expiresMono']]
-        for entry in fresh:
-            if pose_matches(pose, entry['pose'], entry['applyNs']):
-                metadata.update(entry['trace'])
-                return
-        # Diagnose the newest eligible apply, not a newer control which could
-        # never label these pixels. Rejections travel only in checkpoint rows.
+        # The draw-time epoch belongs to the pixels (including draw N-1 cache
+        # copies). Select its newest preceding apply BEFORE checking pose or
+        # expiry: neither a mismatch nor expiry may resurrect an older control.
         rendered_ns = pose.get('renderEpochNs', 0) if pose else 0
-        entry = next((e for e in fresh if e['applyNs'] <= rendered_ns), fresh[0] if fresh else None)
+        entry = next((e for e in entries if e['applyNs'] <= rendered_ns), None)
+        if entry and now <= entry['expiresMono'] and pose_matches(pose, entry['pose'], entry['applyNs']):
+            metadata.update(entry['trace'])
+            return
+        # Diagnose the eligible apply, or the newest when the draw predates all.
+        entry = entry or (entries[0] if entries else None)
         applied = entry['pose'] if entry else None
-        reason = ('no_trace' if not entries else 'all_expired' if not fresh
+        reason = ('no_trace' if not entries else 'all_expired' if not fresh or (entry and now > entry['expiresMono'])
                   else pose_mismatch_reason(pose, applied, entry['applyNs']))
         self._control_tag_reject = (metadata['frame_id'], {
             'controlTagReject': reason,

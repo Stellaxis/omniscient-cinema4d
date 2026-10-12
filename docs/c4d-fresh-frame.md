@@ -1,4 +1,78 @@
-# C4D fresh-frame candidate 33
+# C4D fresh-frame candidate 34 — review fixes
+
+Build 34 supersedes the build-33 behavior described in the historical section
+below. Post-draw publication remains OFF unless the environment value is exactly
+`1`. The flag-OFF native capture bodies keep their old read/caching behavior;
+control attribution telemetry changes independently.
+
+## Review decisions and regression evidence
+
+1. Execute verification sampling now follows pending-request, dimensions,
+   suspension and idle checks, and rechecks request/suspension immediately before
+   reading. The reviewer’s suspended tenth-skip sequence performs no read.
+2. An eligible arm now authorizes an additional native synchronous redraw of the
+   selected BaseDraw. `TryPostDrawPublish` owns that `DrawViews` return and the
+   immediate read within one main-thread call, without an event-loop turn.
+   `StopDrawViewsThread` runs outside admission before drawing and again after
+   success. The flags are `NO_THREAD | NO_ANIMATION | ONLY_BASEDRAW`; `PRIVATE_NO_WAIT_GL_FINISHED` is omitted. `VIEWDRAWING` is
+   checked immediately before readback. This conservative extra draw has a
+   performance cost which requires phone measurement before default enablement.
+3. Callback entered/exited counters are compared under admission, along with
+   the generation of the normal draw. An Execute announced but awaiting admission
+   cannot disappear into the capture baseline. Reset invalidations advance both
+   counters. Entry during readback invalidates the candidate.
+4. Execute skipping validates cache document, resolved view, dimensions, flags,
+   byte count and draw serial against the pending request.
+5. Tags select the newest apply preceding the pixel’s recorded DRAW_PASS epoch
+   before testing pose or expiry. A newer mismatched/expired apply blocks older
+   entries. A=303 / B=500 / PA draw=600 stays untagged; draw=404 retains A.
+6. Only successful normal DRAW_PASS callbacks update post-draw completion state.
+   Highlight and AFTER_CLEAR callbacks invalidate admission through generation
+   accounting but cannot refresh its serial, view, main-thread flag or timestamp.
+7. `flush_redraw(capture_due=True)` returns the actual synchronous-draw result,
+   so a failed draw cannot cause runtime to arm an older completed draw.
+
+Sample mismatches invalidate the post-draw marker, resume the old Execute
+producer, and latch a refusal for that capture. Refused gates, failed/unchanged
+synchronous draws, unexpected generations, read failure/black and comparison
+anomalies all count and fall through to the old native capture path. Candidate
+bytes are never published before final validation.
+
+The six native regressions execute the production function bodies against a
+fake host. All six abort against `55f5541` at their intended assertions (see
+`output/performance-release-34/native-regressions-before.log`). Python regressions
+also fail before the fix for recurring-pose attribution and DrawViews=False.
+These are scheduling/behavior checks, not evidence of renderer safety.
+
+## Local SDK evidence and unresolved contract
+
+The retained SDK root is `/Users/raphael/SDKs/Maxon/Cinema4D/current`.
+`frameworks/cinema.framework/source/c4d_general.h:792` says
+“Stops all draw views thread.” Its DrawViews comment at lines 885–890 says
+“Must be called from the main thread.” and returns true on success.
+`frameworks/cinema.framework/source/ge_prepass.h:2898` declares:
+
+```cpp
+PRIVATE_NO_WAIT_GL_FINISHED = (1 << 3), ///< @markPrivate
+```
+
+This proves the flag’s identity and our omission of it, but **does not prove a
+Metal GPU-completion contract**. No explicit wait/completion guarantee is present
+in the retained headers. The requested header text proving those semantics is
+therefore unavailable; inference from the flag name must not be represented as
+proof. Next best evidence is same-call synchronous drawing, stopping draw workers,
+final host-state checks, moving byte comparisons, and isolated assertion scans.
+There is no documented renderer-wide exclusion lease: an internal renderer stage
+could precede our hook’s admission. Live scene/phone stress remains necessary,
+and even an assertion-free smoke does not establish safety for every renderer.
+
+## Build 34 results
+
+Build/audit/test/smoke evidence and SHA-256 identities will be recorded below.
+
+---
+
+# Historical candidate 33
 
 Workstream 3, based on `4bf03e8`, isolated branch `c4d-fresh-frame`.
 The installed build 20, user preferences/scenes, iOS checkout and other worktrees
