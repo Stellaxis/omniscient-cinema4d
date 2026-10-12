@@ -93,6 +93,10 @@ class LatencyWorker(AcceptanceWorker):
         self.doc.InsertObject(floor)
 
     def execute(self, command):
+        # C4D module loading changes cwd after Popen. Keep the explicitly
+        # requested in-worktree sandbox's short relative Unix socket local.
+        if command.get('action') == 'start' and os.environ.get('C4D_LATENCY_SOCKET_CWD'):
+            os.chdir(os.environ['C4D_LATENCY_SOCKET_CWD'])
         if os.environ.get('OMNI_BENCH_ISOLATED_ROOT'):
             if self.bench_faults is None:
                 from bench_fault_worker import FaultWorker
@@ -182,9 +186,18 @@ class LatencyWorker(AcceptanceWorker):
         if command.get('action') == 'start':
             self.runtime._apply_stream_config({'width': 1280, 'height': 720, 'fps': 30,
                 'depth_enabled': False, 'latency_telemetry_enabled': True})
+            # start_stream clears queued actions. Route the fixture profile
+            # after startup so the production SDK handler can apply it.
+            self.runtime.router.route({'type': 'render_mode', 'mode': 'solid'})
+            self.runtime.router.route({'type': 'viewport_mode',
+                                       'mode': os.environ['C4D_LATENCY_CAPTURE_MODE']})
 
     def observe(self):
         result = super().observe()
+        result['worker_cwd'] = os.getcwd()
+        result['helper_socket_path'] = self.runtime.helper_process.config.socket_path
+        result['helper_pid'] = self.runtime.helper_process.pid
+        result['helper_process_rc'] = self.runtime.helper_process.poll()
         capture = self.runtime.session.viewport_capture
         native = capture._native_boundary
         if not getattr(native, '_capture_pose_fn', None):

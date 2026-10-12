@@ -432,6 +432,8 @@ def main(argv=None):
             OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
             OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
             OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
+        if args.sandbox_root:
+            env['C4D_LATENCY_SOCKET_CWD'] = str(ROOT)
         if 'OMNISCIENT_C4D_POST_DRAW_PUBLISH' in os.environ:
             env['OMNISCIENT_C4D_POST_DRAW_PUBLISH'] = os.environ['OMNISCIENT_C4D_POST_DRAW_PUBLISH']
         if 'OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS' in os.environ:

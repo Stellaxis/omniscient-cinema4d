@@ -121,4 +121,69 @@ Retained logs: `tests-final.log`, `package.log`, `native-build.log`, `audit.log`
 failed toolchain attempts are retained separately. `checks.json` records exact
 check commands/results; `build-evidence.json` and `SHA256SUMS` record identities.
 
-Local smoke evidence follows when the owned GUI attempts finish.
+## Local GUI smoke (deliverable D)
+
+The exact sealed ZIP passes both final C4D 2026.4 preflights on this host. Each
+launch uses only built-in modules plus the disposable packaged plugin/worker,
+with preferences under `output/s33/`. Computer Use confirmed the launched C4D
+GUI; licensing completed without a repair/sign-in. The runner terminates only
+its own session/process group; final cleanup errors are empty.
+
+| Run | Result | Native evidence | Metal assertions | Cleanup |
+| --- | --- | --- | --- | --- |
+| `smoke-off-04` | passed | exact single loaded module; native 1280x720 capture; no post-draw symbols/counters probed | 0 | clean |
+| `smoke-on-01` | passed | 30 attempts / 30 hits; all skip reasons 0; source-4 age p50 bin **0.7–0.8 ms** | 0 | clean |
+
+Flag-on readback total is **597.498 ms**, mean **19.917 ms** over 30 hits.
+Native capture-minus-render total is 25.266 ms (mean 0.842 ms). Those times
+measure a stationary GUI smoke, not action-to-phone latency or sustained
+30-fresh-fps performance. Three redundant Execute reads were skipped. There
+were **zero sampled comparisons**, so zero verify mismatches does **not**
+validate the byte-compare path. The phone/moving-scene run must exercise it.
+The age median is histogram-quantized; no more precise p50 is claimed.
+
+Earlier failures are preserved: `smoke-off-01` and `smoke-off-02` loaded the
+correct plugin but failed helper readiness; the second helper log establishes
+`Failed to bind Unix control socket / No such file or directory`. C4D had
+changed cwd to its volumes module directory after the runner's Popen.
+The custom-sandbox worker now resets cwd to this repository immediately before
+helper start and records cwd/socket/pid/process status for diagnosis.
+`smoke-off-03` then captured native frames but failed the existing Solid profile
+check: `start_stream` clears queued actions, including the initial fixture
+request. The worker now routes Solid/capture mode after startup through the
+production SDK handler. It does not drain production actions from its timer.
+The ZIP/native bytes are unchanged throughout these tooling fixes and retries.
+
+Exact final commands:
+
+```sh
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-04 --sandbox-root output/s33 --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-on-01 --sandbox-root output/s33 --host-ip 127.0.0.1
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+```
+
+Both smoke commands exit 0. After the final tooling changes the complete suite
+again passes: **358 passed, 1 skipped in 54.75 s**. `git diff --check` passes.
+`smoke-evidence.json` records every attempt, command, result, counter and
+limitation; full summaries/logs remain in each attempt directory.
+
+No phone was connected for these runs. The default remains 0. Runtime camera
+motion, threaded mouse orbit, GPU completion, sampled byte equality, controls
+and recording/playback correspondence, 30 fresh fps, stalls and recovery on
+real scenes remain physical acceptance requirements. Public SDK quiescence and
+callback-generation validation are implemented; a renderer-wide atomic lock
+and GPU fence are not documented by these SDK headers, so general Metal safety
+is not claimed from this stationary smoke.
+
+## Changed files
+
+- Tagging: `Omniscient/lib/stream/control_trace.py`, `Omniscient/lib/stream/viewport_capture.py`, `test/test_stream_control_trace.py`.
+- Native publication and binding: `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`, `native/c4d_bridge/include/omniscient_native_bridge.h`, `native/c4d_bridge/include/post_draw_gate.h`, `Omniscient/lib/stream/native_boundary.py`, `Omniscient/lib/stream/runtime.py`.
+- Gate checks: `test/native_post_draw_gate.cpp`, `test/test_stream_post_draw_gate.py`.
+- Latency tooling: `scripts/latency/run_c4d_frame_latency.py`, `scripts/latency/c4d_latency_worker.py`, `test/test_c4d_frame_latency_runner.py`.
+- Documentation: `README.md`, this report.
+- Committed build evidence: `output/performance-release-33/SHA256SUMS`, `build-evidence.json`, `checks.json`, `smoke-evidence.json`, `xcode27-sdk2026.xcconfig` (all under that output directory).
+
+The ZIP and full logs remain local build artifacts in the named output
+directory. Four commits implement A, B, C and D respectively; no merge or push
+is performed. The frozen helper/source staging is local to this worktree.

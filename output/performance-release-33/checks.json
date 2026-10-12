@@ -52,5 +52,35 @@
     "command": "Python source_digest comparison plus ZIP lib/ file hashes against worktree source",
     "result": "passed",
     "log": "build-evidence.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-01 --sandbox-root output/s33 --host-ip 127.0.0.1",
+    "result": "failed: C4D worker observations became stale; inspect c4d.log for a host crash",
+    "log": "smoke-off-01/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-02 --sandbox-root output/s33 --host-ip 127.0.0.1",
+    "result": "failed: C4D worker: Helper did not become ready",
+    "log": "smoke-off-02/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-03 --sandbox-root output/s33 --host-ip 127.0.0.1",
+    "result": "failed: GUI capture profile not ready: {'ok': True, 'error': '', 'native': {'enabled': True, 'loaded_path': '/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-fresh-frame/output/s33/c4d-7iix4uq2/prefs/plugins/Omniscient/native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge.xlib', 'available': True, 'last_error': None, 'last_capture_rc': 0, 'plugin_registered': True, 'plugin_registered_any_type': True, 'c4d_version': 2026400, 'native_api_version': 2026100, 'startup_write_path': '/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-fresh-frame/output/s33/c4d-7iix4uq2/prefs', 'prefs_plugins_dir': '/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-fresh-frame/output/s33/c4d-7iix4uq2/prefs/plugins', 'bridge_in_prefs_plugins': False, 'bound_from_process_image': False, 'bound_from_loaded_module': True, 'loaded_bridge_images': ['/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-fresh-frame/output/s33/c4d-7iix4uq2/prefs/plugins/Omniscient/native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge.xlib'], 'lifecycle_state': 127, 'lifecycle_flags': ['init_sys', 'plugin_start', 'command_registered', 'ready_flag', 'mainthread_nodraw', 'active_document', 'active_basedraw'], 'perf_counters': {'cache_copy_attempts': 143, 'cache_copy_hits': 143, 'cache_copy_misses': 0, 'cache_copy_bytes': 527155200, 'cache_copy_ns_total': 17856701, 'cache_presence_checks': 147, 'cache_presence_hits': 143, 'cache_publish_updates': 1, 'cache_publish_bytes': 3686400, 'cache_mutex_lock_acquires': 291, 'cache_mutex_wait_ns_total': 17331, 'cache_mutex_hold_ns_total': 17897432}}}",
+    "log": "smoke-off-03/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-04 --sandbox-root output/s33 --host-ip 127.0.0.1",
+    "result": "passed",
+    "log": "smoke-off-04/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-on-01 --sandbox-root output/s33 --host-ip 127.0.0.1",
+    "result": "passed",
+    "log": "smoke-on-01/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/",
+    "result": "358 passed, 1 skipped in 54.75s",
+    "log": "tests-final-tooling.log"
   }
 ]
