@@ -194,7 +194,9 @@ class LatencyWorker(AcceptanceWorker):
             if camera is not None:
                 focal_length = float(camera[c4d.CAMERAOBJECT_APERTURE]) / (
                     2 * math.tan(float(camera[c4d.CAMERAOBJECT_FOV]) / 2))
-        keys, transforms = self.runtime.actions._camera_keyframes(self.cam, self.doc.GetFps())
+        # Observation runs before the first start creates the acceptance scene.
+        transforms = (self.runtime.actions._camera_keyframes(self.cam, self.doc.GetFps())[1]
+                      if self.doc is not None and self.cam is not None else {})
         result['bench_cycle'] = self.bench_cycle
         result['bench_scene'] = self.bench_scene
         if self.bench_faults:
