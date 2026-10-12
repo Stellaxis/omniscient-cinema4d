@@ -196,6 +196,16 @@ class LatencyWorker(AcceptanceWorker):
                 runtime_draws[0] += 1
                 return original_draw(*args, **kwargs)
             actions._sync_draw_views = counted_draw
+            api_times = []
+            original_api = getattr(native, '_capture_presentation_fn', None)
+            def timed_api(*args):
+                api_start = time.perf_counter_ns()
+                try:
+                    return original_api(*args)
+                finally:
+                    api_times.append(time.perf_counter_ns() - api_start)
+            if callable(original_api):
+                native._capture_presentation_fn = timed_api
             started = time.perf_counter_ns()
             try:
                 if post_draw:
@@ -207,6 +217,8 @@ class LatencyWorker(AcceptanceWorker):
                 if post_draw:
                     capture.finish_capture_due_draw()
                 actions._sync_draw_views = original_draw
+                if callable(original_api):
+                    native._capture_presentation_fn = original_api
             with native._lock:
                 after = native._read_perf_counters_locked() or {}
             def delta(key):
@@ -216,6 +228,7 @@ class LatencyWorker(AcceptanceWorker):
                 read_ns=delta('post_draw_read_ns_total') if post_draw else None,
                 draw_ns=delta('post_draw_draw_ns_total') if post_draw else None,
                 hits=delta('post_draw_hits'), fallback_after_draw=delta('post_draw_fallback_after_draw'),
+                native_capture_api_ns=sum(api_times) if api_times else None,
                 capture_tick_ns=time.perf_counter_ns() - started,
                 source=native.last_capture_source)
             self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())

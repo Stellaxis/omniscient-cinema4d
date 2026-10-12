@@ -1,3 +1,178 @@
+# C4D fresh-frame candidate 35 — one synchronous draw per capture tick
+
+Workstream 3c on `c4d-fresh-frame`, based on `c980046`. The scheduling change is
+complete; the requested moving read-plus-draw performance target is **not met**.
+Post-draw publication remains OFF unless the environment value is exactly `1`.
+No physical-phone run, merge, push, or installed-plugin update was performed.
+
+The clean packaged implementation commit is
+`27683b8fb3884d52f3ebe82712f0385e32a8d21d`. The following evidence commit also
+retains two external smoke-fixture improvements: a 120-second stationary sample
+allowance and a timer around the OFF native capture ABI. Those fixture scripts
+are copied into disposable runs and are not packaged plugin changes.
+
+## Draw ownership and refusal handling
+
+`flush_redraw(capture_due=True)` keeps its document notifications and ten-Hz
+notification policy. After that preparation it offers the optional
+`ArmCaptureDueDraw(1)` handoff. Only acceptance skips the runtime synchronous
+draw. An unavailable/old native module, suspended capture, offscreen capture,
+or refused arm retains the runtime redraw and old capture path.
+
+The new pre-draw admission checks the current view, readiness, thread, drawing
+state, request/arm age and draw/Execute serials. It does not require a recent
+previous completed draw: this ticket owns a new draw. After drawing, the existing
+completed-normal-pass gate, including its eight-ms age limit, still applies.
+
+`TryPostDrawPublish` owns exactly one `DrawViews` with
+`NO_THREAD | NO_ANIMATION | ONLY_BASEDRAW`, omitting
+`PRIVATE_NO_WAIT_GL_FINISHED`. Both `StopDrawViewsThread` calls remain outside
+admission. Entered/exited accounting, completed auxiliary-pass allowance,
+normal-pass provenance, immediate `VIEWDRAWING` check, scratch-buffer read and
+final generation validation remain intact. All six build-34 review regressions
+still pass. The control-tag ring and matrix policy are unchanged.
+
+A refusal before any `DrawViews` returns the additive `DRAW_REQUIRED` status.
+Python completes the runtime draw and retries unarmed through the old native
+capture body. A refusal after a draw falls straight through the old native body;
+it increments `post_draw_fallback_after_draw` and does not request another draw.
+Native counters 19..21 count draws, refusals after drawing, and synchronous draw
+nanoseconds. The old counter IDs retain their meanings.
+
+While the owned native draw is executing, its pre-draw Execute producer does not
+read the preceding framebuffer. Its normal request/dimension/suspension/idle
+checks remain before that bypass. Unarmed pending-request comparator probes keep
+the existing cache matching and every-tenth verification behavior. Delegated
+ticks also suppress optional forced, black-retry and stale-recovery redraws.
+Finishing a tick cancels any unused handoff; if capture was skipped entirely,
+the runtime completes its draw. Flag OFF retains the old call sequence and does
+not bind or call the new arm export.
+
+## Checks and build
+
+Interpreter: `/Users/raphael/miniforge3/bin/python3`, Python 3.12.8, pytest 8.4.1.
+The full requested suite passed: **373 passed, 1 skipped in 94.36 s**. The skip is
+the existing sibling-helper broker test. Seven Python sequence cases count one
+draw for acceptance, refusal before drawing, fallback after drawing, OFF, old
+modules, skipped capture and refused arm. A seventh native production-body case
+counts production dispatch/draws, a stale previous draw, the Execute bypass,
+refusal before drawing, failed draw/read race fallback, and OFF. The six earlier
+native cases and production gate table also pass.
+
+The focused native/runtime/runner suite passed **43 tests in 9.86 s**. After the
+external fixture-only changes, the runner suite passed **28 tests in 0.40 s**.
+`git diff --check` passes. Exact commands and results are retained in
+`output/performance-release-35/checks.json`.
+
+Build 35 reports `BUILD SUCCEEDED`; archive audit, arm64/dependency/signature
+checks, all 50 manifest files, all 29 packaged Python files and the native-source
+digest pass. The helper bytes match frozen Blender 3.0.28 exactly. The initial
+fresh SDK build was cancelled by signalling only its owned descendant processes;
+the final build reused this worktree's retained SDK framework cache under
+`_sdk_build_release34_current` and recompiled the changed bridge. The sealed
+build-34 ZIP was not changed. Cancellation evidence and both attempt logs remain
+in the build-35 output directory.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8` |
+| Packaged native bridge | `1063ea7d7fa64beae0dec84c5c0c7df1cdcb0cdeeee4a672289e35d7cbb09810` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+| Native source digest | `6c700894ec46de268ba272e3158ea7b12b5336c9e977e6c9171e5e047dcc7adf` |
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-35/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-35 --candidate-build 35
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --audit output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-35/verify_build.py
+git diff --check
+```
+
+## Isolated local smoke results
+
+All final runs use that sealed ZIP, one matching loaded native image, disposable
+preferences under `output/s35/`, and owned-process cleanup. Computer Use observed
+the owned C4D startup; an ON accessibility read reported `cannotComplete`, without
+any UI action or preference change. Each final profile is exactly 1280×720.
+
+| Final smoke | Draws per tick | Hits | Read mean / p95 ms | Read + draw mean / p95 ms | Capture − render p50 ms | Byte compares | Metal assertions |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| OFF `smoke-off-02` | 1 runtime (one sample) | N/A | ≤32.49 / ≤32.49* | N/A | N/A | N/A | 0 |
+| Stationary ON `smoke-on-02` | 1 × 30, all native | 26 / 30 | 47.78 / 78.15 | 52.43 / 84.73 | 1.2–1.3 | 0 equal / 0 mismatch | 0 |
+| Moving ON `smoke-moving-01` | 1 × 30: 28 native + 2 runtime | 26 / 30 | 59.28 / 83.76 | 62.78 / 86.09 | 1.2–1.3 | 5 equal / 0 mismatch | 0 |
+
+*OFF has no isolated native read timer. Its fresh capture ABI call measured
+32.489292 ms, including read, cache publication and pose copying, so this is a
+read-time upper bound for that single acquisition, not an isolated read mean.
+The fixture-only timer leaves the production OFF capture/draw sequence intact.
+ON timing comes from per-frame native counter deltas for the 26 actual reads;
+p95 is nearest rank. Read-plus-draw excludes other native/host/Python overhead
+and fallback-path reads. Age is capture start minus normal DRAW_PASS epoch,
+reported in a 0.1-ms histogram bin; it does not measure read completion or phone
+presentation.
+
+Stationary has four refusals after drawing, all draw expiry. Moving has two arm
+expiries before drawing (runtime redraw + unarmed retry), and two draw expiries
+after drawing (old-path fallback without a second draw). These real anomalies
+exercise both refusal paths with one draw each. Moving's 30 extra unarmed
+comparator probes and their preparation/draw commands are outside the stream
+frame count. Its 62 native attempts comprise 30 frame attempts, 30 probes and two
+unarmed retries. There are no probe failures. All final cleanup lists are empty.
+The counted draws are explicit synchronous `DrawViews` calls in the capture
+handoff, not every autonomous/internal renderer draw.
+
+The first stationary run reached its old 30-second deadline after 18 samples
+(9 hits, 9 draw-expiry fallbacks), all with one draw and zero assertions. It is
+retained as failed fixture evidence, not passing acceptance. The final stationary
+fixture uses the same 120-second sample allowance as moving. The earlier OFF
+run also passed; OFF was repeated solely to add the capture-ABI timing bound.
+
+```sh
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-off-02 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-on-02 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --preflight-moving --output-dir output/performance-release-35/smoke-moving-01 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+```
+
+## Remaining performance blocker and phone qualification
+
+The moving mean **62.78 ms** is above the requested **well-under-33-ms** budget.
+The one-draw acceptance passes; performance acceptance remains open. No measured
+readback improvement over build 34's 47.122-ms moving read mean can be claimed.
+These separate runs are not a matched load-controlled comparison. Full GUI
+capture-tick mean / p95 were 407.53 / 1099.47 ms moving, and
+726.49 / 1345.03 ms stationary; they are explicit commands rather than a video
+clock benchmark and do not establish sustained 30 fresh fps.
+
+Next best work is to profile `GetViewportImage` GPU waiting separately from pixel
+conversion/resampling and the complete capture/publication path, then optimize
+against matching pixels and scene/receiver/helper conditions. Keep the current
+safe flags, admission gates and default OFF. The retained SDK still provides no
+explicit Metal GPU-completion guarantee or renderer-wide exclusion lease; the
+build-34 contract discussion below continues to apply. Zero local assertions
+and byte mismatches do not establish renderer safety in every scene.
+
+Physical phone verification still requires matched controls/first responses and
+tags; >=29.9 distinct fresh acquisitions/s; source-4 capture-minus-render p50
+<5 ms; eligible hits/tags >=95%; draw/capture budgets and <=66.7-ms publish gaps;
+recording keys and ten-minute playback; Viewport mode, mouse orbit, 10-Hz document
+updates, stalls/recovery and clean shutdown with zero assertions/mismatches.
+The user's iOS checkout, preferences/scenes, installed build 20 and other
+worktrees were not used as write targets.
+
+Changed files:
+
+- `Omniscient/lib/stream/c4d_actions.py`, `native_boundary.py`, `runtime.py`,
+  `viewport_capture.py`.
+- `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`,
+  `native/c4d_bridge/include/omniscient_native_bridge.h`, `post_draw_gate.h`.
+- `test/native_post_draw_regressions.cpp`, `test/test_stream_post_draw_gate.py`,
+  `test/test_c4d_frame_latency_runner.py`.
+- `scripts/latency/c4d_latency_worker.py`, `scripts/latency/run_c4d_frame_latency.py`.
+- This report and retained build/check/hash/smoke evidence under
+  `output/performance-release-35/`.
+
+---
+
 # C4D fresh-frame candidate 34 — review fixes
 
 Build 34 supersedes the build-33 behavior described in the historical section

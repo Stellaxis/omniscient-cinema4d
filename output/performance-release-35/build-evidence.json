@@ -1,0 +1,17 @@
+{
+  "candidate_build": 35,
+  "archive": "Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+  "archive_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+  "native_bridge_sha256": "1063ea7d7fa64beae0dec84c5c0c7df1cdcb0cdeeee4a672289e35d7cbb09810",
+  "native_source_sha256": "6c700894ec46de268ba272e3158ea7b12b5336c9e977e6c9171e5e047dcc7adf",
+  "helper_sha256": "46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3",
+  "c4d_source": {
+    "commit": "27683b8fb3884d52f3ebe82712f0385e32a8d21d",
+    "dirty": false
+  },
+  "manifest_file_count": 50,
+  "packaged_python_file_count": 29,
+  "native_source_and_python_coverage": "passed",
+  "helper_identity": "exact frozen Blender 3.0.28",
+  "flag_default": 0
+}

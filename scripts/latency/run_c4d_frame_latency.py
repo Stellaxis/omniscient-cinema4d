@@ -477,7 +477,7 @@ def main(argv=None):
             # Flag-off retains separate guarded ticks; flag-on draws/arms/reads
             # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
-            deadline = time.monotonic() + (120 if args.preflight_moving else 30)
+            deadline = time.monotonic() + 120  # retain 30 samples on a busy GUI host
             post_draw = env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
             successes = 0
             while time.monotonic() < deadline:
@@ -520,15 +520,18 @@ def main(argv=None):
                         break
             measurements = [row['frame_measurement'] for row in report['preflight_capture_attempts']
                             if row.get('ok') and row.get('frame_measurement')]
+            def timing(values):
+                values = sorted(value / 1e6 for value in values)
+                return {'mean_ms': sum(values) / len(values),
+                        'p95_ms': values[max(0, math.ceil(.95 * len(values)) - 1)], 'samples': len(values)}
+            api_times = [row.get('native_capture_api_ns') for row in measurements if row.get('native_capture_api_ns')]
+            if api_times:
+                report['native_capture_api_time'] = timing(api_times)
             if post_draw:
                 counts = [row['runtime_draws'] + row['native_draws'] for row in measurements]
                 report['per_frame_draw_counts'] = counts
                 report['checks'].append({'name': 'one_draw_per_capture_tick',
                     'status': 'passed' if counts and all(count == 1 for count in counts) else 'failed'})
-                def timing(values):
-                    values = sorted(value / 1e6 for value in values)
-                    return {'mean_ms': sum(values) / len(values),
-                            'p95_ms': values[max(0, math.ceil(.95 * len(values)) - 1)], 'samples': len(values)}
                 reads = [row['read_ns'] for row in measurements if row['read_ns']]
                 if reads:
                     report['native_read_time'] = timing(reads)
