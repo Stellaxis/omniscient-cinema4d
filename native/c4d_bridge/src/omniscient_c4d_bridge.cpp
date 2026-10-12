@@ -1000,8 +1000,7 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
         std::lock_guard<std::mutex> admission(g_postDrawMutex);
         const auto reason = omniscient::CheckPostDrawGate(makeGate(arm));
         if (reason != omniscient::PostDrawSkip::none) return reject(reason);
-        if (g_callbackGeneration.load() != g_callbackExited.load() ||
-            g_callbackGeneration.load() != g_lastPostDrawGeneration)
+        if (g_callbackGeneration.load() != g_callbackExited.load())
             return reject(omniscient::PostDrawSkip::raced);
     }
     BaseDocument* doc = GetActiveDocument();
@@ -1015,11 +1014,14 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     const DRAWFLAGS drawFlags = DRAWFLAGS::NO_THREAD | DRAWFLAGS::NO_ANIMATION |
         DRAWFLAGS::ONLY_BASEDRAW;
     if (!bd || !DrawViews(drawFlags, bd)) return reject(omniscient::PostDrawSkip::draw_changed);
+    // Auxiliary passes completed inside this draw do not replace normal-pass
+    // provenance. Any callback arriving AFTER the synchronous return rejects.
+    const uint64_t completedGeneration = g_callbackGeneration.load();
     StopDrawViewsThread();
     std::lock_guard<std::mutex> admission(g_postDrawMutex);
     const uint64_t generation = g_callbackGeneration.load();
     const bool verificationFailed = g_postDrawVerificationFailed.exchange(false);
-    if (generation != g_callbackExited.load() || generation != g_lastPostDrawGeneration ||
+    if (generation != g_callbackExited.load() || generation != completedGeneration ||
         verificationFailed || g_postPerf[5].load() != verifyMismatch)
         return reject(omniscient::PostDrawSkip::raced);
     auto completed = arm;

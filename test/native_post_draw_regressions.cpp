@@ -45,7 +45,7 @@ std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::
 std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
 omniscient::PostDrawGate g_lastPostDraw, g_postDrawArm;
 struct CallbackExit { ~CallbackExit() { ++g_callbackExited; } };
-bool suspended=false, drawing=false, drawSucceeds=true, sampleEqual=true, injectPending=false;
+bool suspended=false, drawing=false, drawSucceeds=true, sampleEqual=true, injectPending=false, completedHighlight=false;
 int reads=0, draws=0, stops=0;
 uint64_t MonotonicNanoseconds() { return 4000000; }
 uint64_t MonotonicMilliseconds() { return 4; }
@@ -79,12 +79,13 @@ Bool DrawViews(DRAWFLAGS flags, BaseDraw* bd)
     g_lastPostDraw.drawExecuteSerial=g_executeSerial;
     g_lastPostDraw.drawNs=MonotonicNanoseconds();
     g_lastPostDraw.lastView=reinterpret_cast<uintptr_t>(bd);
+    if (completedHighlight) { ++g_callbackGeneration; ++g_callbackExited; }
     return true;
 }
 #include "bridge_under_test.h"
 void reset()
 {
-    suspended=drawing=injectPending=false; drawSucceeds=sampleEqual=true;
+    suspended=drawing=injectPending=completedHighlight=false; drawSucceeds=sampleEqual=true;
     reads=draws=stops=0; g_postDrawVerificationFailed=false;
     g_captureRequestSerial=2; g_drawCapturedRequestSerial=1;
     g_captureRequestWidth=g_captureRequestHeight=2; g_captureRequestFlags=0;
@@ -141,6 +142,8 @@ int main(int argc, char** argv)
     {
         assert(TryPostDrawPublish(2,2,8,pixels,0,2));
         assert(draws==1 && stops>=2 && reads==1);
+        reset(); completedHighlight=true; // normal draw plus completed auxiliary pass
+        assert(TryPostDrawPublish(2,2,8,pixels,0,2)); assert(reads==1);
         reset(); drawSucceeds=false;
         assert(!TryPostDrawPublish(2,2,8,pixels,0,2)); assert(reads==0);
         reset(); injectPending=true;

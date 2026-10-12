@@ -18,7 +18,7 @@ control attribution telemetry changes independently.
    checked immediately before readback. This conservative extra draw has a
    performance cost which requires phone measurement before default enablement.
 3. Callback entered/exited counters are compared under admission, along with
-   the generation of the normal draw. An Execute announced but awaiting admission
+   the normal draw’s Execute serial. An Execute announced but awaiting admission
    cannot disappear into the capture baseline. Reset invalidations advance both
    counters. Entry during readback invalidates the candidate.
 4. Execute skipping validates cache document, resolved view, dimensions, flags,
@@ -27,8 +27,9 @@ control attribution telemetry changes independently.
    before testing pose or expiry. A newer mismatched/expired apply blocks older
    entries. A=303 / B=500 / PA draw=600 stays untagged; draw=404 retains A.
 6. Only successful normal DRAW_PASS callbacks update post-draw completion state.
-   Highlight and AFTER_CLEAR callbacks invalidate admission through generation
-   accounting but cannot refresh its serial, view, main-thread flag or timestamp.
+   Highlight and AFTER_CLEAR callbacks cannot refresh its serial, view, main-thread
+   flag or timestamp. Completed auxiliary passes inside our synchronous draw are
+   allowed; pending callbacks or entry after its return invalidate admission.
 7. `flush_redraw(capture_due=True)` returns the actual synchronous-draw result,
    so a failed draw cannot cause runtime to arm an older completed draw.
 
