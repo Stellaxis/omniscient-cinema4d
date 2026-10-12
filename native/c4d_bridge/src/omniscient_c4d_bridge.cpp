@@ -7,6 +7,8 @@
 
 #include "../../include/omniscient_native_bridge.h"
 #include "../../include/rgba_resampling.h"
+#include "../../include/post_draw_gate.h"
+#include <array>
 
 #include <algorithm>
 #include <atomic>
@@ -96,6 +98,20 @@ std::unordered_map<const BaseDraw*, CapturePose> g_drawPoses;
 CapturePose g_captureCachePose;
 thread_local CapturePose g_copiedPose;
 thread_local uint64_t g_captureSource = 0;
+
+// All new work is entered only when the exact opt-in flag is 1. The arm is
+// thread-local and names one global request, draw, preparation and view.
+std::atomic<bool> g_postDrawEnabled{false};
+std::atomic<uint64_t> g_executeSerial{0};
+std::atomic<uint64_t> g_callbackGeneration{0};
+std::mutex g_postDrawMutex;
+omniscient::PostDrawGate g_lastPostDraw;
+thread_local omniscient::PostDrawGate g_postDrawArm;
+std::atomic<uint64_t> g_cachePostDrawSerial{0};
+std::array<std::atomic<uint64_t>, 7> g_postPerf{};
+std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::count)> g_postSkips{};
+// Source-4 capture-start minus render, 100 us bins; final bin is >= 6.4 ms.
+std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
 
 void CopyMatrix(const Matrix4d& matrix, double* dst)
 {
@@ -218,6 +234,12 @@ void ResetPerfCounters()
 	g_perfCacheMutexLockAcquires.store(0u);
 	g_perfCacheMutexWaitNsTotal.store(0u);
 	g_perfCacheMutexHoldNsTotal.store(0u);
+    if (g_postDrawEnabled.load())
+    {
+        for (auto& value : g_postPerf) value.store(0);
+        for (auto& value : g_postSkips) value.store(0);
+        for (auto& value : g_postAgeHistogram) value.store(0);
+    }
 }
 
 Bool ReadEnvBool(const char* key, Bool fallback)
@@ -697,6 +719,32 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 	if (bd->IsUvViewport())
 		return false;
 
+    if (g_postDrawEnabled.load() && drawSerial != 0 && g_cachePostDrawSerial.load() == drawSerial)
+    {
+        const uint64_t skips = g_postPerf[6].fetch_add(1) + 1;
+        if (g_poseTelemetryEnabled.load() && skips % 10 == 0)
+        {
+            // This sample stays in the established main-thread pre-draw read
+            // point. Compare only the very same view/serial/dimensions/flags.
+            TimedCacheMutexLock cache(g_captureCacheMutex);
+            if (g_captureCacheDrawSerial == drawSerial &&
+                g_captureCachePose.identity[1] == reinterpret_cast<uintptr_t>(bd))
+            {
+                std::vector<uint8_t> sample(g_captureCacheRgba.size());
+                Bool color = false;
+                const CapturePose saved = g_copiedPose;
+                const uint64_t savedSource = g_captureSource;
+                if (CaptureViewportImageRGBA(*bd, g_captureCacheWidth, g_captureCacheHeight,
+                    sample.data(), g_captureCacheWidth * 4,
+                    g_captureCacheFlags & ~OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST, &color))
+                    g_postPerf[sample == g_captureCacheRgba ? 4 : 5].fetch_add(1);
+                g_copiedPose = saved;
+                g_captureSource = savedSource;
+            }
+        }
+        return false;
+    }
+
 	const uint64_t requestSerial = g_captureRequestSerial.load();
 	if (requestSerial == 0)
 		return false;
@@ -884,6 +932,85 @@ void CaptureTimerFired(void* context)
 }
 #endif
 
+Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
+                        UInt32 flags, uint64_t requestSerial)
+{
+    g_postPerf[0].fetch_add(1);
+    const auto arm = g_postDrawArm;
+    g_postDrawArm = {}; // only this thread's next request can consume it
+    auto reject = [](omniscient::PostDrawSkip reason) -> Bool {
+        g_postSkips[static_cast<size_t>(reason)].fetch_add(1);
+        return false;
+    };
+    if (!GeIsMainThreadAndNoDrawThread()) return reject(omniscient::PostDrawSkip::thread);
+    if (!arm.armNs) return reject(omniscient::PostDrawSkip::unarmed);
+    if (arm.armedRequest != requestSerial) return reject(omniscient::PostDrawSkip::request);
+    // Quiesce existing host draw workers BEFORE locking callback admission.
+    // Calling this while holding the lock could deadlock a finishing callback.
+    // No main-thread redraw/event is dispatched during this native call.
+    StopDrawViewsThread();
+    const uint64_t generation = g_callbackGeneration.load();
+    std::lock_guard<std::mutex> admission(g_postDrawMutex);
+    auto gate = g_lastPostDraw;
+    gate.armNs = arm.armNs;
+    gate.armedRequest = arm.armedRequest;
+    gate.armedDrawSerial = arm.armedDrawSerial;
+    gate.armedExecuteSerial = arm.armedExecuteSerial;
+    gate.armedView = arm.armedView;
+    gate.request = requestSerial;
+    gate.nowNs = MonotonicNanoseconds();
+    gate.drawSerial = g_scenehookDrawSerial.load();
+    gate.executeSerial = g_executeSerial.load();
+    gate.ready = g_isReady.load() && g_sceneHookRegistered.load() &&
+                 g_scenehookDrawSyncEnabled.load() && !IsCaptureSuspended(MonotonicMilliseconds());
+    gate.renderWithoutPost = (flags & OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST) != 0;
+    gate.mainNoDraw = GeIsMainThreadAndNoDrawThread();
+    gate.viewDrawing = CheckIsRunning(CHECKISRUNNING::VIEWDRAWING);
+    BaseDocument* doc = GetActiveDocument();
+    BaseDraw* bd = doc ? ResolveActiveBaseDraw(doc, flags) : nullptr;
+    gate.view = reinterpret_cast<uintptr_t>(bd);
+    auto reason = omniscient::CheckPostDrawGate(gate);
+    if (reason != omniscient::PostDrawSkip::none) return reject(reason);
+    if (generation != g_callbackGeneration.load()) return reject(omniscient::PostDrawSkip::raced);
+    // Never expose candidate pixels until the post-read generation validation.
+    std::vector<uint8_t> candidate(static_cast<size_t>(stride) * height);
+    Bool hasColor = false;
+    const uint64_t captureStartEpochNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    const uint64_t readStart = MonotonicNanoseconds();
+    const Bool read = CaptureViewportImageRGBA(*bd, width, height, candidate.data(), stride, flags, &hasColor);
+    g_postPerf[2].fetch_add(MonotonicNanoseconds() - readStart);
+    // Execute/Draw announce entry BEFORE waiting for admission, so a queued
+    // callback invalidates this read even though it cannot change stored poses.
+    const omniscient::PostDrawReadSnapshot before{generation, gate.drawSerial, gate.executeSerial,
+        requestSerial, reinterpret_cast<uintptr_t>(doc), gate.view};
+    const omniscient::PostDrawReadSnapshot after{g_callbackGeneration.load(), g_scenehookDrawSerial.load(),
+        g_executeSerial.load(), g_captureRequestSerial.load(), reinterpret_cast<uintptr_t>(GetActiveDocument()),
+        reinterpret_cast<uintptr_t>(ResolveActiveBaseDraw(doc, flags))};
+    if (!omniscient::PostDrawReadValid(before, after, CheckIsRunning(CHECKISRUNNING::VIEWDRAWING),
+        g_isReady.load() && !IsCaptureSuspended(MonotonicMilliseconds())))
+        return reject(omniscient::PostDrawSkip::raced);
+    if (!read) return reject(omniscient::PostDrawSkip::read_failed);
+    if (!hasColor) return reject(omniscient::PostDrawSkip::black);
+    // GetViewportImage's pose must be the armed view's DRAW_PASS pose.
+    if (g_copiedPose.identity[1] != gate.view) return reject(omniscient::PostDrawSkip::view_changed);
+    g_captureSource = 4;
+    UpdateCachedCaptureFrame(width, height, stride, candidate.data(), flags, gate.drawSerial);
+    std::memcpy(dst, candidate.data(), candidate.size());
+    g_cachePostDrawSerial.store(gate.drawSerial);
+    g_drawCapturedRequestSerial.store(requestSerial);
+    g_scenehookCacheReuseCount.store(0);
+    g_postPerf[1].fetch_add(1);
+    const uint64_t render = g_copiedPose.identity[3];
+    if (render && captureStartEpochNs >= render)
+    {
+        const uint64_t age = captureStartEpochNs - render;
+        g_postPerf[3].fetch_add(age);
+        g_postAgeHistogram[std::min<uint64_t>(64, age / 100000)].fetch_add(1);
+    }
+    return true;
+}
+
 class OmniscientNativeBoundaryCommand final : public CommandData
 {
 public:
@@ -904,12 +1031,23 @@ public:
 		return NewObjClear(OmniscientNativeBoundarySceneHook);
 	}
 
-	virtual EXECUTIONRESULT Execute(
+    virtual EXECUTIONRESULT Execute(BaseSceneHook* node, BaseDocument* doc, BaseThread* bt,
+                                   Int32 priority, EXECUTIONFLAGS flags) override
+    {
+        if (!g_postDrawEnabled.load())
+            return ExecuteOriginal(node, doc, bt, priority, flags);
+        g_callbackGeneration.fetch_add(1);
+        std::lock_guard<std::mutex> admission(g_postDrawMutex);
+        g_executeSerial.fetch_add(1);
+        return ExecuteOriginal(node, doc, bt, priority, flags);
+    }
+
+	EXECUTIONRESULT ExecuteOriginal(
 		BaseSceneHook* node,
 		BaseDocument* doc,
 		BaseThread* bt,
 		Int32 priority,
-		EXECUTIONFLAGS flags) override
+		EXECUTIONFLAGS flags)
 	{
 		(void)node;
 		(void)bt;
@@ -934,7 +1072,23 @@ public:
 		return SceneHookData::Execute(node, doc, bt, priority, flags);
 	}
 
-	virtual Bool Draw(BaseSceneHook* node, BaseDocument* doc, BaseDraw* bd, BaseDrawHelp* bh, BaseThread* bt, SCENEHOOKDRAW flags) override
+    virtual Bool Draw(BaseSceneHook* node, BaseDocument* doc, BaseDraw* bd, BaseDrawHelp* bh,
+                      BaseThread* bt, SCENEHOOKDRAW flags) override
+    {
+        if (!g_postDrawEnabled.load())
+            return DrawOriginal(node, doc, bd, bh, bt, flags);
+        g_callbackGeneration.fetch_add(1);
+        std::lock_guard<std::mutex> admission(g_postDrawMutex);
+        const Bool result = DrawOriginal(node, doc, bd, bh, bt, flags);
+        g_lastPostDraw.lastDrawSerial = g_scenehookDrawSerial.load();
+        g_lastPostDraw.drawExecuteSerial = g_executeSerial.load();
+        g_lastPostDraw.lastDrawMain = GeIsMainThread();
+        g_lastPostDraw.lastView = reinterpret_cast<uintptr_t>(bd);
+        g_lastPostDraw.drawNs = MonotonicNanoseconds();
+        return result;
+    }
+
+	Bool DrawOriginal(BaseSceneHook* node, BaseDocument* doc, BaseDraw* bd, BaseDrawHelp* bh, BaseThread* bt, SCENEHOOKDRAW flags)
 	{
 		if (flags == SCENEHOOKDRAW::DRAW_PASS)
 		{
@@ -1048,6 +1202,21 @@ int32_t OmniscientNative_GetPerfCounter(int32_t counter_id, uint64_t* out_value)
 	if (out_value == nullptr)
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 
+    if (counter_id >= 12 && counter_id < 19)
+    {
+        *out_value = g_postPerf[counter_id - 12].load();
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    }
+    if (counter_id >= 32 && counter_id < 32 + static_cast<int>(omniscient::PostDrawSkip::count))
+    {
+        *out_value = g_postSkips[counter_id - 32].load();
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    }
+    if (counter_id >= 100 && counter_id < 165)
+    {
+        *out_value = g_postAgeHistogram[counter_id - 100].load();
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    }
 	switch (counter_id)
 	{
 		case OMNISCIENT_NATIVE_PERF_CACHE_COPY_ATTEMPTS:
@@ -1120,6 +1289,14 @@ int32_t OmniscientNative_ResetCaptureCache(void)
 		std::lock_guard<std::mutex> guard(g_poseMutex);
 		g_drawPoses.clear();
 	}
+    if (g_postDrawEnabled.load())
+    {
+        std::lock_guard<std::mutex> guard(g_postDrawMutex);
+        g_postDrawArm = {};
+        g_lastPostDraw = {};
+        g_cachePostDrawSerial.store(0);
+        g_callbackGeneration.fetch_add(1);
+    }
 	return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
 
@@ -1203,6 +1380,20 @@ int32_t OmniscientNative_CaptureViewportRGBAWithDiagnostics(
     return rc;
 }
 
+int32_t OmniscientNative_ArmPostDrawPublish(void)
+{
+    if (!g_postDrawEnabled.load() || !GeIsMainThreadAndNoDrawThread())
+        return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+    std::lock_guard<std::mutex> guard(g_postDrawMutex);
+    g_postDrawArm = {};
+    g_postDrawArm.armNs = MonotonicNanoseconds();
+    g_postDrawArm.armedRequest = g_captureRequestSerial.load() + 1;
+    g_postDrawArm.armedDrawSerial = g_scenehookDrawSerial.load();
+    g_postDrawArm.armedExecuteSerial = g_executeSerial.load();
+    g_postDrawArm.armedView = g_lastPostDraw.lastView;
+    return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
 int32_t OmniscientNative_CaptureViewportRGBA(
 	int32_t width,
 	int32_t height,
@@ -1217,7 +1408,9 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 
 	const UInt32 captureFlags = static_cast<UInt32>(flags);
-	RecordCaptureRequest(width, height, captureFlags);
+    const uint64_t requestSerial = RecordCaptureRequest(width, height, captureFlags);
+    if (g_postDrawEnabled.load() && TryPostDrawPublish(width, height, stride_bytes, dst_rgba, captureFlags, requestSerial))
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
 	const uint64_t nowMs = MonotonicMilliseconds();
 	const Bool captureSuspended = IsCaptureSuspended(nowMs);
 	const uint64_t drawSerial = g_scenehookDrawSerial.load();
@@ -1576,6 +1769,8 @@ int32_t OmniscientNative_CaptureOffscreenRGBA(
 cinema::Bool cinema::PluginStart()
 {
 	g_pluginStartCalled.store(true);
+    const char* postDrawFlag = std::getenv("OMNISCIENT_C4D_POST_DRAW_PUBLISH");
+    g_postDrawEnabled.store(postDrawFlag && std::strcmp(postDrawFlag, "1") == 0);
 	const Bool drawSyncEnabled = ReadEnvBool(
 		"OMNISCIENT_C4D_NATIVE_SCENEHOOK_DRAW_SYNC",
 		ReadEnvBool("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CACHE", true));

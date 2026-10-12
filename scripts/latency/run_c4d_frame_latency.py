@@ -71,6 +71,7 @@ def parse_args(argv=None):
     parser.add_argument('--device-name', default='iPhone 13')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--preflight-only', action='store_true')
+    parser.add_argument('--sandbox-root', type=Path, help='Keep disposable C4D prefs inside this directory')
     parser.add_argument('--scenario', choices=('replay', 'recording-context'), default='replay')
     parser.add_argument('--phone-bench-probe', action='store_true')
     parser.add_argument('--diagnostic-continue-on-gate', action='store_true')
@@ -146,7 +147,11 @@ def stop_owned_group(process):
         pass
 
 
-def latency_sandbox():
+def latency_sandbox(root=None):
+    if root is not None:
+        root = Path(root).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(prefix='c4d-', dir=root)
     # macOS Unix sockets have a small SUN_LEN limit. A task's TMPDIR can be
     # far longer than the helper.sock path permits; /private/tmp is internal.
     parent = tempfile.gettempdir()
@@ -392,7 +397,7 @@ def main(argv=None):
     shared_http = None
     server = None
     handles = []
-    sandbox = latency_sandbox()
+    sandbox = latency_sandbox(args.sandbox_root)
     try:
         temporary = Path(sandbox.name)
         saved_package = output / 'package.zip'
@@ -420,17 +425,20 @@ def main(argv=None):
             OMNISCIENT_SESSION_ID='c4d-latency-' + report['frame_latency_run_id'],
             C4D_LATENCY_STEP_INPUT=args.bench_input or '',
             OMNISCIENT_C4D_SHM_PATH=str(temporary / 'viewport.shm'),
-            OMNISCIENT_C4D_HELPER_SOCKET=str(temporary / 'helper.sock'), OMNISCIENT_C4D_HELPER_TCP_PORT='0',
+            OMNISCIENT_C4D_HELPER_SOCKET=(os.path.relpath(temporary / 'helper.sock', ROOT)
+                if args.sandbox_root else str(temporary / 'helper.sock')), OMNISCIENT_C4D_HELPER_TCP_PORT='0',
             OMNISCIENT_C4D_CONTROL_UDP_PORT=str(udp_port()), OMNISCIENT_C4D_TO_IOS_UDP_PORT=str(udp_port()),
             OMNISCIENT_C4D_SIGNALING_PORT='0', OMNISCIENT_C4D_ADVERTISED_IP=host_ip,
             OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
             OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
             OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
+        if 'OMNISCIENT_C4D_POST_DRAW_PUBLISH' in os.environ:
+            env['OMNISCIENT_C4D_POST_DRAW_PUBLISH'] = os.environ['OMNISCIENT_C4D_POST_DRAW_PUBLISH']
         if 'OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS' in os.environ:
             env['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS'] = os.environ['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS']
         log = (output / 'c4d.log').open('w'); handles.append(log)
         suite.host_process = subprocess.Popen(isolated_command(args.c4d, temporary), env=env,
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT)
         suite.wait('owned_c4d_worker_started', lambda c, p: c.get('production_message_plugin_registered'),
                    timeout=120, require_phone=False)
         expected_native = (plugin / 'native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge.xlib').resolve()
@@ -455,9 +463,12 @@ def main(argv=None):
             command = suite.host('preflight_draw')
             suite.wait('preflight_draw_completed', lambda c, p: c.get('command_id', 0) >= command,
                 require_phone=False)
-            # Separate message ticks preserve the native post-draw guard.
+            # Flag-off retains separate guarded ticks; flag-on draws/arms/reads
+            # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
             deadline = time.monotonic() + 30
+            post_draw = env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            successes = 0
             while time.monotonic() < deadline:
                 command = suite.host('preflight_capture')
                 state, _ = suite.wait('preflight_capture_ack', lambda c, p:
@@ -465,10 +476,30 @@ def main(argv=None):
                 report['preflight_capture_attempts'].append({'ok': state.get('preflight_capture_ok'),
                     'error': state.get('preflight_capture_error'), 'native': state.get('native')})
                 if state.get('preflight_capture_ok') and profile_applied(state, args.capture_mode):
-                    report['checks'].append({'name': 'requested_capture_profile_applied', 'status': 'passed'})
-                    break
+                    successes += 1
+                    if successes >= (30 if post_draw else 1):
+                        report['checks'].append({'name': 'requested_capture_profile_applied', 'status': 'passed'})
+                        break
             else:
                 raise RuntimeError('GUI capture profile not ready: ' + str(report['preflight_capture_attempts'][-1]))
+            counters = state.get('native', {}).get('perf_counters', {})
+            report['preflight_native_counters'] = counters
+            if post_draw:
+                hits = counters.get('post_draw_hits', 0)
+                report['checks'].append({'name': 'post_draw_hits_positive',
+                                        'status': 'passed' if hits > 0 else 'failed', 'hits': hits})
+                mismatches = counters.get('post_draw_verify_mismatch', 0)
+                report['checks'].append({'name': 'zero_post_draw_verify_mismatches',
+                                        'status': 'passed' if mismatches == 0 else 'failed', 'count': mismatches})
+                bins = [counters.get('post_draw_age_bin_' + str(i), 0) for i in range(65)]
+                median_rank = (sum(bins) + 1) // 2
+                cumulative = 0
+                for i, count in enumerate(bins):
+                    cumulative += count
+                    if median_rank and cumulative >= median_rank:
+                        report['post_draw_capture_minus_render_p50_ms'] = i * .1
+                        report['post_draw_capture_minus_render_p50_bin_width_ms'] = .1 if i < 64 else None
+                        break
             report['applied_capture_profile'] = state['capture_profile']
             report['preflight_capture_scope'] = 'Explicit GUI native capture/ring writes; no peer or phone presentation.'
         else:
@@ -577,6 +608,13 @@ def main(argv=None):
         except Exception as error:
             report['cleanup_errors'].append('Disposable prefs cleanup: ' + redact(error))
         (output / 'c4d-command.json').unlink(missing_ok=True)
+        c4d_log = output / 'c4d.log'
+        assertions = [line for line in c4d_log.read_text(errors='replace').splitlines()
+                      if 'failed assertion' in line.lower() or 'uncommitted encoder' in line.lower()] if c4d_log.exists() else []
+        report['metal_assertions'] = assertions
+        if c4d_log.exists():
+            report['checks'].append({'name': 'zero_metal_assertions',
+                                    'status': 'failed' if assertions else 'passed', 'count': len(assertions)})
         report['finished_at'] = datetime.now(timezone.utc).isoformat()
         # The shared analyzer's provisional timing check has now been replaced
         # by the independent host join, and all cleanup errors are retained.

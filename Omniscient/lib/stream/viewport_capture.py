@@ -243,6 +243,7 @@ class ViewportCapture:
         self._native_capture_disabled = False
         # Prefer active editor draw selection by default without forcing a fresh render pass.
         self._native_capture_flags = _env_int("OMNISCIENT_C4D_NATIVE_CAPTURE_FLAGS", 2, minimum=0)
+        self._post_draw_publish_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
         self._offscreen_capture = _env_true("OMNISCIENT_C4D_OFFSCREEN_CAPTURE", "0")
         self._native_black_retry_redraw = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW", "0")
         self._native_black_retry_cooldown_s = _env_float("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_COOLDOWN", 1.5, minimum=0.0)
@@ -2596,6 +2597,11 @@ class ViewportCapture:
             "hostPublishCompleteEpochNs": complete_ns,
             **(self._control_tag_reject[1] if self._control_tag_reject
                and self._control_tag_reject[0] == frame.frame_id else {})})
+
+    def arm_post_draw_publish(self) -> bool:
+        if not self._post_draw_publish_enabled or self._offscreen_capture:
+            return False
+        return self._native_boundary.arm_post_draw_publish()
 
     def record_host_checkpoint(self, stage, event_id, epoch_ns) -> None:
         if not self._latency_telemetry_enabled:

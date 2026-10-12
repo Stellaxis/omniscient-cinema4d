@@ -217,7 +217,8 @@ def test_optional_pose_exports_are_not_resolved_when_telemetry_is_off():
     boundary = NativeCaptureBoundary(enabled=False)
     functions = {'OmniscientNative_GetAbiVersion': Mock(return_value=1),
         'OmniscientNative_IsReady': Mock(return_value=1), 'OmniscientNative_CaptureViewportRGBA': Mock(return_value=0)}
-    optional = {'OmniscientNative_SetPoseTelemetryEnabled': Mock(return_value=0),
+    optional = {'OmniscientNative_ArmPostDrawPublish': Mock(return_value=0),
+        'OmniscientNative_SetPoseTelemetryEnabled': Mock(return_value=0),
         'OmniscientNative_SnapshotCameraPose': Mock(return_value=0),
         'OmniscientNative_CaptureViewportRGBAWithPose': Mock(return_value=0)}
     class Library:
@@ -343,3 +344,29 @@ def test_reject_reasons_are_checkpoint_only_with_matrix_ulp_distances():
     capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
     assert 'controlEventId' not in metadata(capture)
     assert capture._control_tag_reject[1]['controlTagReject'] == 'no_applied_pose'
+
+
+def test_native_source_four_and_optional_arm_are_flag_gated():
+    boundary = NativeCaptureBoundary(enabled=False)
+    boundary._enabled = True
+    boundary._refresh_plugin_registration_if_needed = Mock()
+    boundary._read_lifecycle_state = Mock()
+    boundary._capture_fn = Mock(return_value=0)
+    def presentation(w, h, stride, pixels, size, flags, matrices, identity, projection, acquisition):
+        for i, v in enumerate(MATRIX + MATRIX):
+            matrices[i] = v
+        for i, v in enumerate((1, 2, 3, 404, 1)):
+            identity[i] = v
+        acquisition[2] = 4
+        return 0
+    boundary._capture_presentation_fn = presentation
+    boundary.capture_rgba(2, 2)
+    assert boundary.last_capture_source == 'post_draw'
+    boundary._arm_post_draw_fn = Mock(return_value=0)
+    assert not boundary.arm_post_draw_publish()
+    boundary._arm_post_draw_fn.assert_not_called()
+    boundary._post_draw_enabled = True
+    assert boundary.arm_post_draw_publish()
+    boundary._arm_post_draw_fn.assert_called_once_with()
+    boundary._arm_post_draw_fn = None  # Old native modules remain supported.
+    assert not boundary.arm_post_draw_publish()

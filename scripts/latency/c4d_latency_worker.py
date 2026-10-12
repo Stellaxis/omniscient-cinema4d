@@ -171,6 +171,10 @@ class LatencyWorker(AcceptanceWorker):
             # This explicit GUI-only command checks one real native/ring frame;
             # it neither fakes a connection nor drains production actions.
             capture = self.runtime.session.viewport_capture
+            if os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1':
+                c4d.documents.SetActiveDocument(self.doc)
+                if self.runtime.actions._sync_draw_views(c4d):
+                    capture.arm_post_draw_publish()
             self.preflight_capture_ok = bool(capture.capture_tick(force=True))
             self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
         else:

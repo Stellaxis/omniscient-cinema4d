@@ -47,7 +47,10 @@
 #define OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_LOCK_ACQUIRES 9
 #define OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_WAIT_NS_TOTAL 10
 #define OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_HOLD_NS_TOTAL 11
-#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 12
+// Additive post-draw counters: 12 attempts, 13 hits, 14 read ns,
+// 15 capture-minus-render ns, 16 verify equal, 17 mismatch, 18 Execute skips.
+// 32..47 skip counts in PostDrawSkip order; 100..164 age histogram (100 us).
+#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 19
 
 #ifdef __cplusplus
 extern "C" {
@@ -80,6 +83,9 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithPresent
     double* projection, uint64_t* acquisition);
 
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled);
+// One-shot, main-thread-only arm associated with the next global capture
+// request on this thread and the completed draw/view/preparation generations.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ArmPostDrawPublish(void);
 
 // Optional latency ABI: 32 column-major doubles (camera, view); five uint64s
 // (document, BaseDraw, camera identity, render epoch ns, camera-mode flag).
@@ -92,7 +98,7 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithPose(
 
 // Optional per-call diagnostics: two uint64s, captureSource [0] and
 // captureRenderEpochNs [1]. Source: 0 unknown, 1 fresh, 2 cached,
-// 3 cached_then_fresh; epoch ns belongs to the returned pixels (0 if unproven).
+// 3 cached_then_fresh, 4 post_draw; epoch ns belongs to the returned pixels (0 if unproven).
 // Only populated when pose/latency telemetry is enabled. Existing ABI is unchanged.
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBAWithDiagnostics(
     int32_t width, int32_t height, int32_t stride_bytes, uint8_t* dst_rgba,
