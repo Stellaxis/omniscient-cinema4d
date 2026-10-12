@@ -84,4 +84,41 @@ orbit and 10 Hz document updates must pass before default enablement.
 
 ## Build and local checks
 
-Build and smoke evidence will be appended after the exact archive is sealed.
+The archive is sealed under `output/performance-release-33/` with 50 manifest
+files, clean source commit `0d3d8ab32c407e053d6844d48fbf8b9cf2e2b610` and
+candidate build 33. Archive audit and exact native-source/packaged-Python
+coverage pass. Full final suite: **358 passed, 1 skipped in 104.57 s**.
+The skip is the existing broker test whose sibling-helper path is absent in
+this worktree. Two initial tests also assumed a sibling Maya checkout; their
+explicit read-only `OMNISCIENT_TEST_MAYA_ROOT` override resolves that layout.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `c2e967efe7d5a9bf2726b2003d66c7303586361633b8fe2274e747aa1c22ffca` |
+| Packaged native bridge | `fe0a3180b490a5b3e6b0757b2deaccd2e861e5f6c702f0350a5cb13f0f0329c4` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+
+Xcode 16.4 is absent. The first Xcode 27 build hit the retained SDK's invalid
+`std::is_constructible` specialization. The documented build-only xcconfig
+uses `OTHER_CPLUSPLUSFLAGS = $(inherited) -Wno-invalid-specialization`; the SDK
+is unchanged. Native rebuild and packaging report `BUILD SUCCEEDED`/exit 0.
+Frozen helper commit `0dff3d6e9f8fa0265cc189db2905a759550cf965` is copied into
+`output/build33-inputs/helper` from the local object database. Frozen Blender
+3.0.28 manifest and release notes (`2f0e9ec`) are staged alongside it. Offline
+packaging deliberately does not verify newer remote HEADs or rebuild/re-sign
+the helper. The sealed bytes, not the canonical package, are used for smoke.
+
+Commands, from this worktree:
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-33/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release33_current --output-dir output/performance-release-33 --candidate-build 33
+PYTHONDONTWRITEBYTECODE=1 python3 package.py --audit output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+git diff --check
+```
+
+Retained logs: `tests-final.log`, `package.log`, `native-build.log`, `audit.log`;
+failed toolchain attempts are retained separately. `checks.json` records exact
+check commands/results; `build-evidence.json` and `SHA256SUMS` record identities.
+
+Local smoke evidence follows when the owned GUI attempts finish.

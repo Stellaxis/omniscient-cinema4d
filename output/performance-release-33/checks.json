@@ -1,0 +1,56 @@
+[
+  {
+    "command": "python3 -m pytest -q test/test_stream_control_trace.py",
+    "result": "22 passed in 0.11s",
+    "scope": "deliverable A"
+  },
+  {
+    "command": "python3 -m pytest -q test/",
+    "result": "2 failed, 354 passed, 1 skipped in 48.96s",
+    "scope": "initial worktree run; two Maya sibling-path assumptions"
+  },
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya python3 -m pytest -q test/test_stream_control_trace.py test/test_stream_post_draw_gate.py test/test_c4d_frame_latency_runner.py",
+    "result": "52 passed in 7.32s",
+    "scope": "deliverable B final focused checks"
+  },
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/ > output/performance-release-33/tests-final.log 2>&1",
+    "result": "358 passed, 1 skipped in 104.57s",
+    "scope": "final full suite; existing sibling-helper broker test skipped"
+  },
+  {
+    "command": "git diff --check",
+    "result": "passed"
+  },
+  {
+    "command": "DEVELOPER_DIR=\"/Applications/Xcode 16.4.app/Contents/Developer\" C4D_BUILD_DIR=\"$PWD/native/c4d_bridge/_sdk_build_release33\" native/c4d_bridge/build_with_sdk.sh",
+    "result": "failed: configured Xcode 16.4 absent",
+    "log": "native-build-missing-xcode16.log"
+  },
+  {
+    "command": "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer C4D_BUILD_DIR=\"$PWD/native/c4d_bridge/_sdk_build_release33_current\" native/c4d_bridge/build_with_sdk.sh",
+    "result": "failed: SDK maxon/apibase.h:562 invalid std::is_constructible specialization under Xcode 27",
+    "log": "native-build-initial.log"
+  },
+  {
+    "command": "XCODE_XCCONFIG_FILE=\"$PWD/output/performance-release-33/xcode27-sdk2026.xcconfig\" DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer C4D_BUILD_DIR=\"$PWD/native/c4d_bridge/_sdk_build_release33_current\" native/c4d_bridge/build_with_sdk.sh",
+    "result": "BUILD SUCCEEDED",
+    "log": "native-build-fixed-sdk.log"
+  },
+  {
+    "command": "XCODE_XCCONFIG_FILE=\"$PWD/output/performance-release-33/xcode27-sdk2026.xcconfig\" PYTHONDONTWRITEBYTECODE=1 python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release33_current --output-dir output/performance-release-33 --candidate-build 33",
+    "result": "exit 0; BUILD SUCCEEDED; 50 manifest files",
+    "log": "package.log; native-build.log"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 python3 package.py --audit output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+    "result": "exit 0; Audit passed: macos-arm64; frozen helper 0dff3d6",
+    "log": "audit.log"
+  },
+  {
+    "command": "Python source_digest comparison plus ZIP lib/ file hashes against worktree source",
+    "result": "passed",
+    "log": "build-evidence.json"
+  }
+]
