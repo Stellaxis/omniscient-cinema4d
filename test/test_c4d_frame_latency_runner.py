@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import threading
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,18 +74,24 @@ def test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path(tmp_pat
             instance.doc = object()
             instance.release_observer_installed = True
             draw, capture = Mock(), Mock(return_value=True)
-            instance.runtime = SimpleNamespace(actions=SimpleNamespace(_sync_draw_views=draw),
-                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture, _last_payload_metadata={})))
+            native = SimpleNamespace(_lock=threading.RLock(), _read_perf_counters_locked=lambda: {}, last_capture_source='fresh')
+            arm, finish, flush = Mock(), Mock(), Mock(return_value=True)
+            instance.runtime = SimpleNamespace(actions=SimpleNamespace(_sync_draw_views=draw,
+                request_redraw=Mock(), flush_redraw=flush),
+                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture,
+                    _last_payload_metadata={}, _native_boundary=native,
+                    arm_capture_due_draw=arm, finish_capture_due_draw=finish)))
             instance.execute({'action': 'preflight_draw'})
             draw.assert_called_once()
             capture.assert_not_called()
             instance.execute({'action': 'preflight_capture'})
             capture.assert_called_once_with(force=True)
-            instance.runtime.session.viewport_capture.arm_post_draw_publish = Mock()
             draw.return_value = True
             with patch.dict(os.environ, {'OMNISCIENT_C4D_POST_DRAW_PUBLISH': '1'}):
                 instance.execute({'action': 'preflight_capture'})
-            instance.runtime.session.viewport_capture.arm_post_draw_publish.assert_called_once_with()
+            flush.assert_called_once_with(capture_due=True, native_draw_arm=arm)
+            finish.assert_called_once_with()
+            assert draw.call_count == 1  # setup draw only; native owns the ON frame draw
             capture.return_value = False
             instance.runtime.session.viewport_capture.last_error = lambda: 'native not ready'
             instance.execute({'action': 'preflight_capture'})

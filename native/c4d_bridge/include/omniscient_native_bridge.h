@@ -24,6 +24,7 @@
 #define OMNISCIENT_NATIVE_CAPTURE_NOT_READY -11
 #define OMNISCIENT_NATIVE_CAPTURE_NO_IMAGE_REF -101
 #define OMNISCIENT_NATIVE_CAPTURE_BLACK_FRAME -102
+#define OMNISCIENT_NATIVE_CAPTURE_DRAW_REQUIRED -103
 
 // Lifecycle diagnostics bitmask for OmniscientNative_GetLifecycleState.
 #define OMNISCIENT_NATIVE_LIFECYCLE_INIT_SYS 0x01
@@ -49,8 +50,9 @@
 #define OMNISCIENT_NATIVE_PERF_CACHE_MUTEX_HOLD_NS_TOTAL 11
 // Additive post-draw counters: 12 attempts, 13 hits, 14 read ns,
 // 15 capture-minus-render ns, 16 verify equal, 17 mismatch, 18 Execute skips.
+// 19 owned draws, 20 fallback after draw, 21 synchronous draw ns.
 // 32..47 skip counts in PostDrawSkip order; 100..164 age histogram (100 us).
-#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 19
+#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 22
 
 #ifdef __cplusplus
 extern "C" {
@@ -86,6 +88,9 @@ OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SetCaptureEnabled(int32_t enab
 // One-shot, main-thread-only arm associated with the next global capture
 // request on this thread and the completed draw/view/preparation generations.
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ArmPostDrawPublish(void);
+// enabled=1 owns the next capture-due draw; 0 cancels an unused handoff.
+// DRAW_REQUIRED means retry after a runtime draw.
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_ArmCaptureDueDraw(int32_t enabled);
 
 // Optional latency ABI: 32 column-major doubles (camera, view); five uint64s
 // (document, BaseDraw, camera identity, render epoch ns, camera-mode flag).

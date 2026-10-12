@@ -36,6 +36,7 @@ class LatencyWorker(AcceptanceWorker):
         self.preflight_motion_steps = 0
         self.preflight_frame_metadata = {}
         self.preflight_probe_failures = 0
+        self.preflight_frame_measurement = {}
         self.record_insert_frames = []
         self.bench_observers_installed = False
         self.bench_cycle = 0
@@ -184,11 +185,39 @@ class LatencyWorker(AcceptanceWorker):
                 matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
                 self.cam.SetMg(matrix)
                 self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
-            if os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1':
-                c4d.documents.SetActiveDocument(self.doc)
-                if self.runtime.actions._sync_draw_views(c4d):
-                    capture.arm_post_draw_publish()
-            self.preflight_capture_ok = bool(capture.capture_tick(force=True))
+            post_draw = os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            native = capture._native_boundary
+            with native._lock:
+                before = native._read_perf_counters_locked() or {}
+            actions = self.runtime.actions
+            runtime_draws = [0]
+            original_draw = actions._sync_draw_views
+            def counted_draw(*args, **kwargs):
+                runtime_draws[0] += 1
+                return original_draw(*args, **kwargs)
+            actions._sync_draw_views = counted_draw
+            started = time.perf_counter_ns()
+            try:
+                if post_draw:
+                    c4d.documents.SetActiveDocument(self.doc)
+                    actions.request_redraw(document_changed=False)
+                    actions.flush_redraw(capture_due=True, native_draw_arm=capture.arm_capture_due_draw)
+                self.preflight_capture_ok = bool(capture.capture_tick(force=True))
+            finally:
+                if post_draw:
+                    capture.finish_capture_due_draw()
+                actions._sync_draw_views = original_draw
+            with native._lock:
+                after = native._read_perf_counters_locked() or {}
+            def delta(key):
+                return after.get(key, 0) - before.get(key, 0)
+            self.preflight_frame_measurement = dict(
+                runtime_draws=runtime_draws[0], native_draws=delta('post_draw_draws'),
+                read_ns=delta('post_draw_read_ns_total') if post_draw else None,
+                draw_ns=delta('post_draw_draw_ns_total') if post_draw else None,
+                hits=delta('post_draw_hits'), fallback_after_draw=delta('post_draw_fallback_after_draw'),
+                capture_tick_ns=time.perf_counter_ns() - started,
+                source=native.last_capture_source)
             self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
             # Keep the actual just-written row before expression preparation
             # can invalidate the publication cache via document events.
@@ -252,6 +281,7 @@ class LatencyWorker(AcceptanceWorker):
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
             preflight_motion_steps=self.preflight_motion_steps,
             preflight_probe_failures=self.preflight_probe_failures,
+            preflight_frame_measurement=self.preflight_frame_measurement,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,
             source_frames=capture.stats.frames_written, active_capture_backend=capture._last_color_source,
             capture_profile={'scene_capture_mode': result.get('capture_mode'),

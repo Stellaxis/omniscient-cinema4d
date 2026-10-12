@@ -2654,12 +2654,14 @@ class StreamRuntime:
                         joystick_prime_due = now - self._last_joystick_prime_ts >= prime_interval
                 redraw_due = (should_capture_on_main or not should_pump_capture
                               or self._use_worker_native_capture() or joystick_prime_due)
-                if redraw_due and self.actions.flush_redraw(capture_due=should_capture_on_main):
+                redraw_options = {"capture_due": should_capture_on_main}
+                if self._post_draw_publish_enabled and should_capture_on_main:
+                    self.actions.request_redraw(document_changed=False)
+                    redraw_options["native_draw_arm"] = self.session.viewport_capture.arm_capture_due_draw
+                if redraw_due and self.actions.flush_redraw(**redraw_options):
                     if joystick_prime_due:
                         self._last_joystick_prime_ts = now
                     self.diagnostics.increment("main_thread_redraw_flushes")
-                    if self._post_draw_publish_enabled and should_capture_on_main:
-                        self.session.viewport_capture.arm_post_draw_publish()
             except Exception:
                 logger.exception("Flushing redraw request failed on main thread")
 
@@ -2674,6 +2676,8 @@ class StreamRuntime:
                     try:
                         self.session.capture_tick(force=True)
                     finally:
+                        if self._post_draw_publish_enabled:
+                            self.session.viewport_capture.finish_capture_due_draw()
                         capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
                         with self._capture_watchdog_lock:
                             self._capture_tick_in_progress = False

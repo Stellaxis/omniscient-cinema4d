@@ -41,6 +41,22 @@ inline PostDrawSkip CheckPostDrawGate(const PostDrawGate& g)
     return PostDrawSkip::none;
 }
 
+// Admission before our owned draw checks current state, not the old draw's age.
+inline PostDrawSkip CheckCaptureDueDrawGate(const PostDrawGate& g)
+{
+    if (!g.armNs) return PostDrawSkip::unarmed;
+    if (g.request != g.armedRequest) return PostDrawSkip::request;
+    if (g.nowNs < g.armNs || g.nowNs - g.armNs > 5000000) return PostDrawSkip::arm_expired;
+    if (!g.ready) return PostDrawSkip::not_ready;
+    if (g.renderWithoutPost) return PostDrawSkip::render_flags;
+    if (!g.mainNoDraw) return PostDrawSkip::thread;
+    if (g.viewDrawing) return PostDrawSkip::view_drawing;
+    if (!g.view || g.view != g.armedView) return PostDrawSkip::view_changed;
+    if (g.drawSerial != g.armedDrawSerial) return PostDrawSkip::draw_changed;
+    if (g.executeSerial != g.armedExecuteSerial) return PostDrawSkip::execute_changed;
+    return PostDrawSkip::none;
+}
+
 struct PostDrawReadSnapshot
 {
     uint64_t generation, draw, execute, request;
