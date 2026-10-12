@@ -86,8 +86,8 @@ def test_newer_control_never_labels_old_pixels():
     newer = pose()
     newer['cameraMatrix'][12] += 1
     capture._native_boundary.snapshot_camera_pose.return_value = newer
-    capture.update_control_trace(dict(TRACE, controlEventId=43))
-    assert 'controlEventId' not in metadata(capture)
+    capture.update_control_trace(dict(TRACE, controlEventId=43, controlVirtualCameraApplyEpochNs=500))
+    assert metadata(capture)['controlEventId'] == 42  # Draw=404, before B=500.
 
 
 def test_camera_view_identity_mode_and_render_time_all_must_match():
@@ -118,6 +118,7 @@ def test_reused_and_fallback_images_are_not_tagged():
 
 def test_control_of_a_camera_outside_the_rendered_view_is_not_tagged():
     capture = capture_with_trace()
+    capture.update_control_trace(None)
     capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
     assert 'controlEventId' not in metadata(capture)
 
@@ -128,6 +129,7 @@ def test_telemetry_off_preserves_activity_without_pose_work_and_disable_clears_i
     capture.update_control_trace(TRACE)
     assert capture._has_recent_control_trace()  # Existing stale-image recovery signal.
     assert 'controlEventId' not in metadata(capture)
+    assert not capture._recent_control_traces
     capture._native_boundary.snapshot_camera_pose.assert_not_called()
     capture._native_boundary.set_pose_telemetry_enabled.assert_not_called()
     capture = capture_with_trace()
@@ -215,7 +217,8 @@ def test_optional_pose_exports_are_not_resolved_when_telemetry_is_off():
     boundary = NativeCaptureBoundary(enabled=False)
     functions = {'OmniscientNative_GetAbiVersion': Mock(return_value=1),
         'OmniscientNative_IsReady': Mock(return_value=1), 'OmniscientNative_CaptureViewportRGBA': Mock(return_value=0)}
-    optional = {'OmniscientNative_SetPoseTelemetryEnabled': Mock(return_value=0),
+    optional = {'OmniscientNative_ArmPostDrawPublish': Mock(return_value=0),
+        'OmniscientNative_SetPoseTelemetryEnabled': Mock(return_value=0),
         'OmniscientNative_SnapshotCameraPose': Mock(return_value=0),
         'OmniscientNative_CaptureViewportRGBAWithPose': Mock(return_value=0)}
     class Library:
@@ -271,3 +274,110 @@ def test_missing_applied_event_identity_clears_previous_tag():
     actions.set_latency_telemetry_enabled(True)
     actions._emit_control_trace_applied({'clientSendEpochNs': 101})
     assert 'controlEventId' not in metadata(capture)
+
+
+def test_recent_controls_select_newest_apply_before_draw_without_pose_fallback():
+    capture = capture_with_trace()
+    newer = pose()
+    newer['cameraMatrix'][12] += 1
+    capture._native_boundary.snapshot_camera_pose.return_value = newer
+    capture.update_control_trace(dict(TRACE, controlEventId=43, controlVirtualCameraApplyEpochNs=500))
+    assert metadata(capture)['controlEventId'] == 42
+    # Review reproduction: A=303, B=500, new PA draw=600 must not tag A.
+    capture._captured_pose['renderEpochNs'] = 600
+    assert 'controlEventId' not in metadata(capture)
+    capture._captured_pose = dict(newer, renderEpochNs=600)
+    assert metadata(capture)['controlEventId'] == 43
+    # Consecutive identical poses: time still excludes the newer apply.
+    capture._native_boundary.snapshot_camera_pose.return_value = newer
+    capture.update_control_trace(dict(TRACE, controlEventId=44, controlVirtualCameraApplyEpochNs=700))
+    assert metadata(capture)['controlEventId'] == 43
+    capture._captured_pose['renderEpochNs'] = 800
+    assert metadata(capture)['controlEventId'] == 44
+
+
+def test_ring_expiry_bound_and_housekeeping():
+    capture = capture_with_trace()
+    for event in range(43, 53):
+        capture.update_control_trace(dict(TRACE, controlEventId=event))
+    assert len(capture._recent_control_traces) == 8
+    assert metadata(capture)['controlEventId'] == 52
+    with patch('stream.viewport_capture.time.monotonic', return_value=capture._latest_control_trace_expires_mono + 1):
+        assert 'controlEventId' not in metadata(capture)
+        assert capture._control_tag_reject[1]['controlTagReject'] == 'all_expired'
+    capture.update_control_trace(None)
+    assert not capture._recent_control_traces
+    capture.update_control_trace(TRACE)
+    capture.set_latency_telemetry_enabled(False)
+    assert not capture._recent_control_traces
+
+
+def test_reject_reasons_are_checkpoint_only_with_matrix_ulp_distances():
+    cases = [('cameraMatrix', [2.] * 16, 'camera_matrix_mismatch'),
+             ('viewMatrix', [2.] * 16, 'view_matrix_mismatch'),
+             ('identity', [1, 2, 4], 'identity_mismatch'),
+             ('mode', 'viewport', 'mode_mismatch'),
+             ('renderEpochNs', 302, 'render_before_apply'),
+             (None, None, 'no_rendered_pose')]
+    for field, value, reason in cases:
+        capture = capture_with_trace()
+        if field:
+            capture._captured_pose[field] = value
+        else:
+            capture._captured_pose = None
+        row = metadata(capture)
+        assert 'controlEventId' not in row
+        assert 'controlTagReject' not in row
+        capture._last_payload_metadata = row
+        capture._record_written_frame(SimpleNamespace(frame_id=7, metadata=row))
+        checkpoint = capture._host_frame_checkpoints[-1]
+        assert checkpoint['controlTagReject'] == reason
+        assert 'controlTagCameraMaxUlp' in checkpoint and 'controlTagViewMaxUlp' in checkpoint
+        if field == 'cameraMatrix':
+            assert checkpoint['controlTagCameraMaxUlp'] > 0
+    capture = capture_with_trace()
+    capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
+    # A newer apply with no rendered camera must not resurrect an old ID.
+    assert 'controlEventId' not in metadata(capture)
+    capture.update_control_trace(None)
+    assert 'controlEventId' not in metadata(capture)
+    assert capture._control_tag_reject[1]['controlTagReject'] == 'no_trace'
+    capture.update_control_trace(dict(TRACE, __camera_not_rendered=True))
+    assert 'controlEventId' not in metadata(capture)
+    assert capture._control_tag_reject[1]['controlTagReject'] == 'no_applied_pose'
+
+
+def test_native_source_four_and_optional_arm_are_flag_gated():
+    boundary = NativeCaptureBoundary(enabled=False)
+    boundary._enabled = True
+    boundary._refresh_plugin_registration_if_needed = Mock()
+    boundary._read_lifecycle_state = Mock()
+    boundary._capture_fn = Mock(return_value=0)
+    def presentation(w, h, stride, pixels, size, flags, matrices, identity, projection, acquisition):
+        for i, v in enumerate(MATRIX + MATRIX):
+            matrices[i] = v
+        for i, v in enumerate((1, 2, 3, 404, 1)):
+            identity[i] = v
+        acquisition[2] = 4
+        return 0
+    boundary._capture_presentation_fn = presentation
+    boundary.capture_rgba(2, 2)
+    assert boundary.last_capture_source == 'post_draw'
+    boundary._arm_post_draw_fn = Mock(return_value=0)
+    assert not boundary.arm_post_draw_publish()
+    boundary._arm_post_draw_fn.assert_not_called()
+    boundary._post_draw_enabled = True
+    assert boundary.arm_post_draw_publish()
+    boundary._arm_post_draw_fn.assert_called_once_with()
+    boundary._arm_post_draw_fn = None  # Old native modules remain supported.
+    assert not boundary.arm_post_draw_publish()
+
+
+def test_capture_due_failed_draw_is_not_reported_as_completed():
+    actions = C4DActions()
+    actions._eventadd_redraw_enabled = True
+    actions.request_redraw(document_changed=False)
+    fake = SimpleNamespace(DrawViews=Mock(return_value=False), EventAdd=Mock())
+    with patch('stream.c4d_actions.c4d', fake):
+        assert not actions.flush_redraw(capture_due=True)
+    fake.DrawViews.assert_called_once()

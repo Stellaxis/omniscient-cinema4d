@@ -1371,6 +1371,7 @@ class C4DActions:
                         self._emit_state("host_checkpoint", {"stage": "drawComplete",
                             "controlEventId": event_id, "epochNs": complete_ns})
                     self._draw_control_ids.clear()
+                return draw_completed
             return True
         except Exception:
             if document_update_due:

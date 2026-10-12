@@ -1,0 +1,17 @@
+suspension: exit -6
+Assertion failed: (reads==0 && g_postPerf[6]==9), function main, file native_post_draw_regressions.cpp, line 118.
+
+cache_request: exit -6
+Assertion failed: (UpdateSceneHookCacheFromDraw(&document, document.view, 1)), function main, file native_post_draw_regressions.cpp, line 132.
+
+pending_execute: exit -6
+Assertion failed: (!TryPostDrawPublish(2,2,8,pixels,0,2)), function main, file native_post_draw_regressions.cpp, line 139.
+
+synchronous_read: exit -6
+Assertion failed: (draws==1 && stops>=2 && reads==1), function main, file native_post_draw_regressions.cpp, line 144.
+
+sample_mismatch: exit -6
+Assertion failed: (UpdateSceneHookCacheFromDraw(&document, &viewA, 1)), function main, file native_post_draw_regressions.cpp, line 155.
+
+draw_pass: exit -6
+Assertion failed: (g_lastPostDraw.lastView==reinterpret_cast<uintptr_t>(&viewA)), function main, file native_post_draw_regressions.cpp, line 166.

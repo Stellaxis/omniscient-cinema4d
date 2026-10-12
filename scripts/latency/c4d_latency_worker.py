@@ -33,6 +33,9 @@ class LatencyWorker(AcceptanceWorker):
         self.release_observer_installed = False
         self.preflight_capture_ok = False
         self.preflight_capture_error = ''
+        self.preflight_motion_steps = 0
+        self.preflight_frame_metadata = {}
+        self.preflight_probe_failures = 0
         self.record_insert_frames = []
         self.bench_observers_installed = False
         self.bench_cycle = 0
@@ -93,6 +96,10 @@ class LatencyWorker(AcceptanceWorker):
         self.doc.InsertObject(floor)
 
     def execute(self, command):
+        # C4D module loading changes cwd after Popen. Keep the explicitly
+        # requested in-worktree sandbox's short relative Unix socket local.
+        if command.get('action') == 'start' and os.environ.get('C4D_LATENCY_SOCKET_CWD'):
+            os.chdir(os.environ['C4D_LATENCY_SOCKET_CWD'])
         if os.environ.get('OMNI_BENCH_ISOLATED_ROOT'):
             if self.bench_faults is None:
                 from bench_fault_worker import FaultWorker
@@ -171,21 +178,55 @@ class LatencyWorker(AcceptanceWorker):
             # This explicit GUI-only command checks one real native/ring frame;
             # it neither fakes a connection nor drains production actions.
             capture = self.runtime.session.viewport_capture
+            if command.get('moving'):
+                self.preflight_motion_steps += 1
+                matrix = c4d.Matrix(self.baseline)
+                matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
+                self.cam.SetMg(matrix)
+                self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
+            if os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1':
+                c4d.documents.SetActiveDocument(self.doc)
+                if self.runtime.actions._sync_draw_views(c4d):
+                    capture.arm_post_draw_publish()
             self.preflight_capture_ok = bool(capture.capture_tick(force=True))
             self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
+            # Keep the actual just-written row before expression preparation
+            # can invalidate the publication cache via document events.
+            self.preflight_frame_metadata = dict(capture._last_payload_metadata or {})
+            if command.get('moving') and self.preflight_capture_ok:
+                # GUI-only comparator probe: create a real pending request for
+                # the just-published draw, then run the normal pre-draw producer.
+                # Never publish the extra probe as a phone/stream frame.
+                cfg = self.runtime.session.config
+                if capture._native_boundary.capture_rgba(cfg.width, cfg.height,
+                        flags=capture._native_capture_flags) is None:
+                    self.preflight_probe_failures += 1
+                else:
+                    self.doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
+                    self.runtime.actions._sync_draw_views(c4d, animate=True)
+
         else:
             super().execute(command)
         if command.get('action') == 'start':
             self.runtime._apply_stream_config({'width': 1280, 'height': 720, 'fps': 30,
                 'depth_enabled': False, 'latency_telemetry_enabled': True})
+            # start_stream clears queued actions. Route the fixture profile
+            # after startup so the production SDK handler can apply it.
+            self.runtime.router.route({'type': 'render_mode', 'mode': 'solid'})
+            self.runtime.router.route({'type': 'viewport_mode',
+                                       'mode': os.environ['C4D_LATENCY_CAPTURE_MODE']})
 
     def observe(self):
         result = super().observe()
+        result['worker_cwd'] = os.getcwd()
+        result['helper_socket_path'] = self.runtime.helper_process.config.socket_path
+        result['helper_pid'] = self.runtime.helper_process.pid
+        result['helper_process_rc'] = self.runtime.helper_process.poll()
         capture = self.runtime.session.viewport_capture
         native = capture._native_boundary
         if not getattr(native, '_capture_pose_fn', None):
             raise RuntimeError('Package lacks exact rendered-pose latency ABI; build candidate 30 first')
-        metadata = getattr(capture, '_last_payload_metadata', None) or {}
+        metadata = getattr(capture, '_last_payload_metadata', None) or self.preflight_frame_metadata
         cfg = self.runtime.session.config
         focal_length = None
         if self.doc is not None:
@@ -209,6 +250,8 @@ class LatencyWorker(AcceptanceWorker):
         result['record_insert_frames'] = list(self.record_insert_frames)
         result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
+            preflight_motion_steps=self.preflight_motion_steps,
+            preflight_probe_failures=self.preflight_probe_failures,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,
             source_frames=capture.stats.frames_written, active_capture_backend=capture._last_color_source,
             capture_profile={'scene_capture_mode': result.get('capture_mode'),

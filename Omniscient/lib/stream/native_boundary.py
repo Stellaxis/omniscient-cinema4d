@@ -229,6 +229,8 @@ class NativeCaptureBoundary:
         self._suspend_capture_fn: Optional[Any] = None
         self._set_capture_enabled_fn: Optional[Any] = None
         self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
+        self._post_draw_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+        self._arm_post_draw_fn = None
         self._capture_diagnostics_fn = None
         self.last_capture_source = "unknown"
         self.last_capture_render_epoch_ns = 0
@@ -433,7 +435,7 @@ class NativeCaptureBoundary:
                                                          matrices, identity, projection, acquisition))
                     self.last_capture_document_identity = int(acquisition[3])
                     self.last_capture_pose = self._decode_pose(matrices, identity) if rc == NATIVE_CAPTURE_OK else None
-                    self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh"}.get(acquisition[2], "unknown")
+                    self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh", 4: "post_draw"}.get(acquisition[2], "unknown")
                     self.last_capture_render_epoch_ns = int(identity[3])
                     if rc == NATIVE_CAPTURE_OK and acquisition[0] and acquisition[1]:
                         self.last_capture_acquisition = {"id": int(acquisition[0]), "captureTimeNs": int(acquisition[1]),
@@ -448,7 +450,7 @@ class NativeCaptureBoundary:
                             diagnostic = (ctypes.c_uint64 * 2)()
                             rc = int(self._capture_diagnostics_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity, diagnostic))
                             if rc == NATIVE_CAPTURE_OK:
-                                self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh"}.get(diagnostic[0], "unknown")
+                                self.last_capture_source = {1: "fresh", 2: "cached", 3: "cached_then_fresh", 4: "post_draw"}.get(diagnostic[0], "unknown")
                                 self.last_capture_render_epoch_ns = int(diagnostic[1])
                         else:
                             rc = int(self._capture_pose_fn(w, h, stride, buffer, payload_size, int(flags), matrices, identity))
@@ -718,6 +720,8 @@ class NativeCaptureBoundary:
         offscreen_fn = getattr(library, "OmniscientNative_CaptureOffscreenRGBA", None)
         capture_presentation_fn = getattr(library, "OmniscientNative_CaptureViewportRGBAWithPresentation", None)
         reset_capture_cache_fn = getattr(library, "OmniscientNative_ResetCaptureCache", None)
+        arm_post_draw_fn = (getattr(library, "OmniscientNative_ArmPostDrawPublish", None)
+                            if self._post_draw_enabled else None)
         set_pose_fn = snapshot_pose_fn = capture_pose_fn = capture_diagnostics_fn = None
         if self._pose_telemetry_enabled:
             set_pose_fn = getattr(library, "OmniscientNative_SetPoseTelemetryEnabled", None)
@@ -744,6 +748,7 @@ class NativeCaptureBoundary:
                 ("CaptureOffscreenRGBA", offscreen_fn),
                 ("CaptureViewportRGBAWithPresentation", capture_presentation_fn),
                 ("ResetCaptureCache", reset_capture_cache_fn),
+                ("ArmPostDrawPublish", arm_post_draw_fn),
                 ("SetPoseTelemetryEnabled", set_pose_fn),
                 ("SnapshotCameraPose", snapshot_pose_fn),
                 ("CaptureViewportRGBAWithPose", capture_pose_fn),
@@ -778,6 +783,9 @@ class NativeCaptureBoundary:
                 ctypes.c_uint32,
             ]
             capture_fn.restype = ctypes.c_int32
+            if callable(arm_post_draw_fn):
+                arm_post_draw_fn.argtypes = []
+                arm_post_draw_fn.restype = ctypes.c_int32
             if callable(set_pose_fn):
                 set_pose_fn.argtypes = [ctypes.c_int32]
                 set_pose_fn.restype = ctypes.c_int32
@@ -846,6 +854,7 @@ class NativeCaptureBoundary:
         self._api_version_fn = api_version_fn if callable(api_version_fn) else None
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
+        self._arm_post_draw_fn = arm_post_draw_fn if callable(arm_post_draw_fn) else None
         self._capture_diagnostics_fn = capture_diagnostics_fn if callable(capture_diagnostics_fn) else None
         if all(callable(fn) for fn in (set_pose_fn, snapshot_pose_fn, capture_pose_fn)):
             self._set_pose_telemetry_fn, self._snapshot_pose_fn, self._capture_pose_fn = set_pose_fn, snapshot_pose_fn, capture_pose_fn
@@ -865,6 +874,17 @@ class NativeCaptureBoundary:
         self._set_capture_enabled_fn = set_capture_enabled_fn if callable(set_capture_enabled_fn) else None
         return True
 
+    def arm_post_draw_publish(self) -> bool:
+        if not self._post_draw_enabled:
+            return False
+        with self._lock:
+            if not self._enabled or not callable(self._arm_post_draw_fn):
+                return False
+            try:
+                return int(self._arm_post_draw_fn()) == NATIVE_CAPTURE_OK
+            except Exception:
+                return False
+
     def _read_perf_counters_locked(self) -> Optional[Dict[str, int]]:
         fn = self._perf_counter_fn
         if not callable(fn):
@@ -880,6 +900,22 @@ class NativeCaptureBoundary:
             if rc != NATIVE_CAPTURE_OK:
                 return None
             metrics[key] = int(out.value)
+        if self._post_draw_enabled:
+            names = ['attempts', 'hits', 'read_ns_total', 'capture_minus_render_ns_total',
+                     'verify_equal', 'verify_mismatch', 'execute_skips']
+            skips = ['none', 'unarmed', 'request', 'arm_expired', 'not_ready', 'render_flags',
+                     'thread', 'view_drawing', 'draw_not_main', 'draw_changed', 'execute_changed',
+                     'view_changed', 'draw_expired', 'read_failed', 'black', 'raced']
+            extra = [('post_draw_' + name, 12 + index) for index, name in enumerate(names)]
+            extra += [('post_draw_skip_' + name, 32 + index) for index, name in enumerate(skips)]
+            extra += [('post_draw_age_bin_' + str(index), 100 + index) for index in range(65)]
+            for name, counter_id in extra:
+                out = ctypes.c_uint64(0)
+                try:
+                    if int(fn(counter_id, ctypes.byref(out))) == NATIVE_CAPTURE_OK:
+                        metrics[name] = int(out.value)
+                except Exception:
+                    break
         return metrics
 
     def _host_api_compatible(self, native_api_version: Optional[int]) -> bool:

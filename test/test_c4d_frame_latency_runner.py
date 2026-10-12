@@ -1,6 +1,7 @@
 """Argument/output-layout tests only: no apps, helpers, devices or builds."""
 import importlib.util
 import json
+import os
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,12 +74,17 @@ def test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path(tmp_pat
             instance.release_observer_installed = True
             draw, capture = Mock(), Mock(return_value=True)
             instance.runtime = SimpleNamespace(actions=SimpleNamespace(_sync_draw_views=draw),
-                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture)))
+                session=SimpleNamespace(viewport_capture=SimpleNamespace(capture_tick=capture, _last_payload_metadata={})))
             instance.execute({'action': 'preflight_draw'})
             draw.assert_called_once()
             capture.assert_not_called()
             instance.execute({'action': 'preflight_capture'})
             capture.assert_called_once_with(force=True)
+            instance.runtime.session.viewport_capture.arm_post_draw_publish = Mock()
+            draw.return_value = True
+            with patch.dict(os.environ, {'OMNISCIENT_C4D_POST_DRAW_PUBLISH': '1'}):
+                instance.execute({'action': 'preflight_capture'})
+            instance.runtime.session.viewport_capture.arm_post_draw_publish.assert_called_once_with()
             capture.return_value = False
             instance.runtime.session.viewport_capture.last_error = lambda: 'native not ready'
             instance.execute({'action': 'preflight_capture'})
@@ -128,7 +134,7 @@ def test_owned_group_cleanup_reaches_children_after_host_exit():
 
 def test_shared_analyzer_creates_phone_trace_and_summary_by_read_only_path(tmp_path):
     # Real shared pure-Python analysis, with the phone file-copy API substituted.
-    maya_root = ROOT.parent / 'omniscient-maya'
+    maya_root = Path(os.environ.get('OMNISCIENT_TEST_MAYA_ROOT', ROOT.parent / 'omniscient-maya'))
     latency = runner.bench_module(maya_root, 'frame_latency')
     device = runner.bench_module(maya_root, 'device_support')
     assert Path(latency.__file__).resolve() == maya_root / 'scripts/acceptance/frame_latency.py'
@@ -273,7 +279,7 @@ def test_step_checker_is_static_geometry_and_does_not_override_solid_mode(tmp_pa
 
 
 def test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy(tmp_path):
-    maya = ROOT.parent / 'omniscient-maya'
+    maya = Path(os.environ.get('OMNISCIENT_TEST_MAYA_ROOT', ROOT.parent / 'omniscient-maya'))
     http = runner.bench_module(maya, 'run_phone_acceptance')
     exchange = http.Exchange('x'*32, tmp_path)
     exchange.begin_probe(tmp_path, '0123456789abcdef')

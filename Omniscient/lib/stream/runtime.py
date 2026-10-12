@@ -148,6 +148,7 @@ class StreamRuntime:
         self._capture_request_pending = False
         self._joystick_redraw_requested = False
         self._last_joystick_prime_ts = None
+        self._post_draw_publish_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
         self._early_joystick_redraw = os.environ.get("OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW") == "1"
         self._capture_activity = CaptureActivity()
         self._poll_stop = threading.Event()
@@ -2657,6 +2658,8 @@ class StreamRuntime:
                     if joystick_prime_due:
                         self._last_joystick_prime_ts = now
                     self.diagnostics.increment("main_thread_redraw_flushes")
+                    if self._post_draw_publish_enabled and should_capture_on_main:
+                        self.session.viewport_capture.arm_post_draw_publish()
             except Exception:
                 logger.exception("Flushing redraw request failed on main thread")
 

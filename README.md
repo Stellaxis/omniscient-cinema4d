@@ -81,6 +81,7 @@ Optional environment variables:
 - `OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW`: `0` by default. Set `1` to enable redraw-and-retry when native capture reports a black frame.
 - `OMNISCIENT_C4D_NATIVE_BLACK_RETRY_COOLDOWN`: cooldown in seconds between native black-frame redraw retries (default `1.5`).
 - `OMNISCIENT_C4D_NATIVE_BLACK_SKIP_RENDERDOC`: `1` by default. When native returns black frames, skip RenderDocument fallback unless you explicitly disable this.
+- `OMNISCIENT_C4D_POST_DRAW_PUBLISH`: `0` by default. Exact `1` enables the experimental one-shot publication after a completed synchronous video draw. See [gate, counters and validation](docs/c4d-fresh-frame.md).
 - `OMNISCIENT_C4D_NATIVE_SCENEHOOK_DRAW_CAPTURE`: `0` by default. An experimental main-queue cache timer; keep disabled for the qualified path.
 - `OMNISCIENT_C4D_NATIVE_SCENEHOOK_EXEC_CAPTURE`: `1` by default. Refreshes the cache before drawing, restricted to C4D's main thread; expression workers cannot read the framebuffer. Disabling it is an investigation override requiring image-freshness checks.
 - `OMNISCIENT_C4D_NATIVE_CACHE_REQUIRE_DRAW_SERIAL`: ignored unless scene-hook execute cache refresh is enabled.

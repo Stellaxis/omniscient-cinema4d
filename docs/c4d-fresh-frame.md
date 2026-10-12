@@ -1,0 +1,361 @@
+# C4D fresh-frame candidate 34 — review fixes
+
+Build 34 supersedes the build-33 behavior described in the historical section
+below. Post-draw publication remains OFF unless the environment value is exactly
+`1`. The flag-OFF native capture bodies keep their old read/caching behavior;
+control attribution telemetry changes independently.
+
+## Review decisions and regression evidence
+
+1. Execute verification sampling now follows pending-request, dimensions,
+   suspension and idle checks, and rechecks request/suspension immediately before
+   reading. The reviewer’s suspended tenth-skip sequence performs no read.
+2. An eligible arm now authorizes an additional native synchronous redraw of the
+   selected BaseDraw. `TryPostDrawPublish` owns that `DrawViews` return and the
+   immediate read within one main-thread call, without an event-loop turn.
+   `StopDrawViewsThread` runs outside admission before drawing and again after
+   success. The flags are `NO_THREAD | NO_ANIMATION | ONLY_BASEDRAW`; `PRIVATE_NO_WAIT_GL_FINISHED` is omitted. `VIEWDRAWING` is
+   checked immediately before readback. This conservative extra draw has a
+   performance cost which requires phone measurement before default enablement.
+3. Callback entered/exited counters are compared under admission, along with
+   the normal draw’s Execute serial. An Execute announced but awaiting admission
+   cannot disappear into the capture baseline. Reset invalidations advance both
+   counters. Entry during readback invalidates the candidate.
+4. Execute skipping validates cache document, resolved view, dimensions, flags,
+   byte count and draw serial against the pending request.
+5. Tags select the newest apply preceding the pixel’s recorded DRAW_PASS epoch
+   before testing pose or expiry. A newer mismatched/expired apply blocks older
+   entries. A=303 / B=500 / PA draw=600 stays untagged; draw=404 retains A.
+6. Only successful normal DRAW_PASS callbacks update post-draw completion state.
+   Highlight and AFTER_CLEAR callbacks cannot refresh its serial, view, main-thread
+   flag or timestamp. Completed auxiliary passes inside our synchronous draw are
+   allowed; pending callbacks or entry after its return invalidate admission.
+7. `flush_redraw(capture_due=True)` returns the actual synchronous-draw result,
+   so a failed draw cannot cause runtime to arm an older completed draw.
+
+Sample mismatches invalidate the post-draw marker, resume the old Execute
+producer, and latch a refusal for that capture. Refused gates, failed/unchanged
+synchronous draws, unexpected generations, read failure/black and comparison
+anomalies all count and fall through to the old native capture path. Candidate
+bytes are never published before final validation.
+
+The six native regressions execute the production function bodies against a
+fake host. All six abort against `55f5541` at their intended assertions (see
+`output/performance-release-34/native-regressions-before.log`). Python regressions
+also fail before the fix for recurring-pose attribution and DrawViews=False.
+These are scheduling/behavior checks, not evidence of renderer safety.
+
+## Local SDK evidence and unresolved contract
+
+The retained SDK root is `/Users/raphael/SDKs/Maxon/Cinema4D/current`.
+`frameworks/cinema.framework/source/c4d_general.h:792` says
+“Stops all draw views thread.” Its DrawViews comment at lines 885–890 says
+“Must be called from the main thread.” and returns true on success.
+`frameworks/cinema.framework/source/ge_prepass.h:2884` explicitly describes
+`NO_THREAD` as “Synchronous call.” Line 2898 declares:
+
+```cpp
+PRIVATE_NO_WAIT_GL_FINISHED = (1 << 3), ///< @markPrivate
+```
+
+This proves the flag’s identity and our omission of it, but **does not prove a
+Metal GPU-completion contract**. No explicit wait/completion guarantee is present
+in the retained headers. The requested header text proving those semantics is
+therefore unavailable; inference from the flag name must not be represented as
+proof. Next best evidence is same-call synchronous drawing, stopping draw workers,
+final host-state checks, moving byte comparisons, and isolated assertion scans.
+There is no documented renderer-wide exclusion lease: an internal renderer stage
+could precede our hook’s admission. Live scene/phone stress remains necessary,
+and even an assertion-free smoke does not establish safety for every renderer.
+
+## Build 34 results
+
+The final sealed archive uses clean source commit
+`0181523e1b6af9c798d02c2884b162c43d1a5b62`; the native-source and all 29 packaged
+Python file hashes match this worktree. Its manifest covers 50 files. Native
+rebuild reports `BUILD SUCCEEDED`; archive audit and arm64/dependency/signature
+checks pass. Helper bytes still match frozen Blender 3.0.28 exactly. The later
+moving-smoke worker changes are external fixture tooling copied into each run,
+not packaged plugin changes.
+
+Final full suite: **365 passed, 1 skipped in 62.29 s**. The skip remains the existing
+sibling-helper broker test. Interpreter: `/Users/raphael/miniforge3/bin/python3`
+(Python 3.12.8, pytest 8.4.1). Exact commands/results are also retained in
+`output/performance-release-34/checks.json`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `4ce4751f8577c5b748ff03f6532647a6f006aeb880f0e1f0a667946d707cd134` |
+| Packaged native bridge | `57c442fd151cba9d60a850ac395faa987c6f606fe41c258e2f1600af3b13808c` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+| Native source digest | `3d2e12e83010f915861671aede2d3e1acc4cd9ed73c5745fad3f0470831d355f` |
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-34/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-34 --candidate-build 34
+PYTHONDONTWRITEBYTECODE=1 python3 package.py --audit output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+PYTHONDONTWRITEBYTECODE=1 python3 output/performance-release-34/verify_build.py
+git diff --check
+```
+
+The moving smoke explicitly issues an extra **unarmed** native request after
+its real frame and executes C4D’s expression preparation/synchronous draw. That
+exercises the original Execute tenth-skip comparator on a genuine pending
+request. The extra probes are not published as stream frames and must be
+excluded when interpreting the moving run’s hit ratio. The moving fixture alone
+sets `OMNISCIENT_C4D_AUTO_DOWNSCALE=0` in its disposable child environment to keep
+the requested 1280×720 image; the production adaptive default is unchanged. It
+snapshots each actual written metadata row before expression/document events can
+invalidate the cached diagnostic row.
+
+Earlier attempts remain local evidence: the first sealed candidate at `688d44d`
+passed flag OFF but safely refused all 31 flag-ON captures (completed auxiliary
+passes were being treated as generation races). `0181523` corrects that accounting
+while preserving pending callback rejection; the final stationary flag-ON run
+has 30/30 hits, age p50 0.5–0.6 ms, and zero assertions. Moving attempt 01 exercised
+14 equal comparisons before a not-ready extra probe caused a fixture error;
+attempt 02 continued counting these probes but failed the requested 720p profile
+because production auto-downscale reduced dimensions. Zero mismatches/assertions
+in either attempt do not make those failed fixtures passing evidence. Their
+summaries and captured states remain under the named output directory.
+
+| Final run | Result | Post-draw evidence | Assertions / cleanup |
+| --- | --- | --- | --- |
+| `smoke-off-02` | passed | exact native 1280×720 frame; no post-draw counters probed | 0 / clean |
+| `smoke-on-02` | passed | 30 attempts / 30 hits; p50 0.5–0.6 ms; no comparisons | 0 / clean |
+| `smoke-moving-03` | passed | 30 camera moves; 29 frame hits, 1 draw-expiry fallback; 30 extra unarmed probes; 5 equal comparisons / 0 mismatches; p50 1.3–1.4 ms | 0 / clean |
+
+Moving native readback totals 1,366.549212 ms over 29 hits (mean **47.122 ms**);
+stationary totals 446.559958 ms over 30 hits (mean **14.885 ms**). The age histogram
+measures capture start minus recorded normal draw epoch, not read completion or
+phone presentation. These explicit GUI commands are not a video-clock test; the
+moving read cost does not demonstrate sustained 30 fresh fps. The extra redraw,
+GPU/read costs, throttling and fallbacks need full physical-phone measurement.
+
+All final launches use the exact sealed ZIP, disposable preferences under
+`output/s34/`, one matching loaded native image, and only owned-process cleanup.
+Computer Use observed the disposable C4D scene. No physical phone run was performed. The
+default stays OFF; pending physical acceptance remains the full checklist in the
+historical section: matched controls/first response and tags, >=29.9 distinct
+fresh frames/s, source-4 p50 <5 ms, draw/capture budgets and <=66.7 ms publish
+gaps, recording keys/ten-minute playback, Viewport mode, mouse orbit, 10 Hz
+updates, stalls/recovery and clean shutdown with zero assertions/mismatches.
+
+Exact final flag-OFF, flag-ON and moving commands:
+
+```sh
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-34/smoke-off-02 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-34/smoke-on-02 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-34/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --preflight-moving --output-dir output/performance-release-34/smoke-moving-03 --sandbox-root output/s34 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1
+```
+
+Changed files for build 34:
+
+- Capture/attribution: `Omniscient/lib/stream/c4d_actions.py`,
+  `Omniscient/lib/stream/viewport_capture.py`,
+  `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`.
+- Requested regressions: `test/native_post_draw_regressions.cpp`,
+  `test/test_stream_post_draw_gate.py`, `test/test_stream_control_trace.py`;
+  existing fixtures adjusted in `test/test_stream_protocol.py` and
+  `test/test_c4d_frame_latency_runner.py`.
+- Isolated smoke tooling: `scripts/latency/c4d_latency_worker.py`,
+  `scripts/latency/run_c4d_frame_latency.py`.
+- This report, plus build/check/smoke evidence, hashes, reproducible verification
+  script and retained xcconfig under `output/performance-release-34/`.
+
+Commits: `688d44d` implements the review fixes and native/Python regressions;
+`0181523` admits completed auxiliary passes within the owned synchronous draw.
+The final commit seals build-34 evidence and fixed-resolution moving-smoke tooling. No merge, push or installed-plugin
+changes were performed.
+
+---
+
+# Historical candidate 33
+
+Workstream 3, based on `4bf03e8`, isolated branch `c4d-fresh-frame`.
+The installed build 20, user preferences/scenes, iOS checkout and other worktrees
+are not modified. No phone qualification or default enablement is implied.
+
+## Tagging
+
+Telemetry keeps eight recent applies, with their exact apply-time pose, apply
+checkpoint and monotonic expiry. Frames select the newest unexpired entry which
+passes the existing `pose_matches`; the predicate and camera/view matrix policy
+are unchanged. The latest activity slot remains for stale-image recovery.
+Invalid traces, missing identities, invalidation and telemetry toggles clear the
+ring. Telemetry-off does not populate or inspect the ring.
+
+Untagged native/non-reused frames record `controlTagReject`,
+`controlTagCameraMaxUlp` and `controlTagViewMaxUlp` only in the existing
+`hostFrameCheckpoints` row. The diagnostic candidate is the newest unexpired
+apply at or before the rendered epoch (or the newest entry when render precedes
+all applies). Reasons follow the unchanged predicate order. Missing matrix ULP
+values are null. Reused/fallback frames remain untagged.
+
+## Post-draw publication
+
+Only the exact `OMNISCIENT_C4D_POST_DRAW_PUBLISH=1` enables new work, independently
+of telemetry. With the flag off Python does not look up the arm export or arm;
+native code does not probe a token, update callback generations, lock admission,
+read/verify post-draw pixels or read the new counters. Old Python never arms;
+old native modules lack the optional export and keep streaming.
+
+After a successful capture-due redraw flush, runtime arms before its capture.
+The thread-local one-shot arm names the next global request serial and the
+completed draw/prepare/view generations. A worker cannot consume another
+thread's arm; an interleaved request rejects it. The 5 ms arm and 8 ms draw
+limits remain. Lifecycle, suspension, render-without-post, thread, drawing,
+serial/prepare and active-view gates must all pass.
+
+C4D's public `StopDrawViewsThread()` quiesces existing draw workers before the
+admission mutex is acquired. Execute and Draw announce entry atomically before
+acquiring that same mutex. New callback state is mutex-protected. The read goes
+into scratch memory; after it returns, callback/draw/prepare/request generations,
+active document/view, running-draw state and capture readiness are revalidated.
+A changed generation discards the candidate and falls back to the original
+cache path without publishing candidate pixels or provenance. The mutex is
+never held while stopping draw workers. A callback arriving during the read
+announces its generation before waiting for admission.
+
+This is quiescence plus detection, not a claim that a plugin mutex locks every
+internal Metal stage. The SDK does not document a renderer-wide lock or a GPU
+completion guarantee for `GetViewportImage` after `DrawViews`. An assertion-free
+local smoke and the physical runs below are necessary evidence; they cannot
+prove safety for every host/scene. Keep the default off.
+
+A successful candidate publishes with the current serial and native source 4
+(`post_draw`). The next pre-draw Execute skips redundant readback at that serial;
+when pose telemetry is enabled every tenth skip compares the established
+pre-draw read against cached bytes. That sample never replaces the cache.
+
+Counters (additive ABI): 12..18 are attempts, hits, read ns total,
+capture-minus-render ns total, verify equal/mismatch and Execute skips.
+32..47 count individual skip reasons in `PostDrawSkip` order.
+100..164 are source-4 capture-start-minus-render histograms in 100 us bins;
+last bin is >=6.4 ms. Python exposes them only with the flag on. A smoke median
+is reported as the lower bound of its bin, with its bin width.
+
+The latency runner forwards only this additional Omniscient flag, scans
+`c4d.log` for `failed assertion` and `uncommitted encoder`, and fails on matches.
+Flag-on GUI preflight draws/arms/captures in a single worker callback for 30
+successful captures; flag-off keeps the existing separated guarded calls.
+`--sandbox-root` retains all disposable app prefs in this worktree. A relative
+Unix socket path avoids macOS's socket length limit; the owned C4D launch uses
+the repository as its working directory.
+
+## Required physical-phone verification
+
+Repeat Camera AR against the same frozen phone/receiver/helper: >=100 matched
+frames and first-response events, >=95% eligible-frame tags and post-draw hits,
+source-4 capture-minus-render p50 <5 ms, >=29.9 distinct fresh acquisitions/s,
+zero assertions and byte-compare mismatches, draw p50 <=11.04 ms, capture-tick
+p95 <=baseline+2 ms, maximum publish gap <=66.7 ms, correct recording keys and
+clean owned shutdown. Inspect rejection ULP diagnostics before considering any
+matrix-policy change. Then ten-minute recording/playback, Viewport mode, mouse
+orbit and 10 Hz document updates must pass before default enablement.
+
+## Build and local checks
+
+The archive is sealed under `output/performance-release-33/` with 50 manifest
+files, clean source commit `0d3d8ab32c407e053d6844d48fbf8b9cf2e2b610` and
+candidate build 33. Archive audit and exact native-source/packaged-Python
+coverage pass. Full final suite: **358 passed, 1 skipped in 104.57 s**.
+The skip is the existing broker test whose sibling-helper path is absent in
+this worktree. Two initial tests also assumed a sibling Maya checkout; their
+explicit read-only `OMNISCIENT_TEST_MAYA_ROOT` override resolves that layout.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `c2e967efe7d5a9bf2726b2003d66c7303586361633b8fe2274e747aa1c22ffca` |
+| Packaged native bridge | `fe0a3180b490a5b3e6b0757b2deaccd2e861e5f6c702f0350a5cb13f0f0329c4` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+
+Xcode 16.4 is absent. The first Xcode 27 build hit the retained SDK's invalid
+`std::is_constructible` specialization. The documented build-only xcconfig
+uses `OTHER_CPLUSPLUSFLAGS = $(inherited) -Wno-invalid-specialization`; the SDK
+is unchanged. Native rebuild and packaging report `BUILD SUCCEEDED`/exit 0.
+Frozen helper commit `0dff3d6e9f8fa0265cc189db2905a759550cf965` is copied into
+`output/build33-inputs/helper` from the local object database. Frozen Blender
+3.0.28 manifest and release notes (`2f0e9ec`) are staged alongside it. Offline
+packaging deliberately does not verify newer remote HEADs or rebuild/re-sign
+the helper. The sealed bytes, not the canonical package, are used for smoke.
+
+Commands, from this worktree:
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-33/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release33_current --output-dir output/performance-release-33 --candidate-build 33
+PYTHONDONTWRITEBYTECODE=1 python3 package.py --audit output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+git diff --check
+```
+
+Retained logs: `tests-final.log`, `package.log`, `native-build.log`, `audit.log`;
+failed toolchain attempts are retained separately. `checks.json` records exact
+check commands/results; `build-evidence.json` and `SHA256SUMS` record identities.
+
+## Local GUI smoke (deliverable D)
+
+The exact sealed ZIP passes both final C4D 2026.4 preflights on this host. Each
+launch uses only built-in modules plus the disposable packaged plugin/worker,
+with preferences under `output/s33/`. Computer Use confirmed the launched C4D
+GUI; licensing completed without a repair/sign-in. The runner terminates only
+its own session/process group; final cleanup errors are empty.
+
+| Run | Result | Native evidence | Metal assertions | Cleanup |
+| --- | --- | --- | --- | --- |
+| `smoke-off-04` | passed | exact single loaded module; native 1280x720 capture; no post-draw symbols/counters probed | 0 | clean |
+| `smoke-on-01` | passed | 30 attempts / 30 hits; all skip reasons 0; source-4 age p50 bin **0.7–0.8 ms** | 0 | clean |
+
+Flag-on readback total is **597.498 ms**, mean **19.917 ms** over 30 hits.
+Native capture-minus-render total is 25.266 ms (mean 0.842 ms). Those times
+measure a stationary GUI smoke, not action-to-phone latency or sustained
+30-fresh-fps performance. Three redundant Execute reads were skipped. There
+were **zero sampled comparisons**, so zero verify mismatches does **not**
+validate the byte-compare path. The phone/moving-scene run must exercise it.
+The age median is histogram-quantized; no more precise p50 is claimed.
+
+Earlier failures are preserved: `smoke-off-01` and `smoke-off-02` loaded the
+correct plugin but failed helper readiness; the second helper log establishes
+`Failed to bind Unix control socket / No such file or directory`. C4D had
+changed cwd to its volumes module directory after the runner's Popen.
+The custom-sandbox worker now resets cwd to this repository immediately before
+helper start and records cwd/socket/pid/process status for diagnosis.
+`smoke-off-03` then captured native frames but failed the existing Solid profile
+check: `start_stream` clears queued actions, including the initial fixture
+request. The worker now routes Solid/capture mode after startup through the
+production SDK handler. It does not drain production actions from its timer.
+The ZIP/native bytes are unchanged throughout these tooling fixes and retries.
+
+Exact final commands:
+
+```sh
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-off-04 --sandbox-root output/s33 --host-ip 127.0.0.1
+OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-33/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-33/smoke-on-01 --sandbox-root output/s33 --host-ip 127.0.0.1
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q test/
+```
+
+Both smoke commands exit 0. After the final tooling changes the complete suite
+again passes: **358 passed, 1 skipped in 54.75 s**. `git diff --check` passes.
+`smoke-evidence.json` records every attempt, command, result, counter and
+limitation; full summaries/logs remain in each attempt directory.
+
+No phone was connected for these runs. The default remains 0. Runtime camera
+motion, threaded mouse orbit, GPU completion, sampled byte equality, controls
+and recording/playback correspondence, 30 fresh fps, stalls and recovery on
+real scenes remain physical acceptance requirements. Public SDK quiescence and
+callback-generation validation are implemented; a renderer-wide atomic lock
+and GPU fence are not documented by these SDK headers, so general Metal safety
+is not claimed from this stationary smoke.
+
+## Changed files
+
+- Tagging: `Omniscient/lib/stream/control_trace.py`, `Omniscient/lib/stream/viewport_capture.py`, `test/test_stream_control_trace.py`.
+- Native publication and binding: `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`, `native/c4d_bridge/include/omniscient_native_bridge.h`, `native/c4d_bridge/include/post_draw_gate.h`, `Omniscient/lib/stream/native_boundary.py`, `Omniscient/lib/stream/runtime.py`.
+- Gate checks: `test/native_post_draw_gate.cpp`, `test/test_stream_post_draw_gate.py`.
+- Latency tooling: `scripts/latency/run_c4d_frame_latency.py`, `scripts/latency/c4d_latency_worker.py`, `test/test_c4d_frame_latency_runner.py`.
+- Documentation: `README.md`, this report.
+- Committed build evidence: `output/performance-release-33/SHA256SUMS`, `build-evidence.json`, `checks.json`, `smoke-evidence.json`, `xcode27-sdk2026.xcconfig` (all under that output directory).
+
+The ZIP and full logs remain local build artifacts in the named output
+directory. Four commits implement A, B, C and D respectively; no merge or push
+is performed. The frozen helper/source staging is local to this worktree.
