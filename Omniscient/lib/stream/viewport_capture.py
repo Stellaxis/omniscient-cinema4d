@@ -25,6 +25,7 @@ from .native_boundary import (
     NATIVE_CAPTURE_BLACK_FRAME,
     NATIVE_CAPTURE_ENOSYS,
     NATIVE_CAPTURE_NOT_READY,
+    NATIVE_CAPTURE_DRAW_REQUIRED,
     NativeCaptureBoundary,
 )
 from .shared_memory import SLOT_PAYLOAD_CAPACITY, SharedMemoryStats, SharedMemoryWriter
@@ -243,6 +244,10 @@ class ViewportCapture:
         self._native_capture_disabled = False
         # Prefer active editor draw selection by default without forcing a fresh render pass.
         self._native_capture_flags = _env_int("OMNISCIENT_C4D_NATIVE_CAPTURE_FLAGS", 2, minimum=0)
+        self._capture_due_redraw = None
+        self._capture_due_draw_delegated = False
+        self._capture_due_capture_called = False
+        self._capture_due_completed = None
         self._post_draw_publish_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
         self._offscreen_capture = _env_true("OMNISCIENT_C4D_OFFSCREEN_CAPTURE", "0")
         self._native_black_retry_redraw = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW", "0")
@@ -1481,6 +1486,7 @@ class ViewportCapture:
             rgba = _render_once(use_preview)
             if (
                 self._renderdocument_redraw_retry
+                and not self._capture_due_draw_delegated
                 and (rgba is None or self._looks_black_rgb(rgba, width=width, height=height))
             ):
                 if self._force_main_view_redraw():
@@ -1510,7 +1516,8 @@ class ViewportCapture:
                 and self._looks_black_rgb(rgba, width=width, height=height)
             ):
                 # Retry preview once after a forced redraw before downgrading to non-preview.
-                if self._renderdocument_redraw_retry and self._force_main_view_redraw():
+                if (self._renderdocument_redraw_retry and not self._capture_due_draw_delegated
+                        and self._force_main_view_redraw()):
                     preview_retry = _render_once(True)
                     if preview_retry is not None and not self._looks_black_rgb(preview_retry, width=width, height=height):
                         self._last_color_source = "render_document"
@@ -1754,7 +1761,7 @@ class ViewportCapture:
         if self._offscreen_capture:
             return self._capture_rgba_offscreen(width, height)
 
-        if self._native_force_redraw and self._native_force_redraw_interval > 0:
+        if not self._capture_due_draw_delegated and self._native_force_redraw and self._native_force_redraw_interval > 0:
             self._native_force_redraw_counter += 1
             if (self._native_force_redraw_counter % int(self._native_force_redraw_interval)) == 0:
                 self._force_main_view_redraw()
@@ -1778,6 +1785,7 @@ class ViewportCapture:
             now = time.monotonic()
             should_retry = (
                 last_rc == NATIVE_CAPTURE_BLACK_FRAME
+                and not self._capture_due_draw_delegated
                 and self._native_black_retry_redraw
                 and (now - self._native_last_black_retry_ts) >= self._native_black_retry_cooldown_s
             )
@@ -1871,7 +1879,20 @@ class ViewportCapture:
 
     def _call_native_capture(self, width: int, height: int, flags: int) -> Optional[bytes]:
         started = time.perf_counter()
-        rgba = self._native_boundary.capture_rgba(width, height, flags=flags)
+        if self._capture_due_draw_delegated:
+            self._capture_due_capture_called = True
+        options = {"flags": flags}
+        if self._capture_due_draw_delegated:
+            options["capture_due_draw"] = True
+        rgba = self._native_boundary.capture_rgba(width, height, **options)
+        if (rgba is None and self._capture_due_redraw is not None
+                and self._native_boundary.last_capture_rc() == NATIVE_CAPTURE_DRAW_REQUIRED):
+            redraw, self._capture_due_redraw = self._capture_due_redraw, None
+            redraw()
+            rgba = self._native_boundary.capture_rgba(width, height, flags=flags)
+        if rgba is not None and self._capture_due_completed is not None:
+            self._capture_due_completed(getattr(self._native_boundary, "last_capture_render_epoch_ns", 0))
+            self._capture_due_completed = None
         self._captured_pose = getattr(self._native_boundary, "last_capture_pose", None) if rgba is not None else None
         document_identity = getattr(self._native_boundary, "last_capture_document_identity", 0)
         if isinstance(document_identity, int) and document_identity:
@@ -1935,7 +1956,8 @@ class ViewportCapture:
 
         threshold = int(self._native_stale_redraw_streak)
         if (
-            threshold <= 0
+            self._capture_due_draw_delegated
+            or threshold <= 0
             or not identical_frame
             or self._identical_frame_streak < threshold
             or not self._has_recent_control_trace()
@@ -2597,6 +2619,31 @@ class ViewportCapture:
             "hostPublishCompleteEpochNs": complete_ns,
             **(self._control_tag_reject[1] if self._control_tag_reject
                and self._control_tag_reject[0] == frame.frame_id else {})})
+
+    def arm_capture_due_draw(self, redraw, completed=None) -> bool:
+        self.finish_capture_due_draw()
+        if (not self._post_draw_publish_enabled or self._offscreen_capture
+                or self._native_capture_disabled or not self._native_boundary.is_enabled()
+                or time.monotonic() < self._native_capture_suspended_until_mono):
+            return False
+        if not self._native_boundary.arm_capture_due_draw():
+            return False
+        self._capture_due_redraw = redraw
+        self._capture_due_completed = completed
+        self._capture_due_capture_called = False
+        self._capture_due_draw_delegated = True
+        return True
+
+    def finish_capture_due_draw(self) -> None:
+        if self._capture_due_draw_delegated:
+            self._native_boundary.cancel_capture_due_draw()
+        redraw = self._capture_due_redraw
+        missed = self._capture_due_draw_delegated and not self._capture_due_capture_called
+        self._capture_due_completed = None
+        self._capture_due_redraw = None
+        self._capture_due_draw_delegated = False
+        if missed and redraw is not None:
+            redraw()
 
     def arm_post_draw_publish(self) -> bool:
         if not self._post_draw_publish_enabled or self._offscreen_capture:

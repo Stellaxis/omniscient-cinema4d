@@ -40,10 +40,18 @@ std::vector<uint8_t> g_captureCacheRgba(16, 7);
 Int32 g_captureCacheWidth=2, g_captureCacheHeight=2;
 UInt32 g_captureCacheFlags=0;
 uint64_t g_captureCacheDrawSerial=1;
-std::array<std::atomic<uint64_t>, 7> g_postPerf{};
+std::array<std::atomic<uint64_t>, 10> g_postPerf{};
 std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::count)> g_postSkips{};
 std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
 omniscient::PostDrawGate g_lastPostDraw, g_postDrawArm;
+bool g_captureDueDrawOwned = false, g_captureDueDrawInProgress = false;
+constexpr int OMNISCIENT_NATIVE_CAPTURE_OK=0, OMNISCIENT_NATIVE_CAPTURE_NOT_READY=-11,
+    OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS=-22, OMNISCIENT_NATIVE_CAPTURE_DRAW_REQUIRED=-103;
+int oldCaptures=0;
+uint64_t RecordCaptureRequest(Int32 w, Int32 h, UInt32 flags) {
+    g_captureRequestWidth=w; g_captureRequestHeight=h; g_captureRequestFlags=flags;
+    return ++g_captureRequestSerial;
+}
 struct CallbackExit { ~CallbackExit() { ++g_callbackExited; } };
 bool suspended=false, drawing=false, drawSucceeds=true, sampleEqual=true, injectPending=false, completedHighlight=false;
 int reads=0, draws=0, stops=0;
@@ -54,7 +62,7 @@ bool GeIsMainThread() { return true; }
 bool GeIsMainThreadAndNoDrawThread() { return true; }
 bool CheckIsRunning(CHECKISRUNNING) { return drawing; }
 BaseDocument* GetActiveDocument() { return &document; }
-BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32) { return doc->view; }
+BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32 = 0) { return doc->view; }
 void StopDrawViewsThread() { ++stops; }
 Bool CaptureViewportImageRGBA(BaseDraw& bd, Int32 w, Int32 h, uint8_t* dst, Int32, UInt32, Bool* color)
 {
@@ -68,11 +76,15 @@ Bool CaptureViewportImageRGBA(BaseDraw& bd, Int32 w, Int32 h, uint8_t* dst, Int3
 }
 void UpdateCachedCaptureFrame(Int32, Int32, Int32, const uint8_t*, UInt32, uint64_t) {}
 void UpdateCachedCaptureFrameOwned(Int32, Int32, UInt32, uint64_t, std::vector<uint8_t>&&) {}
+Bool UpdateSceneHookCacheFromDraw(BaseDocument*, BaseDraw*, uint64_t);
 Bool DrawViews(DRAWFLAGS flags, BaseDraw* bd)
 {
     assert((int(flags) & (1 << 3)) == 0); // no PRIVATE_NO_WAIT_GL_FINISHED bit
+    if (g_captureDueDrawOwned)
+        assert(int(flags)==(1 | 256 | 4194304));
     ++draws;
     if (!drawSucceeds) return false;
+    if (g_captureDueDrawOwned) UpdateSceneHookCacheFromDraw(&document, bd, g_scenehookDrawSerial);
     ++g_scenehookDrawSerial; ++g_callbackGeneration; ++g_callbackExited;
     g_lastPostDrawGeneration=g_callbackGeneration;
     g_lastPostDraw.lastDrawSerial=g_scenehookDrawSerial;
@@ -86,7 +98,7 @@ Bool DrawViews(DRAWFLAGS flags, BaseDraw* bd)
 void reset()
 {
     suspended=drawing=injectPending=completedHighlight=false; drawSucceeds=sampleEqual=true;
-    reads=draws=stops=0; g_postDrawVerificationFailed=false;
+    reads=draws=stops=oldCaptures=0; g_captureDueDrawOwned=g_captureDueDrawInProgress=false; g_postDrawEnabled=true; g_postDrawVerificationFailed=false;
     g_captureRequestSerial=2; g_drawCapturedRequestSerial=1;
     g_captureRequestWidth=g_captureRequestHeight=2; g_captureRequestFlags=0;
     g_captureCacheWidth=g_captureCacheHeight=2; g_captureCacheFlags=0;
@@ -155,6 +167,33 @@ int main(int argc, char** argv)
         assert(UpdateSceneHookCacheFromDraw(&document, &viewA, 1));
         assert(reads==2 && g_postPerf[5]==1 && g_cachePostDrawSerial==0);
         assert(!TryPostDrawPublish(2,2,8,pixels,0,2)); assert(draws==0);
+    }
+    else if (test=="capture_due_sequence")
+    {
+        // A stale previous draw/Execute is fine: this ticket owns a new draw.
+        g_lastPostDraw.drawNs=1; g_lastPostDraw.drawExecuteSerial=0;
+        assert(OmniscientNative_ArmCaptureDueDraw(1)==0);
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+        assert(draws==1 && reads==1 && oldCaptures==0 && g_postPerf[7]==1);
+        reset();
+        assert(OmniscientNative_ArmCaptureDueDraw(1)==0);
+        drawing=true; // refusal between accepted arm and capture, before drawing
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==-103);
+        assert(draws==0 && reads==0 && oldCaptures==0);
+        drawing=false;
+        DrawViews(DRAWFLAGS::NO_THREAD, &viewA); // runtime fallback
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+        assert(draws==1 && oldCaptures==1 && g_postPerf[7]==0);
+        for (bool readRace : {false, true}) {
+            reset(); assert(OmniscientNative_ArmCaptureDueDraw(1)==0);
+            if (readRace) injectPending=true; else drawSucceeds=false;
+            assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+            assert(draws==1 && oldCaptures==1 && g_postPerf[8]==1 && g_postPerf[1]==0);
+        }
+        reset(); g_postDrawEnabled=false;
+        DrawViews(DRAWFLAGS::NO_THREAD, &viewA); // unchanged runtime draw
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+        assert(draws==1 && oldCaptures==1 && g_postPerf[0]==0 && g_postPerf[7]==0);
     }
     else if (test=="draw_pass")
     {

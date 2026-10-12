@@ -1,0 +1,80 @@
+[
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/",
+    "result": "exit 0; 373 passed, 1 skipped in 94.36s",
+    "log": "tests-final-02.log"
+  },
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_stream_post_draw_gate.py test/test_c4d_frame_latency_runner.py",
+    "result": "exit 0; 43 passed in 9.86s",
+    "log": "tests-focused.log"
+  },
+  {
+    "command": "git diff --check",
+    "result": "exit 0; implementation committed as 27683b8"
+  },
+  {
+    "command": "XCODE_XCCONFIG_FILE=\"$PWD/output/performance-release-35/xcode27-sdk2026.xcconfig\" PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release35_current --output-dir output/performance-release-35 --candidate-build 35",
+    "result": "Owned fresh SDK build cancelled to reuse this worktree retained framework cache; no package sealed by this attempt.",
+    "log": "package-initial-fresh-sdk.log; fresh-sdk-build-cancelled.json"
+  },
+  {
+    "command": "XCODE_XCCONFIG_FILE=\"$PWD/output/performance-release-35/xcode27-sdk2026.xcconfig\" PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-35 --candidate-build 35",
+    "result": "exit 0; BUILD SUCCEEDED; retained SDK framework cache; changed native bridge recompiled",
+    "log": "package.log; native-build.log"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --audit output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+    "result": "exit 0; Audit passed: macos-arm64; frozen helper 0dff3d6e9f8fa0265cc189db2905a759550cf965; architecture, dependencies and signatures checked",
+    "log": "audit.log"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-35/verify_build.py",
+    "result": "exit 0; native source, 29 packaged Python files, 50 manifest files and all artifacts match; source commit clean 27683b8",
+    "log": "coverage.log"
+  },
+  {
+    "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_c4d_frame_latency_runner.py",
+    "result": "exit 0; 28 passed in 0.40s after external fixture deadline/API timer changes",
+    "log": "tests-smoke-fixture-final.log"
+  },
+  {
+    "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-35/verify_build.py",
+    "result": "exit 0; rechecked after external fixture changes; sealed packaged native/Python/helper still exactly match",
+    "log": "coverage-final.log"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-off-01 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1",
+    "result": "passed",
+    "error": null,
+    "log": "smoke-off-01/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-on-01 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1",
+    "result": "failed",
+    "error": "GUI capture profile not ready",
+    "log": "smoke-on-01/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-on-02 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1",
+    "result": "passed",
+    "error": null,
+    "log": "smoke-on-02/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=1 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --preflight-moving --output-dir output/performance-release-35/smoke-moving-01 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1",
+    "result": "passed",
+    "error": null,
+    "log": "smoke-moving-01/summary.json"
+  },
+  {
+    "command": "OMNISCIENT_C4D_POST_DRAW_PUBLISH=0 PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 scripts/latency/run_c4d_frame_latency.py --archive output/performance-release-35/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip --preflight-only --output-dir output/performance-release-35/smoke-off-02 --sandbox-root output/s35 --maya-root /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya --host-ip 127.0.0.1",
+    "result": "passed",
+    "error": null,
+    "log": "smoke-off-02/summary.json"
+  },
+  {
+    "command": "git diff --check",
+    "result": "exit 0; final fixture changes"
+  }
+]

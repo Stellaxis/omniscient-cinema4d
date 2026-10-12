@@ -113,9 +113,11 @@ struct CallbackExit
 std::mutex g_postDrawMutex;
 omniscient::PostDrawGate g_lastPostDraw;
 thread_local omniscient::PostDrawGate g_postDrawArm;
+thread_local bool g_captureDueDrawOwned = false;
+thread_local bool g_captureDueDrawInProgress = false;
 std::atomic<uint64_t> g_cachePostDrawSerial{0};
 std::atomic<bool> g_postDrawVerificationFailed{false};
-std::array<std::atomic<uint64_t>, 7> g_postPerf{};
+std::array<std::atomic<uint64_t>, 10> g_postPerf{};
 std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::count)> g_postSkips{};
 // Source-4 capture-start minus render, 100 us bins; final bin is >= 6.4 ms.
 std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
@@ -750,6 +752,12 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 		return false;
 	}
 
+    // The owned synchronous draw reads immediately on return. Its pre-draw
+    // Execute must not copy the preceding frame or sample against moving pixels.
+    // Unarmed comparator probes and the old producer keep their existing checks.
+    if (g_postDrawEnabled.load() && g_captureDueDrawInProgress)
+        return false;
+
     if (g_postDrawEnabled.load() &&
         (g_captureRequestFlags.load() & OMNISCIENT_NATIVE_CAPTURE_FLAG_ACTIVE_BASEDRAW_ONLY) &&
         doc->GetActiveBaseDraw() != bd)
@@ -962,12 +970,15 @@ void CaptureTimerFired(void* context)
 #endif
 
 Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
-                        UInt32 flags, uint64_t requestSerial)
+                        UInt32 flags, uint64_t requestSerial, bool* drew = nullptr)
 {
+    bool didDraw = false;
+    if (drew) *drew = false;
     g_postPerf[0].fetch_add(1);
     const auto arm = g_postDrawArm;
     g_postDrawArm = {}; // only this thread's next request can consume it
-    auto reject = [](omniscient::PostDrawSkip reason) -> Bool {
+    auto reject = [&](omniscient::PostDrawSkip reason) -> Bool {
+        if (didDraw) g_postPerf[8].fetch_add(1);
         g_postSkips[static_cast<size_t>(reason)].fetch_add(1);
         return false;
     };
@@ -998,7 +1009,9 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     };
     {
         std::lock_guard<std::mutex> admission(g_postDrawMutex);
-        const auto reason = omniscient::CheckPostDrawGate(makeGate(arm));
+        const auto gate = makeGate(arm);
+        const auto reason = g_captureDueDrawOwned ? omniscient::CheckCaptureDueDrawGate(gate) :
+            omniscient::CheckPostDrawGate(gate);
         if (reason != omniscient::PostDrawSkip::none) return reject(reason);
         if (g_callbackGeneration.load() != g_callbackExited.load())
             return reject(omniscient::PostDrawSkip::raced);
@@ -1013,7 +1026,16 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     // NO_THREAD/ONLY_BASEDRAW also avoid a later active-view event-loop draw.
     const DRAWFLAGS drawFlags = DRAWFLAGS::NO_THREAD | DRAWFLAGS::NO_ANIMATION |
         DRAWFLAGS::ONLY_BASEDRAW;
-    if (!bd || !DrawViews(drawFlags, bd)) return reject(omniscient::PostDrawSkip::draw_changed);
+    if (!bd) return reject(omniscient::PostDrawSkip::view_changed);
+    didDraw = true;
+    if (drew) *drew = true;
+    g_postPerf[7].fetch_add(1);
+    const uint64_t drawStart = MonotonicNanoseconds();
+    g_captureDueDrawInProgress = g_captureDueDrawOwned;
+    const Bool drawn = DrawViews(drawFlags, bd);
+    g_captureDueDrawInProgress = false;
+    g_postPerf[9].fetch_add(MonotonicNanoseconds() - drawStart);
+    if (!drawn) return reject(omniscient::PostDrawSkip::draw_changed);
     // Auxiliary passes completed inside this draw do not replace normal-pass
     // provenance. Any callback arriving AFTER the synchronous return rejects.
     const uint64_t completedGeneration = g_callbackGeneration.load();
@@ -1274,7 +1296,7 @@ int32_t OmniscientNative_GetPerfCounter(int32_t counter_id, uint64_t* out_value)
 	if (out_value == nullptr)
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 
-    if (counter_id >= 12 && counter_id < 19)
+    if (counter_id >= 12 && counter_id < 22)
     {
         *out_value = g_postPerf[counter_id - 12].load();
         return OMNISCIENT_NATIVE_CAPTURE_OK;
@@ -1365,6 +1387,7 @@ int32_t OmniscientNative_ResetCaptureCache(void)
     {
         std::lock_guard<std::mutex> guard(g_postDrawMutex);
         g_postDrawArm = {};
+        g_captureDueDrawOwned = false;
         g_lastPostDraw = {};
         g_cachePostDrawSerial.store(0);
         g_lastPostDrawGeneration = 0;
@@ -1460,12 +1483,40 @@ int32_t OmniscientNative_ArmPostDrawPublish(void)
     if (!g_postDrawEnabled.load() || !GeIsMainThreadAndNoDrawThread())
         return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
     std::lock_guard<std::mutex> guard(g_postDrawMutex);
+    g_captureDueDrawOwned = false;
     g_postDrawArm = {};
     g_postDrawArm.armNs = MonotonicNanoseconds();
     g_postDrawArm.armedRequest = g_captureRequestSerial.load() + 1;
     g_postDrawArm.armedDrawSerial = g_scenehookDrawSerial.load();
     g_postDrawArm.armedExecuteSerial = g_executeSerial.load();
     g_postDrawArm.armedView = g_lastPostDraw.lastView;
+    return OMNISCIENT_NATIVE_CAPTURE_OK;
+}
+
+// Optional handoff: unlike the legacy arm, no previous completed draw is needed.
+int32_t OmniscientNative_ArmCaptureDueDraw(int32_t enabled)
+{
+    if (!enabled)
+    {
+        if (!GeIsMainThreadAndNoDrawThread()) return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+        std::lock_guard<std::mutex> guard(g_postDrawMutex);
+        g_postDrawArm = {};
+        g_captureDueDrawOwned = false;
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    }
+    const int32_t rc = OmniscientNative_ArmPostDrawPublish();
+    if (rc != OMNISCIENT_NATIVE_CAPTURE_OK) return rc;
+    std::lock_guard<std::mutex> guard(g_postDrawMutex);
+    BaseDocument* doc = GetActiveDocument();
+    g_postDrawArm.armedView = reinterpret_cast<uintptr_t>(doc ? ResolveActiveBaseDraw(doc) : nullptr);
+    if (!g_postDrawArm.armedView || !g_isReady.load() || !g_sceneHookRegistered.load() ||
+        !g_scenehookDrawSyncEnabled.load() || IsCaptureSuspended(MonotonicMilliseconds()) ||
+        CheckIsRunning(CHECKISRUNNING::VIEWDRAWING) || g_callbackGeneration.load() != g_callbackExited.load())
+    {
+        g_postDrawArm = {};
+        return OMNISCIENT_NATIVE_CAPTURE_NOT_READY;
+    }
+    g_captureDueDrawOwned = true;
     return OMNISCIENT_NATIVE_CAPTURE_OK;
 }
 
@@ -1484,8 +1535,16 @@ int32_t OmniscientNative_CaptureViewportRGBA(
 
 	const UInt32 captureFlags = static_cast<UInt32>(flags);
     const uint64_t requestSerial = RecordCaptureRequest(width, height, captureFlags);
-    if (g_postDrawEnabled.load() && TryPostDrawPublish(width, height, stride_bytes, dst_rgba, captureFlags, requestSerial))
-        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    if (g_postDrawEnabled.load())
+    {
+        const bool owned = g_captureDueDrawOwned;
+        bool drew = false;
+        const Bool published = TryPostDrawPublish(width, height, stride_bytes, dst_rgba, captureFlags, requestSerial, &drew);
+        g_captureDueDrawOwned = false;
+        if (published) return OMNISCIENT_NATIVE_CAPTURE_OK;
+        // Python completes its ordinary draw before retrying the unarmed old path.
+        if (owned && !drew) return OMNISCIENT_NATIVE_CAPTURE_DRAW_REQUIRED;
+    }
 	const uint64_t nowMs = MonotonicMilliseconds();
 	const Bool captureSuspended = IsCaptureSuspended(nowMs);
 	const uint64_t drawSerial = g_scenehookDrawSerial.load();

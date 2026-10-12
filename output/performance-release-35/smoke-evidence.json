@@ -1,0 +1,271 @@
+{
+  "runs": [
+    {
+      "name": "smoke-off-01",
+      "status": "passed",
+      "error": null,
+      "package_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+      "frame_count": 1,
+      "draw_counts": [
+        1
+      ],
+      "native_draws": 0,
+      "runtime_draws": 1,
+      "hits": null,
+      "native_read_time": null,
+      "native_read_plus_draw_time": null,
+      "capture_tick_time": {
+        "mean_ms": 38.964459,
+        "p95_ms": 38.964459,
+        "samples": 1
+      },
+      "capture_minus_render_p50_ms": null,
+      "verify_equal": null,
+      "verify_mismatch": null,
+      "fallback_after_draw": null,
+      "skip_reasons": {},
+      "motion_steps": 0,
+      "metal_assertion_count": 0,
+      "cleanup_errors": [],
+      "log": "smoke-off-01/summary.json",
+      "timing_note": "No flag-OFF read timer; production path unchanged."
+    },
+    {
+      "name": "smoke-on-01",
+      "status": "failed",
+      "error": "GUI capture profile not ready",
+      "package_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+      "frame_count": 18,
+      "draw_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "native_draws": 18,
+      "runtime_draws": 0,
+      "hits": 9,
+      "native_read_time": {
+        "mean_ms": 44.812713,
+        "p95_ms": 62.055958,
+        "samples": 9
+      },
+      "native_read_plus_draw_time": {
+        "mean_ms": 48.74721755555556,
+        "p95_ms": 65.101708,
+        "samples": 9
+      },
+      "capture_tick_time": {
+        "mean_ms": 1354.3822801111112,
+        "p95_ms": 3879.774417,
+        "samples": 18
+      },
+      "capture_minus_render_p50_ms": 1.5,
+      "verify_equal": 0,
+      "verify_mismatch": 0,
+      "fallback_after_draw": 9,
+      "skip_reasons": {
+        "post_draw_skip_draw_expired": 9
+      },
+      "motion_steps": 0,
+      "metal_assertion_count": 0,
+      "cleanup_errors": [],
+      "log": "smoke-on-01/summary.json"
+    },
+    {
+      "name": "smoke-on-02",
+      "status": "passed",
+      "error": null,
+      "package_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+      "frame_count": 30,
+      "draw_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "native_draws": 30,
+      "runtime_draws": 0,
+      "hits": 26,
+      "native_read_time": {
+        "mean_ms": 47.775448807692314,
+        "p95_ms": 78.153167,
+        "samples": 26
+      },
+      "native_read_plus_draw_time": {
+        "mean_ms": 52.433955230769236,
+        "p95_ms": 84.725001,
+        "samples": 26
+      },
+      "capture_tick_time": {
+        "mean_ms": 726.4912889999999,
+        "p95_ms": 1345.033792,
+        "samples": 30
+      },
+      "capture_minus_render_p50_ms": 1.2,
+      "verify_equal": 0,
+      "verify_mismatch": 0,
+      "fallback_after_draw": 4,
+      "skip_reasons": {
+        "post_draw_skip_draw_expired": 4
+      },
+      "motion_steps": 0,
+      "metal_assertion_count": 0,
+      "cleanup_errors": [],
+      "log": "smoke-on-02/summary.json"
+    },
+    {
+      "name": "smoke-moving-01",
+      "status": "passed",
+      "error": null,
+      "package_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+      "frame_count": 30,
+      "draw_counts": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "native_draws": 28,
+      "runtime_draws": 2,
+      "hits": 26,
+      "native_read_time": {
+        "mean_ms": 59.283450307692306,
+        "p95_ms": 83.764666,
+        "samples": 26
+      },
+      "native_read_plus_draw_time": {
+        "mean_ms": 62.775956769230774,
+        "p95_ms": 86.093749,
+        "samples": 26
+      },
+      "capture_tick_time": {
+        "mean_ms": 407.5293137666667,
+        "p95_ms": 1099.4745,
+        "samples": 30
+      },
+      "capture_minus_render_p50_ms": 1.2,
+      "verify_equal": 5,
+      "verify_mismatch": 0,
+      "fallback_after_draw": 2,
+      "skip_reasons": {
+        "post_draw_skip_unarmed": 32,
+        "post_draw_skip_arm_expired": 2,
+        "post_draw_skip_draw_expired": 2
+      },
+      "motion_steps": 30,
+      "metal_assertion_count": 0,
+      "cleanup_errors": [],
+      "log": "smoke-moving-01/summary.json"
+    },
+    {
+      "name": "smoke-off-02",
+      "status": "passed",
+      "error": null,
+      "package_sha256": "04ff07d9aa30210f97086771412cb7e6bca449c6e7b966db1fbb28e6f63715b8",
+      "frame_count": 1,
+      "draw_counts": [
+        1
+      ],
+      "native_draws": 0,
+      "runtime_draws": 1,
+      "hits": null,
+      "native_read_time": null,
+      "native_capture_api_time": {
+        "mean_ms": 32.489292,
+        "p95_ms": 32.489292,
+        "samples": 1
+      },
+      "capture_tick_time": {
+        "mean_ms": 39.342125,
+        "p95_ms": 39.342125,
+        "samples": 1
+      },
+      "capture_minus_render_p50_ms": null,
+      "verify_equal": null,
+      "verify_mismatch": null,
+      "metal_assertion_count": 0,
+      "cleanup_errors": [],
+      "timing_note": "OFF native capture ABI duration includes read, cache publication and pose copying; a read-time upper bound for this fresh acquisition, not an isolated read timer.",
+      "log": "smoke-off-02/summary.json"
+    }
+  ],
+  "moving_read_plus_draw_target": "not met",
+  "target_mean_ms": 33.0,
+  "physical_phone_run": false,
+  "default_flag": 0,
+  "final_runs": [
+    "smoke-off-02",
+    "smoke-on-02",
+    "smoke-moving-01"
+  ],
+  "draw_count_scope": "Explicit runtime _sync_draw_views and native TryPostDrawPublish DrawViews for each capture tick; setup draws, extra unarmed comparator probe draws and autonomous host rendering excluded.",
+  "timing_scope": "ON read and read+draw are per-hit native timer deltas (26 hits per final ON run). P95 nearest rank; capture-minus-render histogram bin width 0.1ms. No sustained video clock or phone measurement.",
+  "remaining_blocker": "Moving read+draw mean 62.775956769230774ms exceeds the 33ms target; no safe flag relaxation or undocumented renderer assumption was used. Next: profile GetViewportImage GPU wait, pixel conversion/resampling and full capture/publication before matched physical-phone qualification."
+}

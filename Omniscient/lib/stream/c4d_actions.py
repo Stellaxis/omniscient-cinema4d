@@ -1295,7 +1295,7 @@ class C4DActions:
 
         self.action_queue.submit(_drain_pending_scan)
 
-    def flush_redraw(self, *, capture_due: bool = False) -> bool:
+    def flush_redraw(self, *, capture_due: bool = False, native_draw_arm=None) -> bool:
         """Complete video draws; notify C4D only when document data changes."""
         if not self._eventadd_redraw_enabled:
             with self._redraw_lock:
@@ -1364,14 +1364,9 @@ class C4DActions:
                 # Skipping an active threaded draw did not sustain fresh
                 # recording images in phone qualification; retain completion.
                 # Native copies retain their post-draw safety guard.
-                draw_completed = self._sync_draw_views(c4d)
-                if self._latency_telemetry_enabled and draw_completed:
-                    complete_ns = time.time_ns()
-                    for event_id in draw_ids:
-                        self._emit_state("host_checkpoint", {"stage": "drawComplete",
-                            "controlEventId": event_id, "epochNs": complete_ns})
-                    self._draw_control_ids.clear()
-                return draw_completed
+                if native_draw_arm is not None and native_draw_arm(self.complete_capture_draw, self.record_capture_draw_complete):
+                    return True
+                return self.complete_capture_draw()
             return True
         except Exception:
             if document_update_due:
@@ -1379,6 +1374,20 @@ class C4DActions:
                     self._document_update_pending = True
                     self._redraw_pending = True
             return False
+
+    def complete_capture_draw(self) -> bool:
+        """Runtime draw used by the old path or a native refusal before drawing."""
+        draw_completed = self._sync_draw_views(c4d)
+        if draw_completed:
+            self.record_capture_draw_complete(time.time_ns())
+        return draw_completed
+
+    def record_capture_draw_complete(self, complete_ns: int) -> None:
+        if self._latency_telemetry_enabled and complete_ns:
+            for event_id in tuple(self._draw_control_ids):
+                self._emit_state("host_checkpoint", {"stage": "drawComplete",
+                    "controlEventId": event_id, "epochNs": complete_ns})
+            self._draw_control_ids.clear()
 
     def clear_live_control_buffers(self, *, reset_watermarks: bool = False) -> None:
         """Drop queued camera/timeline live-control state to prevent stale replay."""

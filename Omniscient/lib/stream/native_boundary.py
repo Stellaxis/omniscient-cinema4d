@@ -25,6 +25,7 @@ NATIVE_CAPTURE_NO_BASEDRAW = -3
 NATIVE_CAPTURE_ALLOC_FAILED = -4
 NATIVE_CAPTURE_ENOSYS = -38
 NATIVE_CAPTURE_NOT_READY = -11
+NATIVE_CAPTURE_DRAW_REQUIRED = -103
 NATIVE_CAPTURE_INVALID_ARGS = -22
 NATIVE_CAPTURE_NO_IMAGE_REF = -101
 NATIVE_CAPTURE_BLACK_FRAME = -102
@@ -231,6 +232,7 @@ class NativeCaptureBoundary:
         self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
         self._post_draw_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
         self._arm_post_draw_fn = None
+        self._arm_capture_due_fn = None
         self._capture_diagnostics_fn = None
         self.last_capture_source = "unknown"
         self.last_capture_render_epoch_ns = 0
@@ -368,14 +370,16 @@ class NativeCaptureBoundary:
             fn = self._reset_capture_cache_fn
             return bool(callable(fn) and int(fn()) == NATIVE_CAPTURE_OK)
 
-    def capture_rgba(self, width: int, height: int, flags: int = 0) -> Optional[bytes]:
+    def capture_rgba(self, width: int, height: int, flags: int = 0, *, capture_due_draw: bool = False) -> Optional[bytes]:
         with self._lock:
             if not self._enabled or self._capture_fn is None:
                 return None
             self._refresh_plugin_registration_if_needed()
             lifecycle_state = self._read_lifecycle_state()
 
-            if self._ready_fn is not None:
+            # The accepted handoff must reach native admission even if readiness
+            # changed: it returns DRAW_REQUIRED before touching the old path.
+            if self._ready_fn is not None and not capture_due_draw:
                 try:
                     ready = int(self._ready_fn())
                     if ready == 0:
@@ -722,6 +726,8 @@ class NativeCaptureBoundary:
         reset_capture_cache_fn = getattr(library, "OmniscientNative_ResetCaptureCache", None)
         arm_post_draw_fn = (getattr(library, "OmniscientNative_ArmPostDrawPublish", None)
                             if self._post_draw_enabled else None)
+        arm_capture_due_fn = (getattr(library, "OmniscientNative_ArmCaptureDueDraw", None)
+                              if self._post_draw_enabled else None)
         set_pose_fn = snapshot_pose_fn = capture_pose_fn = capture_diagnostics_fn = None
         if self._pose_telemetry_enabled:
             set_pose_fn = getattr(library, "OmniscientNative_SetPoseTelemetryEnabled", None)
@@ -749,6 +755,7 @@ class NativeCaptureBoundary:
                 ("CaptureViewportRGBAWithPresentation", capture_presentation_fn),
                 ("ResetCaptureCache", reset_capture_cache_fn),
                 ("ArmPostDrawPublish", arm_post_draw_fn),
+                ("ArmCaptureDueDraw", arm_capture_due_fn),
                 ("SetPoseTelemetryEnabled", set_pose_fn),
                 ("SnapshotCameraPose", snapshot_pose_fn),
                 ("CaptureViewportRGBAWithPose", capture_pose_fn),
@@ -783,6 +790,9 @@ class NativeCaptureBoundary:
                 ctypes.c_uint32,
             ]
             capture_fn.restype = ctypes.c_int32
+            if callable(arm_capture_due_fn):
+                arm_capture_due_fn.argtypes = [ctypes.c_int32]
+                arm_capture_due_fn.restype = ctypes.c_int32
             if callable(arm_post_draw_fn):
                 arm_post_draw_fn.argtypes = []
                 arm_post_draw_fn.restype = ctypes.c_int32
@@ -854,6 +864,7 @@ class NativeCaptureBoundary:
         self._api_version_fn = api_version_fn if callable(api_version_fn) else None
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
+        self._arm_capture_due_fn = arm_capture_due_fn if callable(arm_capture_due_fn) else None
         self._arm_post_draw_fn = arm_post_draw_fn if callable(arm_post_draw_fn) else None
         self._capture_diagnostics_fn = capture_diagnostics_fn if callable(capture_diagnostics_fn) else None
         if all(callable(fn) for fn in (set_pose_fn, snapshot_pose_fn, capture_pose_fn)):
@@ -873,6 +884,23 @@ class NativeCaptureBoundary:
         self._offscreen_fn = offscreen_fn if callable(offscreen_fn) else None
         self._set_capture_enabled_fn = set_capture_enabled_fn if callable(set_capture_enabled_fn) else None
         return True
+
+    def arm_capture_due_draw(self) -> bool:
+        if not self._post_draw_enabled:
+            return False
+        with self._lock:
+            if not self._enabled or not callable(self._arm_capture_due_fn):
+                return False
+            try:
+                return int(self._arm_capture_due_fn(1)) == NATIVE_CAPTURE_OK
+            except Exception:
+                return False
+
+    def cancel_capture_due_draw(self) -> None:
+        if self._post_draw_enabled:
+            with self._lock:
+                if callable(self._arm_capture_due_fn):
+                    self._arm_capture_due_fn(0)
 
     def arm_post_draw_publish(self) -> bool:
         if not self._post_draw_enabled:
@@ -902,7 +930,8 @@ class NativeCaptureBoundary:
             metrics[key] = int(out.value)
         if self._post_draw_enabled:
             names = ['attempts', 'hits', 'read_ns_total', 'capture_minus_render_ns_total',
-                     'verify_equal', 'verify_mismatch', 'execute_skips']
+                     'verify_equal', 'verify_mismatch', 'execute_skips',
+                     'draws', 'fallback_after_draw', 'draw_ns_total']
             skips = ['none', 'unarmed', 'request', 'arm_expired', 'not_ready', 'render_flags',
                      'thread', 'view_drawing', 'draw_not_main', 'draw_changed', 'execute_changed',
                      'view_changed', 'draw_expired', 'read_failed', 'black', 'raced']

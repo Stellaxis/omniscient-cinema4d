@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -476,7 +477,7 @@ def main(argv=None):
             # Flag-off retains separate guarded ticks; flag-on draws/arms/reads
             # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
-            deadline = time.monotonic() + (120 if args.preflight_moving else 30)
+            deadline = time.monotonic() + 120  # retain 30 samples on a busy GUI host
             post_draw = env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
             successes = 0
             while time.monotonic() < deadline:
@@ -484,7 +485,8 @@ def main(argv=None):
                 state, _ = suite.wait('preflight_capture_ack', lambda c, p:
                     c.get('command_id', 0) >= command, timeout=10, require_phone=False)
                 report['preflight_capture_attempts'].append({'ok': state.get('preflight_capture_ok'),
-                    'error': state.get('preflight_capture_error'), 'native': state.get('native')})
+                    'error': state.get('preflight_capture_error'), 'native': state.get('native'),
+                    'frame_measurement': state.get('preflight_frame_measurement')})
                 if state.get('preflight_capture_ok') and profile_applied(state, args.capture_mode):
                     successes += 1
                     samples = state.get('native', {}).get('perf_counters', {}).get('post_draw_verify_equal', 0)
@@ -516,6 +518,29 @@ def main(argv=None):
                         report['post_draw_capture_minus_render_p50_ms'] = i * .1
                         report['post_draw_capture_minus_render_p50_bin_width_ms'] = .1 if i < 64 else None
                         break
+            measurements = [row['frame_measurement'] for row in report['preflight_capture_attempts']
+                            if row.get('ok') and row.get('frame_measurement')]
+            def timing(values):
+                values = sorted(value / 1e6 for value in values)
+                return {'mean_ms': sum(values) / len(values),
+                        'p95_ms': values[max(0, math.ceil(.95 * len(values)) - 1)], 'samples': len(values)}
+            api_times = [row.get('native_capture_api_ns') for row in measurements if row.get('native_capture_api_ns')]
+            if api_times:
+                report['native_capture_api_time'] = timing(api_times)
+            if post_draw:
+                counts = [row['runtime_draws'] + row['native_draws'] for row in measurements]
+                report['per_frame_draw_counts'] = counts
+                report['checks'].append({'name': 'one_draw_per_capture_tick',
+                    'status': 'passed' if counts and all(count == 1 for count in counts) else 'failed'})
+                reads = [row['read_ns'] for row in measurements if row['read_ns']]
+                if reads:
+                    report['native_read_time'] = timing(reads)
+                    report['native_read_plus_draw_time'] = timing(
+                        [row['read_ns'] + row['draw_ns'] for row in measurements if row['read_ns']])
+            else:
+                # OFF's single runtime draw is the separate preflight_draw command.
+                report['per_frame_draw_counts'] = [1 + row['runtime_draws'] for row in measurements]
+                report['native_read_time'] = None
             report['applied_capture_profile'] = state['capture_profile']
             report['preflight_capture_scope'] = 'Explicit GUI native capture/ring writes; no peer or phone presentation.'
         else:
