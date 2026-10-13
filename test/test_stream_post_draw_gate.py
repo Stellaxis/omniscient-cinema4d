@@ -64,7 +64,7 @@ def compile_review_binary(compiler, source, directory):
 
 
 @pytest.mark.parametrize('case', ['suspension', 'cache_request', 'pending_execute',
-                                 'synchronous_read', 'sample_mismatch', 'draw_pass', 'capture_due_sequence'])
+                                 'synchronous_read', 'sample_mismatch', 'draw_pass', 'capture_due_sequence', 'deferred'])
 def test_native_review_reproductions(native_review_binary, case):
     subprocess.run([str(native_review_binary), case], check=True, capture_output=True, text=True)
 
@@ -129,3 +129,72 @@ def test_runtime_capture_due_draw_sequence(mode):
         assert not capture._capture_due_draw_delegated
     finally:
         runtime.shutdown()
+
+@pytest.mark.parametrize('delta', ['0', '6', '10', '14', '18', '20'])
+def test_deferred_event_sequence(monkeypatch, delta):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+    from stream.runtime import StreamRuntime, OMNISCIENT_DEFERRED_READ_EVENT_ID
+    monkeypatch.delenv('OMNISCIENT_C4D_POST_DRAW_PUBLISH', raising=False)
+    monkeypatch.setenv('OMNISCIENT_C4D_DEFERRED_READ_MS', delta)
+    sequence, events = [], []
+    runtime = StreamRuntime()
+    try:
+        capture = runtime.session.viewport_capture
+        capture.arm_post_draw_publish = Mock(side_effect=lambda: sequence.append('arm') or True)
+        runtime._should_pump_capture = Mock(return_value=True)
+        runtime._use_worker_native_capture = Mock(return_value=False)
+        runtime._refresh_status_ui = Mock()
+        runtime.session.capture_tick = Mock(side_effect=lambda **kw: sequence.append('read'))
+        runtime.actions._eventadd_redraw_enabled = True
+        runtime.actions.request_redraw(document_changed=True)
+        runtime._capture_request_pending = True
+        fake = SimpleNamespace(DrawViews=Mock(side_effect=lambda *a: sequence.append('draw') or True),
+                               EventAdd=Mock(side_effect=lambda *a: sequence.append('notification')),
+                               SpecialEventAdd=Mock(side_effect=lambda event: events.append(event)))
+        timer = Mock()
+        with patch.dict('sys.modules', {'c4d': fake}), patch('stream.c4d_actions.c4d', fake), \
+             patch('stream.runtime.threading.Timer', return_value=timer) as timer_class:
+            runtime.on_main_thread_event()
+            assert sequence == ['draw', 'arm']
+            assert capture._deferred_capture_pending
+            runtime.actions.action_queue.submit(lambda: sequence.append('control'))
+            runtime.on_main_thread_event()
+            assert sequence == ['draw', 'arm']
+            if float(delta):
+                # An older queued SDK event cannot consume a newer delay early.
+                with patch('stream.runtime.time.monotonic', return_value=runtime._deferred_read_not_before - .001):
+                    runtime.on_deferred_read_event()
+                assert sequence == ['draw', 'arm']
+                timer_class.call_args.args[1]()
+            assert OMNISCIENT_DEFERRED_READ_EVENT_ID in events
+            with patch('stream.runtime.time.monotonic', return_value=runtime._deferred_read_not_before):
+                runtime.on_deferred_read_event()
+            assert sequence == ['draw', 'arm', 'read', 'notification']
+            assert not capture._deferred_capture_pending
+            runtime.on_main_thread_event()
+            assert 'control' in sequence
+            runtime.on_deferred_read_event()  # consumed event cannot capture twice
+            assert sequence.count('read') == 1
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize('env', [
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': '-1'},
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': '21'},
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': 'nan'},
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': ''},
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': '0', 'OMNISCIENT_C4D_POST_DRAW_PUBLISH': '1'},
+    {'OMNISCIENT_C4D_DEFERRED_DOUBLE_READ': '1'},
+    {'OMNISCIENT_C4D_DEFERRED_READ_MS': '6', 'OMNISCIENT_C4D_DEFERRED_DOUBLE_READ': '1'},
+])
+def test_capture_experiment_validation(monkeypatch, env):
+    from stream.native_boundary import capture_experiment_config
+    for key in ('OMNISCIENT_C4D_POST_DRAW_PUBLISH', 'OMNISCIENT_C4D_DEFERRED_READ_MS',
+                'OMNISCIENT_C4D_DEFERRED_DOUBLE_READ'):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError):
+        capture_experiment_config()

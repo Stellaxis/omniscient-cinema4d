@@ -1295,7 +1295,7 @@ class C4DActions:
 
         self.action_queue.submit(_drain_pending_scan)
 
-    def flush_redraw(self, *, capture_due: bool = False, native_draw_arm=None) -> bool:
+    def flush_redraw(self, *, capture_due: bool = False, native_draw_arm=None, defer_notification=False) -> bool:
         """Complete video draws; notify C4D only when document data changes."""
         if not self._eventadd_redraw_enabled:
             with self._redraw_lock:
@@ -1352,7 +1352,9 @@ class C4DActions:
                 redraw_flags = int(getattr(c4d, "EVENT_FORCEREDRAW", 0))
                 if capture_due:
                     redraw_flags |= int(getattr(c4d, "EVENT_ENQUEUE_REDRAW", 0))
-                if redraw_flags:
+                if defer_notification:
+                    self._deferred_notification_flags = redraw_flags
+                elif redraw_flags:
                     c4d.EventAdd(redraw_flags)
                 else:
                     c4d.EventAdd()
@@ -1374,6 +1376,12 @@ class C4DActions:
                     self._document_update_pending = True
                     self._redraw_pending = True
             return False
+
+    def finish_deferred_notification(self) -> None:
+        flags = getattr(self, "_deferred_notification_flags", None)
+        self._deferred_notification_flags = None
+        if flags is not None and c4d is not None:
+            c4d.EventAdd(flags) if flags else c4d.EventAdd()
 
     def complete_capture_draw(self) -> bool:
         """Runtime draw used by the old path or a native refusal before drawing."""

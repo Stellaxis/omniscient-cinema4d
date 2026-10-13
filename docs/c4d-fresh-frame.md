@@ -1,3 +1,286 @@
+# C4D candidate 36 — deferred bare-read experiment
+
+Workstream 7, branch `c4d-fresh-frame`. Both experiments remain OFF by default.
+`OMNISCIENT_C4D_DEFERRED_READ_MS` accepts a finite number in 0..20; unset is OFF.
+It is mutually exclusive with `OMNISCIENT_C4D_POST_DRAW_PUBLISH=1` (build 35's
+single native draw). Invalid combinations fail validation in Python and native
+plugin startup. `OMNISCIENT_C4D_DEFERRED_DOUBLE_READ=1` requires deferred delta=0.
+
+The runtime completes its normal capture-due draw, arms the completed normal
+pass, and posts a **separate** main-thread SDK event. A daemon timer posts delayed
+events; delta=0 still queues an event, never calls the reader inline. No main-thread
+sleep or extra draw is used. A queued event from a cancelled tick cannot consume
+a newer tick before its draw-return-plus-delta deadline. Incoming controls/tickets
+remain queued during the
+gap, and ten-Hz document notifications are posted after the read. Worker capture
+and optional forced/black/stale redraws cannot bypass this experiment's event.
+
+Native first quiesces draw threads outside callback admission. It reuses build
+35's thread, readiness, suspension, VIEWDRAWING, view/request/draw/Execute and
+entered/exited generation checks. Arm and completed draw limits are delta+8 ms;
+a callback after arming rejects the candidate. A refusal increments its reason
+and deferred fallback count and reaches the unchanged old capture body without
+another draw. Publication retains the normal DRAW_PASS pose/render epoch and
+source=4 (`post_draw`); completion and publication epochs are separate telemetry.
+A successful serial still suppresses the redundant old read, with the existing
+every-tenth pending-request byte comparator.
+
+Additive native counter IDs 50..71 expose prior/post/double read counts, isolated
+GetViewportImage and conversion+resample totals/last samples, read completion,
+render and native-cache publication epochs, and render-to-publication totals/last
+samples. Failed reads are counted. Python tolerates old modules without these IDs.
+The diagnostic acquires **both ImageRefs consecutively before converting either**;
+second acquisition/conversion costs are separate, bytes are compared, and a
+mismatch rejects publication. It never changes the first image's provenance.
+
+Regression coverage extends the production-body native harness and gate table,
+with default-OFF and build-35 call sequences, separate-event sequencing, deferred
+refusal (including a read race and active draw), delta limits, mutual exclusion,
+and render-epoch/read-completion provenance. The smoke fixture uses the production
+scheduler/event and native reader. OFF has 30 prior-frame samples too. Each launch
+records `pgrep -f "scripts/acceptance/bench.py run"` and `~/.device-locks/devlock
+status`; it polls every 60 s for at most 90 min if a physical bench exists. One-minute
+load is recorded at launch and per tick; any value >8 marks the smoke loaded.
+
+Qualification rule (no default change): some delta <=14 ms must have acquisition
+p95 <= matched OFF prior-read p95+2 ms, render-to-ring-publication p50 <=20 ms,
+hits >=90%, zero Metal assertions and zero byte mismatches. Local results and
+sealed build evidence are retained under `output/performance-release-36/`.
+Physical phone qualification still needs matched control/first-response tags,
+constant >=29.9 distinct fresh fps, recording/playback, mouse orbit, ten-Hz updates,
+stalls/recovery and zero assertions/mismatches. SDK quiescence is not a GPU fence.
+
+## Final build-36 results
+
+**D1 does not qualify for a phone test in this sweep. Defaults remain OFF.**
+
+All 16 final profiles used the exact sealed ZIP below, the frozen Blender 3.0.28
+helper, one matching native image, disposable preferences under `output/s36/`,
+and exactly 1280×720 output. Each produced 30 ring frames. Every final cleanup
+list is empty; all runs recorded zero Metal assertions. Four OFF/build-35
+fixtures passed. The twelve deferred fixtures are **failed admission results**,
+not passing fresh-frame tests: all 360 frame attempts refused with `arm_expired`.
+The per-frame native refusal reasons below exclude the extra unarmed moving
+comparator probes. Their counters remain in the raw summaries.
+
+No deferred GetViewportImage or conversion call was admitted. Their timings
+are **N/A**, not zero. The delta-0 double diagnostic likewise acquired zero
+first/second images, so H-W versus H-I remains unresolved. Old-path fallback
+read timings are retained separately below and in `sweep-evidence.json`.
+The next best step is to repeat this sealed ZIP on an idle host and measure
+deferred event/read-entry latency before considering another scheduler. Keep
+the delta+8 ms gates and defaults unchanged; these loaded runs do not establish
+that D1 is impossible on an idle host or that the SDK acquisition cost is fixed.
+
+| Mode / profile | Hits / ticks | Fallbacks and frame reasons | Get p50 / p95 ms (n) | Conversion p50 / p95 ms (n) | All ring render→publish p50 / p95 ms (n) | Byte equal / mismatch | Metal assertions |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| off / stationary | N/A / 30 | N/A | 6.988 / 9.685 (23) | 11.301 / 16.480 (23) | 785.017 / 7302.173 (30) | N/A | 0 |
+| off / moving | N/A / 30 | N/A | 6.976 / 9.291 (9) | 12.897 / 14.512 (9) | 3250.912 / 14708.394 (30) | N/A | 0 |
+| post35 / stationary | 17 / 30 | 13: draw_expired=13 | 8.587 / 10.436 (17) | 12.868 / 13.204 (17) | 26.641 / 9857.255 (30) | 0 / 0 | 0 |
+| post35 / moving | 16 / 30 | 14: draw_expired=14 | 8.823 / 12.539 (16) | 12.713 / 16.974 (16) | 30.112 / 2846.012 (30) | 3 / 0 | 0 |
+| delta0 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 2176.573 / 37563.512 (30) | 0 / 0 | 0 |
+| delta0 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 641.067 / 2461.484 (30) | 0 / 0 | 0 |
+| delta6 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 492.083 / 790.149 (30) | 0 / 0 | 0 |
+| delta6 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 848.149 / 2193.623 (30) | 0 / 0 | 0 |
+| delta10 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 422.783 / 6578.446 (30) | 0 / 0 | 0 |
+| delta10 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 968.266 / 2157.528 (30) | 0 / 0 | 0 |
+| delta14 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 838.236 / 5404.608 (30) | 0 / 0 | 0 |
+| delta14 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 580.726 / 2155.867 (30) | 0 / 0 | 0 |
+| delta18 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 166.176 / 341.612 (30) | 0 / 0 | 0 |
+| delta18 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 258.388 / 439.312 (30) | 0 / 0 | 0 |
+| double0 / stationary | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 353.550 / 789.697 (30) | 0 / 0 | 0 |
+| double0 / moving | 0 / 30 | 30: arm_expired=30 | N/A | N/A | 797.812 / 2432.077 (30) | 0 / 0 | 0 |
+
+Nearest-rank p50/p95; n is timing samples, not ring frames. Each split timer
+uses the last call at that read point in a tick and excludes the subsequent
+unarmed comparator probe. Failed reads can be timed. OFF timers cover the old
+prior-frame path; post35 timers cover its immediate native post-draw reads.
+All-ring age includes cache reuse and fallback frames and is **not phone
+presentation latency**. It does not represent a deferred fresh-frame result.
+Source-4 accepted-frame render→ring publication for post35 is:
+
+| Profile | Accepted render→publish p50 / p95 ms (n) |
+| --- | --- |
+| stationary | 24.969 / 28.532 (17) |
+| moving | 25.293 / 31.189 (16) |
+
+Only post35 moving exercised byte equality in the final sweep (3 equal, 0
+mismatches). Stationary and refused D1 runs have zero sampled comparisons.
+Zero mismatches with zero samples does not demonstrate pixel equivalence.
+No D1 safety or sustained 30-fresh-fps claim follows from refusal-only runs.
+
+Every smoke is **loaded** because a recorded one-minute load exceeds 8.
+Launch and per-tick load values are preserved in every raw summary:
+
+| Mode / profile | Launch load | Per-tick load range | Mark |
+| --- | --- | --- | --- |
+| off / stationary | 34.34 | 34.74–46.34 | loaded |
+| off / moving | 89.35 | 132.35–148.47 | loaded |
+| post35 / stationary | 126.32 | 141.87–175.58 | loaded |
+| post35 / moving | 170.39 | 130.73–153.19 | loaded |
+| delta0 / stationary | 137.12 | 135.97–150.98 | loaded |
+| delta0 / moving | 116.10 | 84.37–98.12 | loaded |
+| delta6 / stationary | 76.25 | 61.59–66.87 | loaded |
+| delta6 / moving | 61.15 | 58.21–80.51 | loaded |
+| delta10 / stationary | 110.38 | 198.07–228.89 | loaded |
+| delta10 / moving | 175.10 | 121.88–135.30 | loaded |
+| delta14 / stationary | 170.36 | 243.35–315.08 | loaded |
+| delta14 / moving | 259.01 | 152.91–196.18 | loaded |
+| delta18 / stationary | 138.21 | 89.53–102.17 | loaded |
+| delta18 / moving | 77.77 | 58.29–64.51 | loaded |
+| double0 / stationary | 51.56 | 41.50–46.86 | loaded |
+| double0 / moving | 42.48 | 44.35–120.38 | loaded |
+
+Old-path reads made while deferred candidates refused:
+
+| Mode / profile | Fallback Get p50 / p95 ms (n) | Fallback conversion p50 / p95 ms (n) |
+| --- | --- | --- |
+| delta0 / stationary | 7.308 / 9.698 (11) | 12.720 / 14.117 (11) |
+| delta0 / moving | 8.983 / 8.983 (1) | 10.863 / 10.863 (1) |
+| delta6 / stationary | 6.964 / 21.209 (30) | 10.701 / 12.268 (30) |
+| delta6 / moving | 16.401 / 16.401 (1) | 11.276 / 11.276 (1) |
+| delta10 / stationary | 6.442 / 7.487 (25) | 10.972 / 12.484 (25) |
+| delta10 / moving | 8.472 / 8.472 (1) | 11.560 / 11.560 (1) |
+| delta14 / stationary | 6.515 / 8.644 (18) | 10.667 / 12.635 (18) |
+| delta14 / moving | 7.261 / 7.261 (1) | 11.205 / 11.205 (1) |
+| delta18 / stationary | 6.150 / 7.440 (30) | 11.094 / 11.316 (30) |
+| delta18 / moving | 6.599 / 6.599 (1) | 10.771 / 10.771 (1) |
+| double0 / stationary | 7.059 / 15.991 (29) | 11.095 / 12.449 (29) |
+| double0 / moving | 7.623 / 7.623 (1) | 11.163 / 11.163 (1) |
+
+For every delta <=14 ms, hits are 0%, below the required 90%. No accepted
+deferred acquisition or publication percentiles exist to meet the other
+thresholds. Matched OFF prior-read p95 is 9.685 ms stationary and 9.291 ms
+moving (thus the +2 ms limits are 11.685 and 11.291 ms). The decision is
+negative under the prescribed rule, with load/event admission as material
+limitations. GPU wait versus conversion/materialisation cannot be inferred.
+
+The launch guard recorded both `pgrep -f "scripts/acceptance/bench.py run"`
+and `~/.device-locks/devlock status` before each launch. Guard observations
+and any sixty-second polling waits are in each summary. It never started
+C4D while either forbidden condition was present. No physical phone was used.
+
+Initial attempts remain under `smoke-*` and `preliminary/`; they are not the
+final sealed-archive sweep. They include an OFF cleanup EPERM with no remaining
+known owned PIDs, a post35 capture-ack timeout, and a delta6 stale-observation
+timeout. GUI-only fixture deadlines were increased (600 s sampling, 60 s
+acknowledgment/observation) without relaxing native gates or physical-bench
+observation rules. After the queued-event deadline fix, all sixteen modes
+were repeated against the final ZIP. Read-only Computer Use observed the owned
+C4D running in inventory; exact-path AX observation timed out under load.
+There were no UI actions or permission/settings changes.
+
+## Sealed artifact and verification
+
+Clean packaged implementation: `cb543ff83807e46f47f14db2e613ea870a399749`.
+Final full suite: **387 passed, 1 skipped in 125.86 s**. The existing skip is
+the sibling-helper broker fixture. Native gate/production-body and Python
+sequence regressions include the early queued-event deadline assertion.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| ZIP | `a259ace944906d22319f13e91b9346a14b1e5aa899d0edaf6d8a3ae15e188081` |
+| Native bridge | `095b6a6fc089ebf67d1ddf09ea8f789d0623a823c68153c6fd204957225fee4e` |
+| Native source | `6c8a73ae4d1cfa7972dae64d84f3e5d4562e46123440b9f473ba765d79ed33f1` |
+| Frozen helper | `46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3` |
+
+Build reports `BUILD SUCCEEDED`. Archive audit, arm64/dependencies/signatures,
+all 50 manifest files, all 29 packaged Python files and native source coverage
+pass. Native/helper bytes match the preliminary artifact; only Python deadline
+guard/fixture evidence changed. Exact commands and results:
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/
+```
+Result: exit 0; 387 passed, 1 skipped in 125.86s (0:02:05); final source after deadline guard.
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_stream_post_draw_gate.py test/test_c4d_frame_latency_runner.py
+```
+Result: exit 0; 57 passed in 25.12s; preliminary focused check before queued-event guard (covered again by final full suite).
+
+```sh
+OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_c4d_frame_latency_runner.py
+```
+Result: exit 0; 28 passed in 3.54s after GUI-only acknowledgment/observation timeout adjustment.
+
+```sh
+XCODE_XCCONFIG_FILE="$PWD/output/performance-release-36/xcode27-sdk2026.xcconfig" PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-36 --candidate-build 36
+```
+Result: exit 0; BUILD SUCCEEDED; final sealed build 36 from clean cb543ff; unchanged native/helper bytes.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --audit output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+```
+Result: exit 0; Audit passed: macos-arm64; dependency/signature/helper checks.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/verify_build.py
+```
+Result: exit 0; 50 manifest files, 29 Python files, native digest, helper and artifact hashes match.
+
+```sh
+git diff --check
+```
+Result: exit 0; passed.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/verify_sweep.py
+```
+Result: exit 0; 16 exact sealed-archive smokes; 480 ring frames; clean cleanup; zero assertions; 360 deferred arm-expiry refusals; diagnostic not sampled.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/run_sweep.py
+PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/summarize_sweep.py
+```
+Both collectors exit 0. Individual smoke exit codes are 0 for OFF/post35
+and 1 for the twelve deferred admission failures. `sweep-commands.json`
+contains every exact child command, flag, exit code and timing; each
+`final-*/summary.json` contains raw per-frame/native evidence and checks.
+
+## Deliverables and physical verification
+
+Implementation commits: `accd2c7` (D1/timers/diagnostic/regressions),
+`01d0c52` (GUI-only fixture timeouts), `cb543ff` (queued-event deadline).
+The subsequent evidence commit seals this report. No merge or push.
+
+Changed files:
+
+- `Omniscient/lib/OmniscientMessage.py`
+- `Omniscient/lib/stream/runtime.py`
+- `Omniscient/lib/stream/c4d_actions.py`
+- `Omniscient/lib/stream/native_boundary.py`
+- `Omniscient/lib/stream/viewport_capture.py`
+- `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`
+- `native/c4d_bridge/include/post_draw_gate.h`
+- `native/c4d_bridge/include/omniscient_native_bridge.h`
+- `test/native_post_draw_gate.cpp`
+- `test/native_post_draw_regressions.cpp`
+- `test/test_stream_post_draw_gate.py`
+- `scripts/latency/c4d_latency_worker.py`
+- `scripts/latency/run_c4d_frame_latency.py`
+- `docs/c4d-fresh-frame.md`
+- `output/performance-release-36/ (build, check, sweep and copy evidence)`
+
+The final ZIP/build folder is copied only to the explicitly authorized
+`/Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-36/`.
+`copy-evidence.json` records matching file counts and hashes. The installed
+build 20, user preferences/scenes, iOS checkout and other worktrees were not
+write targets.
+
+Before any phone qualification, obtain accepted D1 samples under the unchanged
+delta+8 ms limits and meet the exact <=14-ms rule on matched lower-load runs.
+Then physically verify matched control/first-response tags against frozen
+Blender, >=29.9 distinct fresh frames/s, render-to-display latency/publish gaps,
+source-4 provenance, mouse orbit and ten-Hz updates, Viewport mode, stall/resume
+and recovery, recording keys and ten-minute playback, and clean shutdown with
+zero Metal assertions/byte mismatches. Watch for draw cancellation/artifacts:
+SDK draw-thread quiescence is not a documented GPU fence. The double-read
+diagnostic and accepted deferred-read renderer safety remain physically
+unverified. Keep all defaults unchanged.
+
+---
+
 # C4D fresh-frame candidate 35 — one synchronous draw per capture tick
 
 Workstream 3c on `c4d-fresh-frame`, based on `c980046`. The scheduling change is

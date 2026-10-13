@@ -1,6 +1,6 @@
 import c4d
 import webbrowser
-from stream.runtime import OMNISCIENT_STREAM_EVENT_ID, get_stream_runtime
+from stream.runtime import OMNISCIENT_STREAM_EVENT_ID, OMNISCIENT_DEFERRED_READ_EVENT_ID, get_stream_runtime
 
 OMNISCIENT_DIALOG_EVENT_ID = 1063030
 
@@ -38,6 +38,8 @@ class OmniscientMessage(c4d.plugins.MessageData):
             dialog.Open(dlgtype=c4d.DLG_TYPE_MODAL, defaultw=400, defaulth=100)
 
             data_storage.clear_data()
+        elif id == OMNISCIENT_DEFERRED_READ_EVENT_ID:
+            get_stream_runtime().on_deferred_read_event()
         elif id == OMNISCIENT_STREAM_EVENT_ID:
             # Route queued stream actions onto the C4D main thread.
             runtime = get_stream_runtime()

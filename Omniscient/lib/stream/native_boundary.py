@@ -5,12 +5,33 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import logging
+import math
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+
+
+def capture_experiment_config():
+    """Validate bench switches before binding or scheduling host work."""
+    post = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+    raw = os.environ.get("OMNISCIENT_C4D_DEFERRED_READ_MS")
+    delta = None
+    if raw is not None:
+        try:
+            delta = float(raw)
+        except ValueError:
+            raise ValueError("OMNISCIENT_C4D_DEFERRED_READ_MS must be 0..20") from None
+        if not math.isfinite(delta) or not 0 <= delta <= 20:
+            raise ValueError("OMNISCIENT_C4D_DEFERRED_READ_MS must be 0..20")
+        if post:
+            raise ValueError("C4D post-draw and deferred-read flags are mutually exclusive")
+    double = os.environ.get("OMNISCIENT_C4D_DEFERRED_DOUBLE_READ") == "1"
+    if double and delta != 0:
+        raise ValueError("C4D deferred double read requires deferred delta=0")
+    return post, delta, double
 
 
 logger = logging.getLogger(__name__)
@@ -230,7 +251,8 @@ class NativeCaptureBoundary:
         self._suspend_capture_fn: Optional[Any] = None
         self._set_capture_enabled_fn: Optional[Any] = None
         self._set_pose_telemetry_fn = self._snapshot_pose_fn = self._capture_pose_fn = None
-        self._post_draw_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+        post, self._deferred_read_ms, _ = capture_experiment_config()
+        self._post_draw_enabled = post or self._deferred_read_ms is not None
         self._arm_post_draw_fn = None
         self._arm_capture_due_fn = None
         self._capture_diagnostics_fn = None
@@ -931,7 +953,7 @@ class NativeCaptureBoundary:
         if self._post_draw_enabled:
             names = ['attempts', 'hits', 'read_ns_total', 'capture_minus_render_ns_total',
                      'verify_equal', 'verify_mismatch', 'execute_skips',
-                     'draws', 'fallback_after_draw', 'draw_ns_total']
+                     'draws', 'fallback_after_draw', 'draw_ns_total', 'deferred_fallbacks']
             skips = ['none', 'unarmed', 'request', 'arm_expired', 'not_ready', 'render_flags',
                      'thread', 'view_drawing', 'draw_not_main', 'draw_changed', 'execute_changed',
                      'view_changed', 'draw_expired', 'read_failed', 'black', 'raced']
@@ -945,6 +967,21 @@ class NativeCaptureBoundary:
                         metrics[name] = int(out.value)
                 except Exception:
                     break
+        # Additive read timers are available even when both experiments are OFF.
+        names = [point + '_' + suffix for point in ('prior', 'post', 'double')
+                 for suffix in ('reads', 'get_ns_total', 'conversion_ns_total')]
+        names += ['read_complete_epoch_ns', 'publish_epoch_ns', 'render_epoch_ns',
+                  'post_render_to_publish_ns_total', 'prior_render_to_publish_ns_total']
+        names += [point + '_' + suffix for point in ('prior', 'post', 'double')
+                  for suffix in ('get_ns_last', 'conversion_ns_last')]
+        names += ['prior_render_to_publish_ns_last', 'post_render_to_publish_ns_last']
+        for index, name in enumerate(names):
+            out = ctypes.c_uint64(0)
+            try:
+                if int(fn(50 + index, ctypes.byref(out))) == NATIVE_CAPTURE_OK:
+                    metrics['read_' + name] = int(out.value)
+            except Exception:
+                break
         return metrics
 
     def _host_api_compatible(self, native_api_version: Optional[int]) -> bool:

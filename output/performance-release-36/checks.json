@@ -1,0 +1,51 @@
+{
+  "cwd": "/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-fresh-frame",
+  "checks": [
+    {
+      "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/",
+      "exit_code": 0,
+      "result": "387 passed, 1 skipped in 125.86s (0:02:05); final source after deadline guard",
+      "log": "tests-final.log"
+    },
+    {
+      "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_stream_post_draw_gate.py test/test_c4d_frame_latency_runner.py",
+      "exit_code": 0,
+      "result": "57 passed in 25.12s; preliminary focused check before queued-event guard (covered again by final full suite)",
+      "log": "tests-focused-final.log"
+    },
+    {
+      "command": "OMNISCIENT_TEST_MAYA_ROOT=/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 -m pytest -q test/test_c4d_frame_latency_runner.py",
+      "exit_code": 0,
+      "result": "28 passed in 3.54s after GUI-only acknowledgment/observation timeout adjustment",
+      "log": "tests-runner-timeout.log"
+    },
+    {
+      "command": "XCODE_XCCONFIG_FILE=\"$PWD/output/performance-release-36/xcode27-sdk2026.xcconfig\" PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --offline --helper-root output/build33-inputs/helper --blender-root output/build33-inputs/blender --shared-helper-package /Users/raphael/Documents/GitHub/Omniscient/omniscient-blender-private/output/add-on-omniscient-v3.0.28.zip --native-developer-dir /Applications/Xcode.app/Contents/Developer --native-build-dir native/c4d_bridge/_sdk_build_release34_current --output-dir output/performance-release-36 --candidate-build 36",
+      "exit_code": 0,
+      "result": "BUILD SUCCEEDED; final sealed build 36 from clean cb543ff; unchanged native/helper bytes",
+      "log": "package.log / native-build.log"
+    },
+    {
+      "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 package.py --audit output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "exit_code": 0,
+      "result": "Audit passed: macos-arm64; dependency/signature/helper checks",
+      "log": "audit.log"
+    },
+    {
+      "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/verify_build.py",
+      "exit_code": 0,
+      "result": "50 manifest files, 29 Python files, native digest, helper and artifact hashes match",
+      "log": "verify.log"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "PYTHONDONTWRITEBYTECODE=1 /Users/raphael/miniforge3/bin/python3 output/performance-release-36/verify_sweep.py",
+      "exit_code": 0,
+      "result": "16 exact sealed-archive smokes; 480 ring frames; clean cleanup; zero assertions; 360 deferred arm-expiry refusals; diagnostic not sampled"
+    }
+  ]
+}

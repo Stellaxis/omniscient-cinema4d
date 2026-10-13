@@ -1,0 +1,424 @@
+[
+  {
+    "mode": "off",
+    "motion": "stationary",
+    "flags": {},
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-off-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 0,
+    "started_at": 1791864893.8928971,
+    "finished_at": 1791864972.344626,
+    "summary": "output/performance-release-36/final-off-stationary/summary.json"
+  },
+  {
+    "mode": "off",
+    "motion": "moving",
+    "flags": {},
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-off-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 0,
+    "started_at": 1791864972.351004,
+    "finished_at": 1791865081.504218,
+    "summary": "output/performance-release-36/final-off-moving/summary.json"
+  },
+  {
+    "mode": "post35",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_POST_DRAW_PUBLISH": "1"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-post35-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 0,
+    "started_at": 1791865081.507154,
+    "finished_at": 1791865172.5816388,
+    "summary": "output/performance-release-36/final-post35-stationary/summary.json"
+  },
+  {
+    "mode": "post35",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_POST_DRAW_PUBLISH": "1"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-post35-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 0,
+    "started_at": 1791865172.595849,
+    "finished_at": 1791865274.6067562,
+    "summary": "output/performance-release-36/final-post35-moving/summary.json"
+  },
+  {
+    "mode": "delta0",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "0"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta0-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865274.6122618,
+    "finished_at": 1791865396.754507,
+    "summary": "output/performance-release-36/final-delta0-stationary/summary.json"
+  },
+  {
+    "mode": "delta0",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "0"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta0-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865396.759413,
+    "finished_at": 1791865459.08416,
+    "summary": "output/performance-release-36/final-delta0-moving/summary.json"
+  },
+  {
+    "mode": "delta6",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "6"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta6-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865459.087269,
+    "finished_at": 1791865513.919872,
+    "summary": "output/performance-release-36/final-delta6-stationary/summary.json"
+  },
+  {
+    "mode": "delta6",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "6"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta6-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865513.923017,
+    "finished_at": 1791865583.2029371,
+    "summary": "output/performance-release-36/final-delta6-moving/summary.json"
+  },
+  {
+    "mode": "delta10",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "10"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta10-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865583.208033,
+    "finished_at": 1791865655.0715148,
+    "summary": "output/performance-release-36/final-delta10-stationary/summary.json"
+  },
+  {
+    "mode": "delta10",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "10"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta10-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865655.074601,
+    "finished_at": 1791865725.0538182,
+    "summary": "output/performance-release-36/final-delta10-moving/summary.json"
+  },
+  {
+    "mode": "delta14",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "14"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta14-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865725.057747,
+    "finished_at": 1791865815.517803,
+    "summary": "output/performance-release-36/final-delta14-stationary/summary.json"
+  },
+  {
+    "mode": "delta14",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "14"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta14-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865815.521742,
+    "finished_at": 1791865865.7732449,
+    "summary": "output/performance-release-36/final-delta14-moving/summary.json"
+  },
+  {
+    "mode": "delta18",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "18"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta18-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865865.776833,
+    "finished_at": 1791865909.122229,
+    "summary": "output/performance-release-36/final-delta18-stationary/summary.json"
+  },
+  {
+    "mode": "delta18",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "18"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-delta18-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865909.125955,
+    "finished_at": 1791865944.2826,
+    "summary": "output/performance-release-36/final-delta18-moving/summary.json"
+  },
+  {
+    "mode": "double0",
+    "motion": "stationary",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "0",
+      "OMNISCIENT_C4D_DEFERRED_DOUBLE_READ": "1"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-double0-stationary",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865944.2863271,
+    "finished_at": 1791865989.546231,
+    "summary": "output/performance-release-36/final-double0-stationary/summary.json"
+  },
+  {
+    "mode": "double0",
+    "motion": "moving",
+    "flags": {
+      "OMNISCIENT_C4D_DEFERRED_READ_MS": "0",
+      "OMNISCIENT_C4D_DEFERRED_DOUBLE_READ": "1"
+    },
+    "command": [
+      "/Users/raphael/miniforge3/bin/python3",
+      "scripts/latency/run_c4d_frame_latency.py",
+      "--archive",
+      "output/performance-release-36/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip",
+      "--preflight-only",
+      "--output-dir",
+      "output/performance-release-36/final-double0-moving",
+      "--sandbox-root",
+      "output/s36",
+      "--maya-root",
+      "/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya",
+      "--host-ip",
+      "127.0.0.1",
+      "--preflight-moving"
+    ],
+    "exit_code": 1,
+    "started_at": 1791865989.549582,
+    "finished_at": 1791866054.566077,
+    "summary": "output/performance-release-36/final-double0-moving/summary.json"
+  }
+]

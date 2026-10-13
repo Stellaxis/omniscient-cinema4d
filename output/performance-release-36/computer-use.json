@@ -1,0 +1,8 @@
+{
+  "scope": "read-only observation of owned isolated C4D startup",
+  "inventory": "net.maxon.cinema4d running during OFF stationary smoke",
+  "bundle_lookup": "ambiguous across three installed C4D app paths; no app selected by that call",
+  "exact_path": "/Applications/Maxon Cinema 4D 2026/Cinema 4D.app",
+  "exact_path_result": "Computer Use server error -10005: timeoutReached",
+  "ui_actions": 0
+}

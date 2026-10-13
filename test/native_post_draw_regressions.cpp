@@ -40,7 +40,13 @@ std::vector<uint8_t> g_captureCacheRgba(16, 7);
 Int32 g_captureCacheWidth=2, g_captureCacheHeight=2;
 UInt32 g_captureCacheFlags=0;
 uint64_t g_captureCacheDrawSerial=1;
-std::array<std::atomic<uint64_t>, 10> g_postPerf{};
+std::array<std::atomic<uint64_t>, 11> g_postPerf{};
+std::array<std::atomic<uint64_t>, 22> g_readPerf{};
+double g_deferredReadMs = -1;
+bool g_deferredDoubleRead = false;
+uint64_t g_deferredArmGeneration=0;
+int g_readPoint=0;
+uint64_t EpochNanoseconds() { return 100000000; }
 std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::count)> g_postSkips{};
 std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
 omniscient::PostDrawGate g_lastPostDraw, g_postDrawArm;
@@ -66,7 +72,11 @@ BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32 = 0) { return doc->vie
 void StopDrawViewsThread() { ++stops; }
 Bool CaptureViewportImageRGBA(BaseDraw& bd, Int32 w, Int32 h, uint8_t* dst, Int32, UInt32, Bool* color)
 {
+    assert(!drawing);
     ++reads;
+    if (g_readPoint==1 && g_deferredDoubleRead) { ++reads; ++g_postPerf[4]; }
+    g_copiedPose.identity[3]=90000000;
+    g_readPerf[9]=EpochNanoseconds();
     std::fill(dst, dst + w*h*4, sampleEqual ? 7 : 9);
     *color=true;
     g_copiedPose.identity[0]=reinterpret_cast<uintptr_t>(&document);
@@ -98,6 +108,7 @@ Bool DrawViews(DRAWFLAGS flags, BaseDraw* bd)
 void reset()
 {
     suspended=drawing=injectPending=completedHighlight=false; drawSucceeds=sampleEqual=true;
+    g_deferredReadMs=-1; g_deferredDoubleRead=false;
     reads=draws=stops=oldCaptures=0; g_captureDueDrawOwned=g_captureDueDrawInProgress=false; g_postDrawEnabled=true; g_postDrawVerificationFailed=false;
     g_captureRequestSerial=2; g_drawCapturedRequestSerial=1;
     g_captureRequestWidth=g_captureRequestHeight=2; g_captureRequestFlags=0;
@@ -194,6 +205,29 @@ int main(int argc, char** argv)
         DrawViews(DRAWFLAGS::NO_THREAD, &viewA); // unchanged runtime draw
         assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
         assert(draws==1 && oldCaptures==1 && g_postPerf[0]==0 && g_postPerf[7]==0);
+    }
+    else if (test=="deferred")
+    {
+        g_deferredReadMs=10;
+        assert(OmniscientNative_ArmPostDrawPublish()==0);
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+        assert(draws==0 && reads==1 && oldCaptures==0 && g_captureSource==4);
+        assert(g_copiedPose.identity[3]==90000000);
+        assert(g_readPerf[9]==100000000 && g_readPerf[10]==100000000 && g_readPerf[21]==10000000);
+        reset(); g_deferredReadMs=0; g_deferredDoubleRead=true;
+        assert(OmniscientNative_ArmPostDrawPublish()==0);
+        assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+        assert(draws==0 && reads==2 && g_postPerf[4]==1);
+        for (int refusal=0; refusal<3; ++refusal) {
+            reset(); g_deferredReadMs=0;
+            assert(OmniscientNative_ArmPostDrawPublish()==0);
+            if (refusal==0) drawing=true;
+            if (refusal==1) ++g_callbackGeneration;
+            if (refusal==2) injectPending=true;
+            assert(OmniscientNative_CaptureViewportRGBA(2,2,8,pixels,16,0)==0);
+            assert(draws==0 && oldCaptures==1 && g_postPerf[10]==1 && g_postPerf[1]==0);
+            if (refusal<2) assert(reads==0);
+        }
     }
     else if (test=="draw_pass")
     {

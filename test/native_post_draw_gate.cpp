@@ -43,6 +43,16 @@ int main()
     assert(CheckPostDrawGate(good) == PostDrawSkip::none);
     ++good.nowNs;
     assert(CheckPostDrawGate(good) == PostDrawSkip::arm_expired);
+    for (uint64_t delta : {0, 6, 10, 14, 18, 20})
+    {
+        auto gate = good;
+        gate.armLimitNs = gate.drawLimitNs = (delta + 8) * 1000000;
+        gate.armNs = gate.drawNs = 1000000;
+        gate.nowNs = gate.drawNs + gate.drawLimitNs;
+        assert(CheckPostDrawGate(gate) == PostDrawSkip::none);
+        ++gate.nowNs;
+        assert(CheckPostDrawGate(gate) == PostDrawSkip::arm_expired);
+    }
     const PostDrawReadSnapshot before{1, 2, 3, 4, 5, 6};
     assert(PostDrawReadValid(before, before, false, true));
     for (int field = 0; field < 6; ++field)
