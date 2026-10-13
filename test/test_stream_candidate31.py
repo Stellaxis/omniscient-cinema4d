@@ -55,7 +55,7 @@ def test_early_joystick_wake_and_redraw_throttle(enabled, recording, playing, ar
         runtime.shutdown()
 
 
-def test_recording_playback_keeps_latest_queued_fps():
+def test_recording_playback_keeps_packet_order_within_one_fps_slot():
     actions, cam, api = ar_controls.ARControlCompositionTests().fixture()
     actions._timeline_recording = actions._timeline_playing = True
     seen = []
@@ -64,7 +64,7 @@ def test_recording_playback_keeps_latest_queued_fps():
         for event_id in (1, 2, 3):
             actions.dispatch('cam_fps', {'controlEventId': event_id, 'move': [1, 0, 0], 'look': [0, 0]})
         actions.action_queue.drain()
-    assert seen == [3]
+    assert seen == [1, 2, 3]
 
 
 @pytest.mark.parametrize('source', [0, 1, 2, 3])

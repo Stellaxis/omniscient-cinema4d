@@ -143,9 +143,6 @@ class C4DActions:
         self._coalesced_lock = threading.Lock()
         self._coalesced_payloads: Dict[str, Dict[str, Any]] = {}
         self._coalesced_enqueued: Dict[str, bool] = {}
-        self._coalesce_camera_controls = str(
-            os.environ.get("OMNISCIENT_C4D_COALESCE_CAMERA_CONTROLS", "1")
-        ).strip().lower() in ("1", "true", "yes", "on")
         # Repeated EventAdd calls during high-frequency camera control can trigger
         # recursive redraw pressure in C4D's AppKit draw cycle, so keep a strict
         # throttle. Redraw forcing is enabled by default to keep viewport streaming
@@ -1169,16 +1166,28 @@ class C4DActions:
         with self._coalesced_lock:
             slots, enqueued = self._coalesced_payloads, self._coalesced_enqueued
             previous = slots.get(key)
-            if (key == "cam_motion" and previous and previous.get("originId") == payload_copy.get("originId")
-                    and payload_copy["__live_rx_mono"] - previous["__live_rx_mono"] <= 0.25):
-                if not isinstance(payload_copy.get("initialViewMatrix"), dict):
-                    payload_copy["initialViewMatrix"] = previous.get("initialViewMatrix")
-                before, after = previous.get("deltaTranslation"), payload_copy.get("deltaTranslation")
-                before = before if isinstance(before, (list, tuple)) else []
-                after = after if isinstance(after, (list, tuple)) else []
-                payload_copy["deltaTranslation"] = [
-                    self._safe_float(before[i] if i < len(before) else 0) +
-                    self._safe_float(after[i] if i < len(after) else 0) for i in range(3)]
+            if key == "cam_motion":
+                # Frozen Blender bounds AR ingress to 180 packets and expires
+                # live input at 250 ms. Refreshing the latest receipt must not
+                # refresh the age of every earlier legacy translation delta.
+                now = payload_copy["__live_rx_mono"]
+                deltas = []
+                if previous and previous.get("originId") == payload_copy.get("originId"):
+                    deltas = [(rx, delta) for rx, delta in previous.get("__motion_deltas", [])
+                              if now - rx <= 0.25]
+                    if deltas and not isinstance(payload_copy.get("initialViewMatrix"), dict):
+                        payload_copy["initialViewMatrix"] = previous.get("initialViewMatrix")
+                deltas.append((now, self._parse_vector3(payload_copy.get("deltaTranslation"))))
+                deltas = deltas[-180:]
+                payload_copy["__motion_deltas"] = deltas
+                payload_copy["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
+            elif key == "cam_fps":
+                packets = []
+                if previous:
+                    packets = [packet for packet in previous.get("__fps_packets", [])
+                               if payload_copy["__live_rx_mono"] - packet["__live_rx_mono"] <= 0.25]
+                packets.append(dict(payload_copy))
+                payload_copy["__fps_packets"] = packets[-180:]
             slots[key] = payload_copy
             if enqueued.get(key, False):
                 return
@@ -1193,10 +1202,45 @@ class C4DActions:
                 if generation != self._control_generation or latest_payload is None:
                     return ActionResult(True, "Discarded old control generation")
                 if key in ("cam_motion", "cam_fps") and time.monotonic() - latest_payload["__live_rx_mono"] > 0.25:
+                    # Expire movement, never the take's timeline sampling.
+                    self._tick_camera_recording(self._active_doc(), include_playback=True)
                     return ActionResult(True, "Expired live camera control")
+                if key == "cam_motion":
+                    now = time.monotonic()
+                    deltas = [(rx, delta) for rx, delta in latest_payload["__motion_deltas"]
+                              if now - rx <= 0.25]
+                    latest_payload["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
+                elif key == "cam_fps":
+                    result = ActionResult(True, "Expired live camera control")
+                    for packet in self._fresh_fps_packets(latest_payload, now=time.monotonic()):
+                        result = apply_payload(packet)
+                        if not result.success:
+                            break
+                    return result
                 return apply_payload(latest_payload)
 
         self.action_queue.submit(_drain_latest)
+
+    def _fresh_fps_packets(self, payload: Dict[str, Any], *, now: float) -> list[Dict[str, Any]]:
+        """Keep fresh per-packet transforms in order, with bounded remote dt.
+
+        Frozen camera_control_tick.py:657-677 clamps *each* remote dt and
+        passes it to viewport navigation; :408 multiplies fixed movement by
+        speed/dt, :369-370 does the same for look. Touch pan uses its fixed
+        3*dt baseline (:409-410), adaptive movement uses multiplier (:93-106).
+        Rotation changes the axes of subsequent movement (and touch/adaptive
+        gains depend on the current pose), so scalar sums are not equivalent.
+        """
+        packets = []
+        for packet in payload.get("__fps_packets", [payload]):
+            if now - packet["__live_rx_mono"] > 0.25:
+                continue
+            dt = self._safe_float(packet.get("dt"), 1.0 / 60.0)
+            if not math.isfinite(dt) or dt <= 0.0:
+                dt = 1.0 / 60.0
+            dt = max(1.0 / 240.0, min(0.1, dt))
+            packets.append(dict(packet, dt=dt))
+        return packets
 
     def _submit_scan_action(self, payload: Dict[str, Any]) -> None:
         payload_copy = dict(payload or {})
@@ -2938,21 +2982,13 @@ class C4DActions:
                 current_payload.get("lookSpeed", current_payload.get("look_speed", 2.0)),
                 2.0,
             )
-            # Local dt (like Blender): use wall-clock time since last apply
-            # instead of remote per-message dt.  With coalescing, multiple
-            # messages merge into one apply, so the remote dt is too small.
+            # The slot bounded each packet's remote duration, like Blender
+            # viewport navigation. Apply its transform exactly once.
             now_mono = time.monotonic()
-            if self._last_cam_fps_ts <= 0.0:
-                dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
-            else:
-                dt = now_mono - self._last_cam_fps_ts
-                # Large gap means disconnect/reconnect (or long pause).
-                # Reset orbit state so it re-reads the current camera
-                # position — the user may have moved the camera in C4D.
-                if dt > 1.0:
-                    self._invalidate_orbit()
+            if self._last_cam_fps_ts > 0.0 and now_mono - self._last_cam_fps_ts > 1.0:
+                self._invalidate_orbit()
             self._last_cam_fps_ts = now_mono
-            dt = max(0.0, min(dt, 0.1))
+            dt = self._safe_float(current_payload.get("dt"), 0.0)
             self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
             # viewportInputMode is sticky: if the client sends it once on
             # gesture begin but omits it in subsequent delta updates, the
@@ -3302,10 +3338,7 @@ class C4DActions:
             payload["moveMultiplier"] = self._last_move_multiplier
 
         payload["__live_rx_mono"] = time.monotonic()
-        if self._coalesce_camera_controls or (self._timeline_recording and self._timeline_playing):
-            self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
-        else:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+        self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
         return ActionResult(True, "Queued cam_fps")
 
     @staticmethod
@@ -3617,16 +3650,20 @@ class C4DActions:
     def _handle_camera_record(self, payload: Dict[str, Any]) -> ActionResult:
         action = str(payload.get("action", "")).strip().lower()
         def _apply() -> ActionResult:
+            doc = self._active_doc()
             if action == "start":
                 self._timeline_recording = True
                 self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
                 self._reset_camera_record_state()
                 self._record_bake_every_frame = True
             elif action in ("stop", "pause"):
+                # Stop is a queue barrier. Flush through the current frame
+                # while recording ownership and pending pose samples exist.
+                self._tick_camera_recording(doc, include_playback=True)
+                self._log_camera_record_summary(action)
                 self._timeline_recording = False
                 self._timeline_playing = False
                 self._reset_camera_record_state()
-            doc = self._active_doc()
             if doc is not None:
                 if action == "start":
                     cam = self._prepare_record_camera(doc)
@@ -3659,7 +3696,6 @@ class C4DActions:
                     if self.record_start_finished_callback is not None:
                         self.record_start_finished_callback()
                 elif action in ("stop", "pause"):
-                    self._log_camera_record_summary(action)
                     self._restore_camera_anim_override(doc, None)
                     self._set_timeline_playback(doc, False)
                     self._sync_draw_views(c4d, animate=True)
