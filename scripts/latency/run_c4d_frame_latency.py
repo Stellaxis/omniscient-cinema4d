@@ -89,7 +89,7 @@ def parse_args(argv=None):
     parser.add_argument('--loops', type=int, default=10)
     parser.add_argument('--host-ip')
     parser.add_argument('--capture-mode', choices=('camera', 'viewport'), default='camera')
-    parser.add_argument('--device-name', default='iPhone 13')
+    parser.add_argument('--device-name', default=os.environ.get('OMNISCIENT_BENCH_DEVICE_NAME', 'iPhone 13'))
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--preflight-only', action='store_true')
     parser.add_argument('--preflight-moving', action='store_true', help='Move the isolated camera and require byte-compare samples')
