@@ -274,10 +274,10 @@ class RuntimeDefaultsTests(unittest.TestCase):
             runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
             self.assertGreater(runtime._ready_connecting_since, 0.0)
 
-            runtime._ready_connecting_since = time.monotonic() - 10.02
+            runtime._ready_connecting_since = time.monotonic() - 15.02
             runtime._track_connection_state({"webrtc_connected": False, "control_connected": False})
 
-            self.assertEqual(calls, [("ready_connect_timeout", True)])
+            self.assertEqual(calls, [("ready_connect_timeout", False)])
         finally:
             runtime.shutdown()
 

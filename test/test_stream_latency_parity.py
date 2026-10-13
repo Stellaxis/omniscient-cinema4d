@@ -127,10 +127,11 @@ def test_continuous_slots_do_not_cross_barriers_or_change_record_flags_early(key
 def test_recording_live_and_focal_backlogs_are_bounded_latest_slots():
     actions = C4DActions()
     actions._timeline_recording = actions._timeline_playing = True
-    for seq in range(1, 1001):
-        actions.dispatch('cam_motion', {'originId': 1, 'motionSeq': seq, 'deltaTranslation': [1, 0, 0]})
-        actions.dispatch('cam_fps', {'move': [seq, 0, 0]})
-        actions.dispatch('focal_length', {'mm': seq})
+    with patch('stream.c4d_actions.time.monotonic', return_value=100):
+        for seq in range(1, 1001):
+            actions.dispatch('cam_motion', {'originId': 1, 'motionSeq': seq, 'deltaTranslation': [1, 0, 0]})
+            actions.dispatch('cam_fps', {'move': [seq, 0, 0]})
+            actions.dispatch('focal_length', {'mm': seq})
     assert actions.action_queue.size() == 3
     assert actions._coalesced_payloads['cam_fps']['move'][0] == 1000
     assert actions._coalesced_payloads['focal_length']['mm'] == 1000

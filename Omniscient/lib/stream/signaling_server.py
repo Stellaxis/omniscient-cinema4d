@@ -43,6 +43,28 @@ class LocalSignalingServer:
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._module_name: Optional[str] = None
+        self._peer_activity_lock = threading.Lock()
+        self._peer_activity_mono: Dict[str, float] = {}
+
+    def _observe_peer_activity(self, module) -> None:
+        original = getattr(module, "_log_signaling_event", None)
+        if not callable(original):
+            return
+
+        def observe(event, session_id, **fields):
+            # Same iOS-originated proof events as frozen signaling.py:50-57.
+            if event in ("offer_request_received", "offer_consumed", "offer_response_started",
+                         "offer_response_completed", "answer_stored") and session_id:
+                with self._peer_activity_lock:
+                    self._peer_activity_mono[str(session_id)] = time.monotonic()
+            return original(event, session_id, **fields)
+
+        module._log_signaling_event = observe
+
+    def peer_activity_age_s(self, session_id: str, *, now: float) -> Optional[float]:
+        with self._peer_activity_lock:
+            seen = self._peer_activity_mono.get(str(session_id or ""))
+        return max(0.0, now - seen) if seen is not None else None
 
     @staticmethod
     def _terminate_process(process: Optional[subprocess.Popen]) -> None:
@@ -173,6 +195,7 @@ class LocalSignalingServer:
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             spec.loader.exec_module(module)
+            self._observe_peer_activity(module)
             module.print = lambda *args, **kwargs: logger.debug("%s", " ".join(str(item) for item in args))
             self._module_name = name
             class Server(ThreadingHTTPServer):

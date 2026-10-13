@@ -282,6 +282,7 @@ class RuntimeReceiverMitigationTests(unittest.TestCase):
         runtime._watchdogs_suppressed = StreamRuntime._watchdogs_suppressed.__get__(runtime, StreamRuntime)
         runtime._desired_running = True
         runtime._recovery_in_progress = False
+        runtime._recovery_thread = None
         runtime._lock = None
         return runtime
 

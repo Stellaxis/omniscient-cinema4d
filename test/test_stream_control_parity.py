@@ -20,6 +20,9 @@ def test_one_second_stall_keeps_latest_focal_per_barrier_and_keys_the_take():
             actions.action_queue.drain()
             for mm in range(24, 124):
                 actions.dispatch('focal_length', {'mm': mm})
+                actions.dispatch('cam_fps', {'move': [1, 0, 0], 'dt': 1 / 60})
+                actions.dispatch('cam_motion', {'originId': 1, 'motionSeq': mm,
+                    'viewMatrix': ar.view(), 'deltaTranslation': [.01, 0, 0]})
             # Seal the first focal slot without changing record ownership.
             actions.dispatch('config', {})
         with patch('stream.c4d_actions.time.monotonic', return_value=101):
@@ -27,7 +30,7 @@ def test_one_second_stall_keeps_latest_focal_per_barrier_and_keys_the_take():
                 actions.dispatch('focal_length', {'mm': mm})
             doc._current_frame = 40  # 30-frame gap while the main thread stalled.
             actions.queue_recording_tick()
-            assert actions.action_queue.size() == 3
+            assert actions.action_queue.size() == 5
             actions.action_queue.drain()
     assert [p['mm'] for kind, p in emitted if kind == 'focal_length'] == [123, 223]
     cam = doc.SearchObject('OmniscientCamera')
@@ -35,6 +38,7 @@ def test_one_second_stall_keeps_latest_focal_per_barrier_and_keys_the_take():
     for track in cam.tracks.values():
         assert set(range(10, 41)) <= set(track.GetCurve().values)
     assert actions._record_playback_frame_gap_total == 0
+    assert actions._fps_applied_samples == actions._ar_applied_samples == 0
 
 
 def test_live_slot_does_not_accumulate_expired_ar_deltas_during_stall():
