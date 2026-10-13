@@ -27,6 +27,7 @@ from .native_boundary import (
     NATIVE_CAPTURE_NOT_READY,
     NATIVE_CAPTURE_DRAW_REQUIRED,
     NativeCaptureBoundary,
+    capture_experiment_config,
 )
 from .shared_memory import SLOT_PAYLOAD_CAPACITY, SharedMemoryStats, SharedMemoryWriter
 
@@ -248,7 +249,8 @@ class ViewportCapture:
         self._capture_due_draw_delegated = False
         self._capture_due_capture_called = False
         self._capture_due_completed = None
-        self._post_draw_publish_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+        self._post_draw_publish_enabled, self._deferred_read_ms, _ = capture_experiment_config()
+        self._deferred_capture_pending = False
         self._offscreen_capture = _env_true("OMNISCIENT_C4D_OFFSCREEN_CAPTURE", "0")
         self._native_black_retry_redraw = _env_true("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_REDRAW", "0")
         self._native_black_retry_cooldown_s = _env_float("OMNISCIENT_C4D_NATIVE_BLACK_RETRY_COOLDOWN", 1.5, minimum=0.0)
@@ -1486,7 +1488,7 @@ class ViewportCapture:
             rgba = _render_once(use_preview)
             if (
                 self._renderdocument_redraw_retry
-                and not self._capture_due_draw_delegated
+                and not (self._capture_due_draw_delegated or self._deferred_capture_pending)
                 and (rgba is None or self._looks_black_rgb(rgba, width=width, height=height))
             ):
                 if self._force_main_view_redraw():
@@ -1516,7 +1518,7 @@ class ViewportCapture:
                 and self._looks_black_rgb(rgba, width=width, height=height)
             ):
                 # Retry preview once after a forced redraw before downgrading to non-preview.
-                if (self._renderdocument_redraw_retry and not self._capture_due_draw_delegated
+                if (self._renderdocument_redraw_retry and not (self._capture_due_draw_delegated or self._deferred_capture_pending)
                         and self._force_main_view_redraw()):
                     preview_retry = _render_once(True)
                     if preview_retry is not None and not self._looks_black_rgb(preview_retry, width=width, height=height):
@@ -1761,7 +1763,7 @@ class ViewportCapture:
         if self._offscreen_capture:
             return self._capture_rgba_offscreen(width, height)
 
-        if not self._capture_due_draw_delegated and self._native_force_redraw and self._native_force_redraw_interval > 0:
+        if not (self._capture_due_draw_delegated or self._deferred_capture_pending) and self._native_force_redraw and self._native_force_redraw_interval > 0:
             self._native_force_redraw_counter += 1
             if (self._native_force_redraw_counter % int(self._native_force_redraw_interval)) == 0:
                 self._force_main_view_redraw()
@@ -1785,7 +1787,7 @@ class ViewportCapture:
             now = time.monotonic()
             should_retry = (
                 last_rc == NATIVE_CAPTURE_BLACK_FRAME
-                and not self._capture_due_draw_delegated
+                and not (self._capture_due_draw_delegated or self._deferred_capture_pending)
                 and self._native_black_retry_redraw
                 and (now - self._native_last_black_retry_ts) >= self._native_black_retry_cooldown_s
             )
@@ -1956,7 +1958,7 @@ class ViewportCapture:
 
         threshold = int(self._native_stale_redraw_streak)
         if (
-            self._capture_due_draw_delegated
+            (self._capture_due_draw_delegated or self._deferred_capture_pending)
             or threshold <= 0
             or not identical_frame
             or self._identical_frame_streak < threshold
@@ -2646,7 +2648,8 @@ class ViewportCapture:
             redraw()
 
     def arm_post_draw_publish(self) -> bool:
-        if not self._post_draw_publish_enabled or self._offscreen_capture:
+        if (not (self._post_draw_publish_enabled or self._deferred_read_ms is not None)
+                or self._offscreen_capture):
             return False
         return self._native_boundary.arm_post_draw_publish()
 

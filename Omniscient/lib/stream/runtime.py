@@ -25,6 +25,7 @@ from .control_router import ControlMessageRouter
 from .diagnostics import StreamDiagnostics
 from .helper_control_client import DEFAULT_SOCKET_PATH, HelperControlClient
 from .helper_process import DEFAULT_SHM_PATH, HelperProcess, HelperProcessConfig
+from .native_boundary import capture_experiment_config
 from .models import SessionPhase, StreamConfig
 from .pairing import PairingInfo, create_pairing_info, make_session_id
 from .session_manager import StreamSessionManager
@@ -38,6 +39,7 @@ from .timeline_protocol import PROTOCOL_VERSION
 logger = logging.getLogger(__name__)
 
 OMNISCIENT_STREAM_EVENT_ID = 1063031
+OMNISCIENT_DEFERRED_READ_EVENT_ID = 1063038
 DEFAULT_CONTROL_UDP_PORT = 34951
 DEFAULT_TO_IOS_UDP_PORT = 34952
 DEFAULT_SIGNALING_URL = "https://omniscient-app.com"
@@ -148,7 +150,10 @@ class StreamRuntime:
         self._capture_request_pending = False
         self._joystick_redraw_requested = False
         self._last_joystick_prime_ts = None
-        self._post_draw_publish_enabled = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+        self._post_draw_publish_enabled, self._deferred_read_ms, _ = capture_experiment_config()
+        self._deferred_read_pending = False
+        self._deferred_read_timer = None
+        self._deferred_read_generation = 0
         self._early_joystick_redraw = os.environ.get("OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW") == "1"
         self._capture_activity = CaptureActivity()
         self._poll_stop = threading.Event()
@@ -1491,6 +1496,8 @@ class StreamRuntime:
 
     def stop_stream(self) -> bool:
         with self._lock:
+            if self._deferred_read_ms is not None:
+                self._cancel_deferred_read()
             self._desired_running = False
             self._stop_threads_locked()
             self._invalidate_live_controls()
@@ -2613,6 +2620,78 @@ class StreamRuntime:
             with self._event_state_lock:
                 self._event_state.clear_pending()
 
+    def _capture_on_main_thread(self) -> None:
+        capture_started = time.monotonic()
+        with self._capture_watchdog_lock:
+            self._capture_tick_in_progress = True
+            self._capture_tick_started_ts = capture_started
+            self._capture_tick_last_stall_log_ts = 0.0
+            self._capture_tick_last_thread_id = threading.get_ident()
+        try:
+            self.session.capture_tick(force=True)
+        finally:
+            if self._post_draw_publish_enabled:
+                self.session.viewport_capture.finish_capture_due_draw()
+            capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
+            with self._capture_watchdog_lock:
+                self._capture_tick_in_progress = False
+                self._capture_tick_started_ts = 0.0
+                self._capture_tick_last_stall_log_ts = 0.0
+                self._capture_tick_last_thread_id = None
+            if (
+                self._capture_tick_slow_warn_s > 0.0
+                and capture_elapsed_s >= self._capture_tick_slow_warn_s
+            ):
+                logger.warning(
+                    "Main-thread capture tick was slow (%.1f ms, threshold=%.1f ms).",
+                    capture_elapsed_s * 1000.0,
+                    self._capture_tick_slow_warn_s * 1000.0,
+                )
+
+    def schedule_deferred_read(self) -> None:
+        """Called after the runtime draw; a separate SDK event owns the read."""
+        draw_return = time.monotonic()
+        self._deferred_read_pending = True
+        self.session.viewport_capture._deferred_capture_pending = True
+        self.session.viewport_capture.arm_post_draw_publish()
+        self._deferred_read_generation += 1
+        generation = self._deferred_read_generation
+        def post():
+            with self._event_state_lock:
+                if not self._deferred_read_pending or generation != self._deferred_read_generation:
+                    return
+            import c4d
+            c4d.SpecialEventAdd(OMNISCIENT_DEFERRED_READ_EVENT_ID)
+        if self._deferred_read_ms == 0:
+            post()
+        else:
+            self._deferred_read_timer = threading.Timer(max(0.0, draw_return + self._deferred_read_ms / 1000.0 - time.monotonic()), post)
+            self._deferred_read_timer.daemon = True
+            self._deferred_read_timer.start()
+
+    def on_deferred_read_event(self) -> None:
+        # No action drain or DrawViews here. Native quiesces/revalidates the
+        # armed normal pass, and refuses to read inside a draw callback.
+        if not self._deferred_read_pending:
+            return
+        try:
+            self._capture_on_main_thread()
+        finally:
+            self._cancel_deferred_read()
+            self.session.viewport_capture._native_boundary.cancel_capture_due_draw()
+            self.actions.finish_deferred_notification()
+            if self._continuous_redraw_enabled:
+                self.actions.request_redraw(document_changed=False)
+            self._post_main_thread_event()
+
+    def _cancel_deferred_read(self) -> None:
+        self._deferred_read_pending = False
+        self._deferred_read_generation += 1
+        self.session.viewport_capture._deferred_capture_pending = False
+        timer, self._deferred_read_timer = self._deferred_read_timer, None
+        if timer is not None:
+            timer.cancel()
+
     def on_main_thread_event(self) -> None:
         now = time.monotonic()
         with self._event_state_lock:
@@ -2623,6 +2702,8 @@ class StreamRuntime:
         self.diagnostics.increment("main_thread_event_handles")
         try:
             self._last_main_event_handled_ts = now
+            if self._deferred_read_pending:
+                return  # retain controls/tickets until the separate read event
             applied = self.actions.action_queue.drain(max_items=int(self._main_thread_action_drain_max))
             if applied:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
@@ -2658,41 +2739,22 @@ class StreamRuntime:
                 if self._post_draw_publish_enabled and should_capture_on_main:
                     self.actions.request_redraw(document_changed=False)
                     redraw_options["native_draw_arm"] = self.session.viewport_capture.arm_capture_due_draw
+                if self._deferred_read_ms is not None and should_capture_on_main:
+                    self.actions.request_redraw(document_changed=False)
+                    redraw_options["defer_notification"] = True
                 if redraw_due and self.actions.flush_redraw(**redraw_options):
                     if joystick_prime_due:
                         self._last_joystick_prime_ts = now
                     self.diagnostics.increment("main_thread_redraw_flushes")
+                    if self._deferred_read_ms is not None and should_capture_on_main:
+                        self.schedule_deferred_read()
+                        return
             except Exception:
                 logger.exception("Flushing redraw request failed on main thread")
 
             try:
                 if should_capture_on_main:
-                    capture_started = time.monotonic()
-                    with self._capture_watchdog_lock:
-                        self._capture_tick_in_progress = True
-                        self._capture_tick_started_ts = capture_started
-                        self._capture_tick_last_stall_log_ts = 0.0
-                        self._capture_tick_last_thread_id = threading.get_ident()
-                    try:
-                        self.session.capture_tick(force=True)
-                    finally:
-                        if self._post_draw_publish_enabled:
-                            self.session.viewport_capture.finish_capture_due_draw()
-                        capture_elapsed_s = max(0.0, time.monotonic() - capture_started)
-                        with self._capture_watchdog_lock:
-                            self._capture_tick_in_progress = False
-                            self._capture_tick_started_ts = 0.0
-                            self._capture_tick_last_stall_log_ts = 0.0
-                            self._capture_tick_last_thread_id = None
-                        if (
-                            self._capture_tick_slow_warn_s > 0.0
-                            and capture_elapsed_s >= self._capture_tick_slow_warn_s
-                        ):
-                            logger.warning(
-                                "Main-thread capture tick was slow (%.1f ms, threshold=%.1f ms).",
-                                capture_elapsed_s * 1000.0,
-                                self._capture_tick_slow_warn_s * 1000.0,
-                            )
+                    self._capture_on_main_thread()
                 if should_capture_on_main and self._continuous_redraw_enabled:
                     self.actions.request_redraw(document_changed=False)
             except Exception:
@@ -2791,6 +2853,8 @@ class StreamRuntime:
             )
 
     def _use_worker_native_capture(self) -> bool:
+        if self._deferred_read_ms is not None:
+            return False
         if not self._direct_native_capture_pump:
             return False
         try:

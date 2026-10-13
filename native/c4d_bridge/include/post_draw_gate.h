@@ -17,6 +17,7 @@ struct PostDrawGate
     uint64_t drawSerial = 0, armedDrawSerial = 0, lastDrawSerial = 0;
     uint64_t executeSerial = 0, armedExecuteSerial = 0, drawExecuteSerial = 0;
     uintptr_t view = 0, armedView = 0, lastView = 0;
+    uint64_t armLimitNs = 5000000, drawLimitNs = 8000000;
     bool ready = false, renderWithoutPost = false, mainNoDraw = false;
     bool viewDrawing = false, lastDrawMain = false;
 };
@@ -25,7 +26,7 @@ inline PostDrawSkip CheckPostDrawGate(const PostDrawGate& g)
 {
     if (!g.armNs) return PostDrawSkip::unarmed;
     if (g.request != g.armedRequest) return PostDrawSkip::request;
-    if (g.nowNs < g.armNs || g.nowNs - g.armNs > 5000000) return PostDrawSkip::arm_expired;
+    if (g.nowNs < g.armNs || g.nowNs - g.armNs > g.armLimitNs) return PostDrawSkip::arm_expired;
     if (!g.ready) return PostDrawSkip::not_ready;
     if (g.renderWithoutPost) return PostDrawSkip::render_flags;
     if (!g.mainNoDraw) return PostDrawSkip::thread;
@@ -36,7 +37,7 @@ inline PostDrawSkip CheckPostDrawGate(const PostDrawGate& g)
     if (g.executeSerial != g.armedExecuteSerial || g.executeSerial != g.drawExecuteSerial)
         return PostDrawSkip::execute_changed;
     if (!g.view || g.view != g.armedView || g.view != g.lastView) return PostDrawSkip::view_changed;
-    if (!g.drawNs || g.nowNs < g.drawNs || g.nowNs - g.drawNs > 8000000)
+    if (!g.drawNs || g.nowNs < g.drawNs || g.nowNs - g.drawNs > g.drawLimitNs)
         return PostDrawSkip::draw_expired;
     return PostDrawSkip::none;
 }
@@ -46,7 +47,7 @@ inline PostDrawSkip CheckCaptureDueDrawGate(const PostDrawGate& g)
 {
     if (!g.armNs) return PostDrawSkip::unarmed;
     if (g.request != g.armedRequest) return PostDrawSkip::request;
-    if (g.nowNs < g.armNs || g.nowNs - g.armNs > 5000000) return PostDrawSkip::arm_expired;
+    if (g.nowNs < g.armNs || g.nowNs - g.armNs > g.armLimitNs) return PostDrawSkip::arm_expired;
     if (!g.ready) return PostDrawSkip::not_ready;
     if (g.renderWithoutPost) return PostDrawSkip::render_flags;
     if (!g.mainNoDraw) return PostDrawSkip::thread;

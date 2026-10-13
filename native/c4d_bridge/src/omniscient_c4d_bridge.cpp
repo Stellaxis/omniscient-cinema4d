@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -101,7 +102,13 @@ thread_local uint64_t g_captureSource = 0;
 
 // All new work is entered only when the exact opt-in flag is 1. The arm is
 // thread-local and names one global request, draw, preparation and view.
-std::atomic<bool> g_postDrawEnabled{false};
+std::atomic<bool> g_postDrawEnabled{false}; // either validated experiment
+// -1 means OFF. Configuration is immutable after PluginStart.
+double g_deferredReadMs = -1;
+bool g_deferredDoubleRead = false;
+thread_local uint64_t g_deferredArmGeneration = 0;
+thread_local int g_readPoint = 0; // prior / post_draw / diagnostic second read
+std::array<std::atomic<uint64_t>, 22> g_readPerf{};
 std::atomic<uint64_t> g_executeSerial{0};
 std::atomic<uint64_t> g_callbackGeneration{0};
 std::atomic<uint64_t> g_callbackExited{0};
@@ -117,7 +124,7 @@ thread_local bool g_captureDueDrawOwned = false;
 thread_local bool g_captureDueDrawInProgress = false;
 std::atomic<uint64_t> g_cachePostDrawSerial{0};
 std::atomic<bool> g_postDrawVerificationFailed{false};
-std::array<std::atomic<uint64_t>, 10> g_postPerf{};
+std::array<std::atomic<uint64_t>, 11> g_postPerf{};
 std::array<std::atomic<uint64_t>, static_cast<size_t>(omniscient::PostDrawSkip::count)> g_postSkips{};
 // Source-4 capture-start minus render, 100 us bins; final bin is >= 6.4 ms.
 std::array<std::atomic<uint64_t>, 65> g_postAgeHistogram{};
@@ -200,6 +207,31 @@ uint64_t MonotonicNanoseconds()
 	return static_cast<uint64_t>(nowNs.count());
 }
 
+uint64_t EpochNanoseconds()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// Per-call totals and last samples include failures. Conversion begins after
+// acquisition and includes pixel materialisation, row conversion and resample.
+struct ReadTiming
+{
+    int point = g_readPoint;
+    uint64_t getNs = 0, conversionStart = 0, conversionNs = 0;
+    ~ReadTiming()
+    {
+        const uint64_t convertedNs = conversionNs ? conversionNs :
+            (conversionStart ? MonotonicNanoseconds() - conversionStart : 0);
+        g_readPerf[point * 3].fetch_add(1);
+        g_readPerf[point * 3 + 1].fetch_add(getNs);
+        g_readPerf[point * 3 + 2].fetch_add(convertedNs);
+        g_readPerf[14 + point * 2].store(getNs);
+        g_readPerf[15 + point * 2].store(convertedNs);
+        g_readPerf[9].store(EpochNanoseconds());
+    }
+};
+
 class TimedCacheMutexLock
 {
 public:
@@ -231,6 +263,7 @@ private:
 
 void ResetPerfCounters()
 {
+    for (auto& value : g_readPerf) value.store(0);
 	g_perfCacheCopyAttempts.store(0u);
 	g_perfCacheCopyHits.store(0u);
 	g_perfCacheCopyMisses.store(0u);
@@ -410,49 +443,9 @@ BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32 captureFlags = 0u)
 	return nullptr;
 }
 
-Bool CaptureViewportImageRGBA(
-	BaseDraw& baseDraw,
-	Int32 targetWidth,
-	Int32 targetHeight,
-	uint8_t* dstRgba,
-	Int32 dstStrideBytes,
-	UInt32 captureFlags,
-	Bool* outHasColor)
+Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
+    Int32 targetHeight, uint8_t* dstRgba, Int32 dstStrideBytes, Bool* outHasColor)
 {
-	// Framebuffer readback can submit/wait on Metal work. Expression workers
-	// must never access the viewport's main-thread graphics context.
-	if (!GeIsMainThread())
-		return false;
-	if (dstRgba == nullptr || targetWidth <= 0 || targetHeight <= 0 || dstStrideBytes < (targetWidth * 4))
-		return false;
-
-	maxon::ImageRef viewportImage;
-	if ((captureFlags & OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST) != 0u)
-	{
-		baseDraw.RenderViewportWithoutPostEffects(viewportImage, maxon::ColorProfile());
-	}
-	else
-	{
-		baseDraw.GetViewportImage(viewportImage);
-	}
-	if (viewportImage == nullptr)
-	{
-		// Fallback path to improve robustness across host versions.
-		baseDraw.GetViewportImage(viewportImage);
-	}
-	if (viewportImage == nullptr)
-		return false;
-	// Presentation provenance is independent of control telemetry.
-	{
-		std::lock_guard<std::mutex> guard(g_poseMutex);
-		const auto found = g_drawPoses.find(&baseDraw);
-		g_copiedPose = found != g_drawPoses.end() ? found->second : CapturePose{};
-		g_captureSource = g_captureSource == 2 ? 3 : 1;
-		g_copiedPose.acquisitionId = g_acquisitionId.fetch_add(1) + 1;
-		g_copiedPose.acquisitionEpochNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-			std::chrono::system_clock::now().time_since_epoch()).count());
-	}
-
 	const Int srcWidth = viewportImage.GetWidth();
 	const Int srcHeight = viewportImage.GetHeight();
 	if (srcWidth <= 0 || srcHeight <= 0)
@@ -550,6 +543,88 @@ Bool CaptureViewportImageRGBA(
 	if (outHasColor != nullptr)
 		*outHasColor = hasColor;
 	return true;
+}
+
+Bool CaptureViewportImageRGBA(
+	BaseDraw& baseDraw,
+	Int32 targetWidth,
+	Int32 targetHeight,
+	uint8_t* dstRgba,
+	Int32 dstStrideBytes,
+	UInt32 captureFlags,
+	Bool* outHasColor)
+{
+	// Framebuffer readback can submit/wait on Metal work. Expression workers
+	// must never access the viewport's main-thread graphics context.
+	if (!GeIsMainThread())
+		return false;
+	if (dstRgba == nullptr || targetWidth <= 0 || targetHeight <= 0 || dstStrideBytes < (targetWidth * 4))
+		return false;
+
+	ReadTiming timing;
+	maxon::ImageRef viewportImage;
+	if ((captureFlags & OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST) != 0u)
+	{
+		baseDraw.RenderViewportWithoutPostEffects(viewportImage, maxon::ColorProfile());
+	}
+	else
+	{
+		const uint64_t getStart = MonotonicNanoseconds();
+		baseDraw.GetViewportImage(viewportImage);
+		timing.getNs += MonotonicNanoseconds() - getStart;
+	}
+	if (viewportImage == nullptr)
+	{
+		// Fallback path to improve robustness across host versions.
+		const uint64_t getStart = MonotonicNanoseconds();
+		baseDraw.GetViewportImage(viewportImage);
+		timing.getNs += MonotonicNanoseconds() - getStart;
+	}
+	if (viewportImage == nullptr)
+		return false;
+    maxon::ImageRef secondImage;
+    if (g_readPoint == 1 && g_deferredDoubleRead)
+    {
+        const uint64_t secondStart = MonotonicNanoseconds();
+        baseDraw.GetViewportImage(secondImage);
+        const uint64_t secondNs = MonotonicNanoseconds() - secondStart;
+        g_readPerf[6].fetch_add(1);
+        g_readPerf[7].fetch_add(secondNs);
+        g_readPerf[18].store(secondNs);
+        if (secondImage == nullptr) g_postPerf[5].fetch_add(1);
+    }
+	timing.conversionStart = MonotonicNanoseconds();
+	// Presentation provenance is independent of control telemetry.
+	{
+		std::lock_guard<std::mutex> guard(g_poseMutex);
+		const auto found = g_drawPoses.find(&baseDraw);
+		g_copiedPose = found != g_drawPoses.end() ? found->second : CapturePose{};
+		g_captureSource = g_captureSource == 2 ? 3 : 1;
+		g_copiedPose.acquisitionId = g_acquisitionId.fetch_add(1) + 1;
+		g_copiedPose.acquisitionEpochNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count());
+	}
+
+    const Bool converted = ConvertViewportImageRGBA(viewportImage, targetWidth, targetHeight,
+        dstRgba, dstStrideBytes, outHasColor);
+    // The second ImageRef was acquired immediately after the first, before any
+    // conversion/resample, to isolate a one-time SDK/GPU wait.
+    if (secondImage != nullptr && converted)
+    {
+        std::vector<uint8_t> second(static_cast<size_t>(dstStrideBytes) * targetHeight);
+        Bool secondColor = false;
+        const uint64_t secondConversionStart = MonotonicNanoseconds();
+        const Bool secondConverted = ConvertViewportImageRGBA(secondImage, targetWidth, targetHeight,
+            second.data(), dstStrideBytes, &secondColor);
+        const uint64_t secondConversionNs = MonotonicNanoseconds() - secondConversionStart;
+        g_readPerf[8].fetch_add(secondConversionNs);
+        g_readPerf[19].store(secondConversionNs);
+        g_postPerf[secondConverted && secondColor &&
+            std::memcmp(dstRgba, second.data(), second.size()) == 0 ? 4 : 5].fetch_add(1);
+        // Exclude second conversion from the first call's conversion timer.
+        timing.conversionNs = secondConversionStart - timing.conversionStart;
+    }
+    return converted;
 }
 
 Bool TryCopyCachedCaptureFrame(
@@ -683,6 +758,18 @@ void UpdateCachedCaptureFrame(
 	g_captureCachePose = g_copiedPose;
 	g_perfCachePublishUpdates.fetch_add(1u);
 	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
+    if (g_captureSource != 4)
+    {
+        const uint64_t published = EpochNanoseconds(), render = g_copiedPose.identity[3];
+        g_readPerf[10].store(published);
+        g_readPerf[11].store(render);
+        if (render && published >= render)
+        {
+            g_readPerf[13].fetch_add(published - render);
+            g_readPerf[20].store(published - render);
+        }
+    }
+
 }
 
 void UpdateCachedCaptureFrameOwned(
@@ -709,6 +796,18 @@ void UpdateCachedCaptureFrameOwned(
 	g_captureCachePose = g_copiedPose;
 	g_perfCachePublishUpdates.fetch_add(1u);
 	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
+    if (g_captureSource != 4)
+    {
+        const uint64_t published = EpochNanoseconds(), render = g_copiedPose.identity[3];
+        g_readPerf[10].store(published);
+        g_readPerf[11].store(render);
+        if (render && published >= render)
+        {
+            g_readPerf[13].fetch_add(published - render);
+            g_readPerf[20].store(published - render);
+        }
+    }
+
 }
 
 Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t drawSerial)
@@ -979,9 +1078,11 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     g_postDrawArm = {}; // only this thread's next request can consume it
     auto reject = [&](omniscient::PostDrawSkip reason) -> Bool {
         if (didDraw) g_postPerf[8].fetch_add(1);
+        if (g_deferredReadMs >= 0) g_postPerf[10].fetch_add(1);
         g_postSkips[static_cast<size_t>(reason)].fetch_add(1);
         return false;
     };
+    if (g_deferredReadMs >= 0 && GeIsMainThread()) StopDrawViewsThread();
     if (!GeIsMainThreadAndNoDrawThread()) return reject(omniscient::PostDrawSkip::thread);
     if (!arm.armNs) return reject(omniscient::PostDrawSkip::unarmed);
     if (arm.armedRequest != requestSerial) return reject(omniscient::PostDrawSkip::request);
@@ -989,6 +1090,8 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     // Validate the capture-due arm before doing any new host rendering.
     auto makeGate = [&](const omniscient::PostDrawGate& token) {
         auto gate = g_lastPostDraw; // caller holds admission
+        if (g_deferredReadMs >= 0)
+            gate.armLimitNs = gate.drawLimitNs = static_cast<uint64_t>((g_deferredReadMs + 8) * 1000000);
         gate.armNs = token.armNs;
         gate.armedRequest = token.armedRequest;
         gate.armedDrawSerial = token.armedDrawSerial;
@@ -1019,27 +1122,31 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     BaseDocument* doc = GetActiveDocument();
     BaseDraw* bd = doc ? ResolveActiveBaseDraw(doc, flags) : nullptr;
     const uint64_t verifyMismatch = g_postPerf[5].load();
-    // Own the final synchronous draw AND the read in this native main-thread
-    // call. Never hold callback admission while stopping workers or drawing.
-    StopDrawViewsThread();
+    // Build 35 owns its draw. Deferred mode only reads the armed runtime draw.
+    // Never hold callback admission while stopping workers or drawing.
+    if (g_deferredReadMs < 0) StopDrawViewsThread();
     // Intentionally omit PRIVATE_NO_WAIT_GL_FINISHED (ge_prepass.h:2898).
     // NO_THREAD/ONLY_BASEDRAW also avoid a later active-view event-loop draw.
     const DRAWFLAGS drawFlags = DRAWFLAGS::NO_THREAD | DRAWFLAGS::NO_ANIMATION |
         DRAWFLAGS::ONLY_BASEDRAW;
     if (!bd) return reject(omniscient::PostDrawSkip::view_changed);
-    didDraw = true;
-    if (drew) *drew = true;
-    g_postPerf[7].fetch_add(1);
-    const uint64_t drawStart = MonotonicNanoseconds();
-    g_captureDueDrawInProgress = g_captureDueDrawOwned;
-    const Bool drawn = DrawViews(drawFlags, bd);
-    g_captureDueDrawInProgress = false;
-    g_postPerf[9].fetch_add(MonotonicNanoseconds() - drawStart);
-    if (!drawn) return reject(omniscient::PostDrawSkip::draw_changed);
-    // Auxiliary passes completed inside this draw do not replace normal-pass
-    // provenance. Any callback arriving AFTER the synchronous return rejects.
-    const uint64_t completedGeneration = g_callbackGeneration.load();
-    StopDrawViewsThread();
+    if (g_deferredReadMs < 0)
+    {
+        didDraw = true;
+        if (drew) *drew = true;
+        g_postPerf[7].fetch_add(1);
+        const uint64_t drawStart = MonotonicNanoseconds();
+        g_captureDueDrawInProgress = g_captureDueDrawOwned;
+        const Bool drawn = DrawViews(drawFlags, bd);
+        g_captureDueDrawInProgress = false;
+        g_postPerf[9].fetch_add(MonotonicNanoseconds() - drawStart);
+        if (!drawn) return reject(omniscient::PostDrawSkip::draw_changed);
+        // Auxiliary passes completed inside this draw do not replace normal-pass
+        // provenance. Any callback arriving AFTER the synchronous return rejects.
+    }
+    const uint64_t completedGeneration = g_deferredReadMs >= 0 ?
+        g_deferredArmGeneration : g_callbackGeneration.load();
+    if (g_deferredReadMs < 0) StopDrawViewsThread();
     std::lock_guard<std::mutex> admission(g_postDrawMutex);
     const uint64_t generation = g_callbackGeneration.load();
     const bool verificationFailed = g_postDrawVerificationFailed.exchange(false);
@@ -1047,14 +1154,14 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
         verificationFailed || g_postPerf[5].load() != verifyMismatch)
         return reject(omniscient::PostDrawSkip::raced);
     auto completed = arm;
-    completed.armNs = MonotonicNanoseconds();
+    if (g_deferredReadMs < 0) completed.armNs = MonotonicNanoseconds();
     completed.armedDrawSerial = g_lastPostDraw.lastDrawSerial;
     completed.armedExecuteSerial = g_lastPostDraw.drawExecuteSerial;
     completed.armedView = g_lastPostDraw.lastView;
     auto gate = makeGate(completed);
     const auto reason = omniscient::CheckPostDrawGate(gate);
     if (reason != omniscient::PostDrawSkip::none) return reject(reason);
-    if (gate.drawSerial <= arm.armedDrawSerial || gate.view != reinterpret_cast<uintptr_t>(bd) ||
+    if ((g_deferredReadMs < 0 && gate.drawSerial <= arm.armedDrawSerial) || gate.view != reinterpret_cast<uintptr_t>(bd) ||
         GetActiveDocument() != doc)
         return reject(omniscient::PostDrawSkip::draw_changed);
     // Never expose candidate pixels until the post-read generation validation.
@@ -1067,7 +1174,9 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     if (CheckIsRunning(CHECKISRUNNING::VIEWDRAWING) || !GeIsMainThreadAndNoDrawThread() ||
         IsCaptureSuspended(MonotonicMilliseconds()) || generation != g_callbackGeneration.load())
         return reject(omniscient::PostDrawSkip::raced);
+    g_readPoint = 1;
     const Bool read = CaptureViewportImageRGBA(*bd, width, height, candidate.data(), stride, flags, &hasColor);
+    g_readPoint = 0;
     g_postPerf[2].fetch_add(MonotonicNanoseconds() - readStart);
     // Execute/Draw announce entry BEFORE waiting for admission, so a queued
     // callback invalidates this read even though it cannot change stored poses.
@@ -1078,6 +1187,8 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
         reinterpret_cast<uintptr_t>(GetActiveDocument() ? ResolveActiveBaseDraw(GetActiveDocument(), flags) : nullptr)};
     if (!omniscient::PostDrawReadValid(before, after, CheckIsRunning(CHECKISRUNNING::VIEWDRAWING),
         g_isReady.load() && !IsCaptureSuspended(MonotonicMilliseconds())))
+        return reject(omniscient::PostDrawSkip::raced);
+    if (g_deferredDoubleRead && g_postPerf[5].load() != verifyMismatch)
         return reject(omniscient::PostDrawSkip::raced);
     if (!read) return reject(omniscient::PostDrawSkip::read_failed);
     if (!hasColor) return reject(omniscient::PostDrawSkip::black);
@@ -1090,6 +1201,15 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     g_drawCapturedRequestSerial.store(requestSerial);
     g_scenehookCacheReuseCount.store(0);
     g_postPerf[1].fetch_add(1);
+    const uint64_t publishEpochNs = EpochNanoseconds();
+    g_readPerf[10].store(publishEpochNs);
+    g_readPerf[11].store(g_copiedPose.identity[3]);
+    if (g_copiedPose.identity[3] && publishEpochNs >= g_copiedPose.identity[3])
+    {
+        const uint64_t age = publishEpochNs - g_copiedPose.identity[3];
+        g_readPerf[12].fetch_add(age);
+        g_readPerf[21].store(age);
+    }
     const uint64_t render = g_copiedPose.identity[3];
     if (render && captureStartEpochNs >= render)
     {
@@ -1296,7 +1416,7 @@ int32_t OmniscientNative_GetPerfCounter(int32_t counter_id, uint64_t* out_value)
 	if (out_value == nullptr)
 		return OMNISCIENT_NATIVE_CAPTURE_INVALID_ARGS;
 
-    if (counter_id >= 12 && counter_id < 22)
+    if (counter_id >= 12 && counter_id < 23)
     {
         *out_value = g_postPerf[counter_id - 12].load();
         return OMNISCIENT_NATIVE_CAPTURE_OK;
@@ -1309,6 +1429,11 @@ int32_t OmniscientNative_GetPerfCounter(int32_t counter_id, uint64_t* out_value)
     if (counter_id >= 100 && counter_id < 165)
     {
         *out_value = g_postAgeHistogram[counter_id - 100].load();
+        return OMNISCIENT_NATIVE_CAPTURE_OK;
+    }
+    if (counter_id >= 50 && counter_id < 72)
+    {
+        *out_value = g_readPerf[counter_id - 50].load();
         return OMNISCIENT_NATIVE_CAPTURE_OK;
     }
 	switch (counter_id)
@@ -1485,6 +1610,7 @@ int32_t OmniscientNative_ArmPostDrawPublish(void)
     std::lock_guard<std::mutex> guard(g_postDrawMutex);
     g_captureDueDrawOwned = false;
     g_postDrawArm = {};
+    g_deferredArmGeneration = g_callbackGeneration.load();
     g_postDrawArm.armNs = MonotonicNanoseconds();
     g_postDrawArm.armedRequest = g_captureRequestSerial.load() + 1;
     g_postDrawArm.armedDrawSerial = g_scenehookDrawSerial.load();
@@ -1904,7 +2030,27 @@ cinema::Bool cinema::PluginStart()
 {
 	g_pluginStartCalled.store(true);
     const char* postDrawFlag = std::getenv("OMNISCIENT_C4D_POST_DRAW_PUBLISH");
-    g_postDrawEnabled.store(postDrawFlag && std::strcmp(postDrawFlag, "1") == 0);
+    const bool post = postDrawFlag && std::strcmp(postDrawFlag, "1") == 0;
+    const char* deferred = std::getenv("OMNISCIENT_C4D_DEFERRED_READ_MS");
+    const char* doubleRead = std::getenv("OMNISCIENT_C4D_DEFERRED_DOUBLE_READ");
+    g_deferredDoubleRead = doubleRead && std::strcmp(doubleRead, "1") == 0;
+    if (deferred)
+    {
+        char* end = nullptr;
+        g_deferredReadMs = std::strtod(deferred, &end);
+        if (end == deferred || *end || !std::isfinite(g_deferredReadMs) ||
+            g_deferredReadMs < 0 || g_deferredReadMs > 20 || post)
+        {
+            GePrint(String("Omniscient: invalid deferred-read configuration (0..20; mutually exclusive with post-draw)."));
+            return false;
+        }
+    }
+    if (g_deferredDoubleRead && g_deferredReadMs != 0)
+    {
+        GePrint(String("Omniscient: deferred double read requires delta=0."));
+        return false;
+    }
+    g_postDrawEnabled.store(post || g_deferredReadMs >= 0);
 	const Bool drawSyncEnabled = ReadEnvBool(
 		"OMNISCIENT_C4D_NATIVE_SCENEHOOK_DRAW_SYNC",
 		ReadEnvBool("OMNISCIENT_C4D_NATIVE_SCENEHOOK_CACHE", true));

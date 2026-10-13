@@ -31,6 +31,8 @@ class LatencyWorker(AcceptanceWorker):
         self.baseline = None
         self.live_release_event = 0
         self.release_observer_installed = False
+        self.preflight_prior_before = None
+        self.preflight_capture_completed_id = 0
         self.preflight_capture_ok = False
         self.preflight_capture_error = ''
         self.preflight_motion_steps = 0
@@ -172,6 +174,15 @@ class LatencyWorker(AcceptanceWorker):
         elif command.get('action') == 'source_idle':
             pass  # Three static cubes already provide the idle image baseline.
         elif command.get('action') == 'preflight_draw':
+            native = self.runtime.session.viewport_capture._native_boundary
+            with native._lock:
+                self.preflight_prior_before = native._read_perf_counters_locked() or {}
+            if command.get('moving'):
+                self.preflight_motion_steps += 1
+                matrix = c4d.Matrix(self.baseline)
+                matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
+                self.cam.SetMg(matrix)
+                self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
             c4d.documents.SetActiveDocument(self.doc)
             self.runtime.actions._sync_draw_views(c4d)
         elif command.get('action') == 'preflight_capture':
@@ -179,16 +190,21 @@ class LatencyWorker(AcceptanceWorker):
             # This explicit GUI-only command checks one real native/ring frame;
             # it neither fakes a connection nor drains production actions.
             capture = self.runtime.session.viewport_capture
-            if command.get('moving'):
+            if command.get('moving') and (os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+                    or 'OMNISCIENT_C4D_DEFERRED_READ_MS' in os.environ):
                 self.preflight_motion_steps += 1
                 matrix = c4d.Matrix(self.baseline)
                 matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
                 self.cam.SetMg(matrix)
                 self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
             post_draw = os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            deferred = os.environ.get('OMNISCIENT_C4D_DEFERRED_READ_MS') is not None
             native = capture._native_boundary
             with native._lock:
                 before = native._read_perf_counters_locked() or {}
+            if not (post_draw or deferred) and self.preflight_prior_before is not None:
+                before = self.preflight_prior_before
+                self.preflight_prior_before = None
             actions = self.runtime.actions
             runtime_draws = [0]
             original_draw = actions._sync_draw_views
@@ -207,45 +223,69 @@ class LatencyWorker(AcceptanceWorker):
             if callable(original_api):
                 native._capture_presentation_fn = timed_api
             started = time.perf_counter_ns()
-            try:
+            def read_and_record():
+                try:
+                    self.preflight_capture_ok = bool(capture.capture_tick(force=True))
+                finally:
+                    if post_draw:
+                        capture.finish_capture_due_draw()
+                    actions._sync_draw_views = original_draw
+                    if callable(original_api):
+                        native._capture_presentation_fn = original_api
+                with native._lock:
+                    after = native._read_perf_counters_locked() or {}
+                def delta(key):
+                    return after.get(key, 0) - before.get(key, 0)
+                self.preflight_frame_measurement = dict(
+                    runtime_draws=runtime_draws[0], native_draws=delta('post_draw_draws'),
+                    read_ns=delta('post_draw_read_ns_total') if (post_draw or deferred) else None,
+                    draw_ns=delta('post_draw_draw_ns_total') if (post_draw or deferred) else None,
+                    hits=delta('post_draw_hits'), fallback_after_draw=delta('post_draw_fallback_after_draw'),
+                    native_capture_api_ns=sum(api_times) if api_times else None,
+                    capture_tick_ns=time.perf_counter_ns() - started,
+                    source=native.last_capture_source,
+                    split_read={key: value for key, value in after.items() if key.startswith('read_')},
+                    read_counts={point: delta('read_' + point + '_reads') for point in ('prior', 'post', 'double')},
+                    fallbacks={key: delta(key) for key in after if key.startswith('post_draw_skip_')},
+                    load_average_1m=os.getloadavg()[0])
+                self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
+                # Keep the actual just-written row before expression preparation
+                # can invalidate the publication cache via document events.
+                self.preflight_frame_metadata = dict(capture._last_payload_metadata or {})
+                self.preflight_capture_completed_id = command.get('id', 0)
+                render = self.preflight_frame_metadata.get('nativeCaptureRenderEpochNs', 0)
+                published = self.preflight_frame_metadata.get('hostPublishCompleteEpochNs', 0)
+                self.preflight_frame_measurement['render_to_publish_ns'] = published - render if render and published >= render else None
+                if command.get('moving') and (post_draw or deferred) and self.preflight_capture_ok:
+                    # GUI-only comparator probe: create a real pending request for
+                    # the just-published draw, then run the normal pre-draw producer.
+                    # Never publish the extra probe as a phone/stream frame.
+                    cfg = self.runtime.session.config
+                    if capture._native_boundary.capture_rgba(cfg.width, cfg.height,
+                            flags=capture._native_capture_flags) is None:
+                        self.preflight_probe_failures += 1
+                    else:
+                        self.doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
+                        self.runtime.actions._sync_draw_views(c4d, animate=True)
+
+            if deferred:
+                c4d.documents.SetActiveDocument(self.doc)
+                actions.request_redraw(document_changed=False)
+                actions.flush_redraw(capture_due=True, defer_notification=True)
+                original_capture = self.runtime._capture_on_main_thread
+                def deferred_capture():
+                    try:
+                        read_and_record()
+                    finally:
+                        self.runtime._capture_on_main_thread = original_capture
+                self.runtime._capture_on_main_thread = deferred_capture
+                self.runtime.schedule_deferred_read()
+            else:
                 if post_draw:
                     c4d.documents.SetActiveDocument(self.doc)
                     actions.request_redraw(document_changed=False)
                     actions.flush_redraw(capture_due=True, native_draw_arm=capture.arm_capture_due_draw)
-                self.preflight_capture_ok = bool(capture.capture_tick(force=True))
-            finally:
-                if post_draw:
-                    capture.finish_capture_due_draw()
-                actions._sync_draw_views = original_draw
-                if callable(original_api):
-                    native._capture_presentation_fn = original_api
-            with native._lock:
-                after = native._read_perf_counters_locked() or {}
-            def delta(key):
-                return after.get(key, 0) - before.get(key, 0)
-            self.preflight_frame_measurement = dict(
-                runtime_draws=runtime_draws[0], native_draws=delta('post_draw_draws'),
-                read_ns=delta('post_draw_read_ns_total') if post_draw else None,
-                draw_ns=delta('post_draw_draw_ns_total') if post_draw else None,
-                hits=delta('post_draw_hits'), fallback_after_draw=delta('post_draw_fallback_after_draw'),
-                native_capture_api_ns=sum(api_times) if api_times else None,
-                capture_tick_ns=time.perf_counter_ns() - started,
-                source=native.last_capture_source)
-            self.preflight_capture_error = '' if self.preflight_capture_ok else str(capture.last_error())
-            # Keep the actual just-written row before expression preparation
-            # can invalidate the publication cache via document events.
-            self.preflight_frame_metadata = dict(capture._last_payload_metadata or {})
-            if command.get('moving') and self.preflight_capture_ok:
-                # GUI-only comparator probe: create a real pending request for
-                # the just-published draw, then run the normal pre-draw producer.
-                # Never publish the extra probe as a phone/stream frame.
-                cfg = self.runtime.session.config
-                if capture._native_boundary.capture_rgba(cfg.width, cfg.height,
-                        flags=capture._native_capture_flags) is None:
-                    self.preflight_probe_failures += 1
-                else:
-                    self.doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
-                    self.runtime.actions._sync_draw_views(c4d, animate=True)
+                read_and_record()
 
         else:
             super().execute(command)
@@ -293,6 +333,7 @@ class LatencyWorker(AcceptanceWorker):
         result['early_joystick_redraw'] = os.environ.get('OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW', '0')
         result.update(streaming=self.runtime.is_running(), live_release_event=self.live_release_event,
             preflight_motion_steps=self.preflight_motion_steps,
+            preflight_capture_completed_id=self.preflight_capture_completed_id,
             preflight_probe_failures=self.preflight_probe_failures,
             preflight_frame_measurement=self.preflight_frame_measurement,
             preflight_capture_ok=self.preflight_capture_ok, preflight_capture_error=self.preflight_capture_error,

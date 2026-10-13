@@ -1,3 +1,55 @@
+# C4D candidate 36 — deferred bare-read experiment
+
+Workstream 7, branch `c4d-fresh-frame`. Both experiments remain OFF by default.
+`OMNISCIENT_C4D_DEFERRED_READ_MS` accepts a finite number in 0..20; unset is OFF.
+It is mutually exclusive with `OMNISCIENT_C4D_POST_DRAW_PUBLISH=1` (build 35's
+single native draw). Invalid combinations fail validation in Python and native
+plugin startup. `OMNISCIENT_C4D_DEFERRED_DOUBLE_READ=1` requires deferred delta=0.
+
+The runtime completes its normal capture-due draw, arms the completed normal
+pass, and posts a **separate** main-thread SDK event. A daemon timer posts delayed
+events; delta=0 still queues an event, never calls the reader inline. No main-thread
+sleep or extra draw is used. Incoming controls/tickets remain queued during the
+gap, and ten-Hz document notifications are posted after the read. Worker capture
+and optional forced/black/stale redraws cannot bypass this experiment's event.
+
+Native first quiesces draw threads outside callback admission. It reuses build
+35's thread, readiness, suspension, VIEWDRAWING, view/request/draw/Execute and
+entered/exited generation checks. Arm and completed draw limits are delta+8 ms;
+a callback after arming rejects the candidate. A refusal increments its reason
+and deferred fallback count and reaches the unchanged old capture body without
+another draw. Publication retains the normal DRAW_PASS pose/render epoch and
+source=4 (`post_draw`); completion and publication epochs are separate telemetry.
+A successful serial still suppresses the redundant old read, with the existing
+every-tenth pending-request byte comparator.
+
+Additive native counter IDs 50..71 expose prior/post/double read counts, isolated
+GetViewportImage and conversion+resample totals/last samples, read completion,
+render and native-cache publication epochs, and render-to-publication totals/last
+samples. Failed reads are counted. Python tolerates old modules without these IDs.
+The diagnostic acquires **both ImageRefs consecutively before converting either**;
+second acquisition/conversion costs are separate, bytes are compared, and a
+mismatch rejects publication. It never changes the first image's provenance.
+
+Regression coverage extends the production-body native harness and gate table,
+with default-OFF and build-35 call sequences, separate-event sequencing, deferred
+refusal (including a read race and active draw), delta limits, mutual exclusion,
+and render-epoch/read-completion provenance. The smoke fixture uses the production
+scheduler/event and native reader. OFF has 30 prior-frame samples too. Each launch
+records `pgrep -f "scripts/acceptance/bench.py run"` and `~/.device-locks/devlock
+status`; it polls every 60 s for at most 90 min if a physical bench exists. One-minute
+load is recorded at launch and per tick; any value >8 marks the smoke loaded.
+
+Qualification rule (no default change): some delta <=14 ms must have acquisition
+p95 <= matched OFF prior-read p95+2 ms, render-to-ring-publication p50 <=20 ms,
+hits >=90%, zero Metal assertions and zero byte mismatches. Local results and
+sealed build evidence are retained under `output/performance-release-36/`.
+Physical phone qualification still needs matched control/first-response tags,
+constant >=29.9 distinct fresh fps, recording/playback, mouse orbit, ten-Hz updates,
+stalls/recovery and zero assertions/mismatches. SDK quiescence is not a GPU fence.
+
+---
+
 # C4D fresh-frame candidate 35 — one synchronous draw per capture tick
 
 Workstream 3c on `c4d-fresh-frame`, based on `c980046`. The scheduling change is

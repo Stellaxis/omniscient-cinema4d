@@ -28,6 +28,26 @@ from device_support import BUNDLE, device_call, redact, select_phone, stop_owned
 from run_phone_acceptance import Exchange, http_server, lan_ip, udp_port, write_json
 
 
+def wait_for_no_physical_bench(report):
+    """Read-only exclusion guard before every isolated C4D launch (90 min)."""
+    observations = report.setdefault('physical_bench_guard', [])
+    deadline = time.monotonic() + 90 * 60
+    while True:
+        process = subprocess.run(['pgrep', '-f', 'scripts/acceptance/bench.py run'],
+                                 capture_output=True, text=True)
+        lock = subprocess.run([str(Path.home() / '.device-locks/devlock'), 'status'],
+                              capture_output=True, text=True)
+        observations.append(dict(epoch=time.time(), pgrep_rc=process.returncode,
+            pgrep=process.stdout.strip(), devlock_rc=lock.returncode, devlock=lock.stdout.strip()))
+        if process.returncode not in (0, 1) or lock.returncode:
+            raise RuntimeError('Cannot establish physical bench exclusion: ' + str(observations[-1]))
+        if process.returncode == 1 and 'Maya/latency-bench' not in lock.stdout:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Physical bench remains active after 90 minutes: ' + str(observations[-1]))
+        time.sleep(60)
+
+
 def bench_module(root, name):
     """Import the shared analyzer/tools by read-only path, without name collisions."""
     root = Path(root).resolve() / 'scripts/acceptance'
@@ -436,18 +456,23 @@ def main(argv=None):
             OMNISCIENT_C4D_HELPER_LOG_FILE=str(output / 'helper.log'), OMNISCIENT_C4D_AUTO_OPEN_QR='0',
             OMNISCIENT_C4D_LATENCY_TELEMETRY_ENABLED='1', OMNISCIENT_C4D_DEPTH_ENABLED='0',
             OMNISCIENT_C4D_TARGET_FPS='30', PYTHONDONTWRITEBYTECODE='1')
-        if args.preflight_moving:
+        if args.preflight_only:
             # This fixed-resolution comparator fixture must not silently change
             # dimensions when a local GUI capture exceeds the adaptive budget.
             env['OMNISCIENT_C4D_AUTO_DOWNSCALE'] = '0'
             report['preflight_auto_downscale'] = False
         if args.sandbox_root:
             env['C4D_LATENCY_SOCKET_CWD'] = str(ROOT)
-        if 'OMNISCIENT_C4D_POST_DRAW_PUBLISH' in os.environ:
-            env['OMNISCIENT_C4D_POST_DRAW_PUBLISH'] = os.environ['OMNISCIENT_C4D_POST_DRAW_PUBLISH']
+        for flag in ('OMNISCIENT_C4D_POST_DRAW_PUBLISH', 'OMNISCIENT_C4D_DEFERRED_READ_MS',
+                     'OMNISCIENT_C4D_DEFERRED_DOUBLE_READ'):
+            if flag in os.environ:
+                env[flag] = os.environ[flag]
         if 'OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS' in os.environ:
             env['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS'] = os.environ['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS']
         log = (output / 'c4d.log').open('w'); handles.append(log)
+        wait_for_no_physical_bench(report)
+        report['load_average_1m_at_launch'] = os.getloadavg()[0]
+        report['loaded'] = report['load_average_1m_at_launch'] > 8
         suite.host_process = subprocess.Popen(isolated_command(args.c4d, temporary), env=env,
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT)
         suite.wait('owned_c4d_worker_started', lambda c, p: c.get('production_message_plugin_registered'),
@@ -478,19 +503,25 @@ def main(argv=None):
             # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
             deadline = time.monotonic() + 120  # retain 30 samples on a busy GUI host
-            post_draw = env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            post_draw = (env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+                         or 'OMNISCIENT_C4D_DEFERRED_READ_MS' in env)
             successes = 0
             while time.monotonic() < deadline:
+                if not post_draw:
+                    command = suite.host('preflight_draw', moving=args.preflight_moving)
+                    suite.wait('prior_frame_draw', lambda c, p: c.get('command_id', 0) >= command,
+                               require_phone=False)
                 command = suite.host('preflight_capture', moving=args.preflight_moving)
                 state, _ = suite.wait('preflight_capture_ack', lambda c, p:
-                    c.get('command_id', 0) >= command, timeout=10, require_phone=False)
+                    c.get('command_id', 0) >= command and c.get('preflight_capture_completed_id', 0) >= command,
+                    timeout=10, require_phone=False)
                 report['preflight_capture_attempts'].append({'ok': state.get('preflight_capture_ok'),
                     'error': state.get('preflight_capture_error'), 'native': state.get('native'),
                     'frame_measurement': state.get('preflight_frame_measurement')})
                 if state.get('preflight_capture_ok') and profile_applied(state, args.capture_mode):
                     successes += 1
                     samples = state.get('native', {}).get('perf_counters', {}).get('post_draw_verify_equal', 0)
-                    if successes >= (30 if post_draw else 1) and (not args.preflight_moving or samples >= 3):
+                    if successes >= 30 and (not (args.preflight_moving and post_draw) or samples >= 3):
                         report['checks'].append({'name': 'requested_capture_profile_applied', 'status': 'passed'})
                         break
             else:
@@ -498,7 +529,7 @@ def main(argv=None):
             counters = state.get('native', {}).get('perf_counters', {})
             report['preflight_native_counters'] = counters
             report['preflight_motion_steps'] = state.get('preflight_motion_steps', 0)
-            if args.preflight_moving:
+            if args.preflight_moving and post_draw:
                 report['checks'].append({'name': 'moving_camera_and_byte_compare_exercised',
                     'status': 'passed' if state.get('preflight_motion_steps', 0) >= 30
                         and counters.get('post_draw_verify_equal', 0) >= 3 else 'failed'})
@@ -523,6 +554,7 @@ def main(argv=None):
             def timing(values):
                 values = sorted(value / 1e6 for value in values)
                 return {'mean_ms': sum(values) / len(values),
+                        'p50_ms': values[max(0, math.ceil(.5 * len(values)) - 1)],
                         'p95_ms': values[max(0, math.ceil(.95 * len(values)) - 1)], 'samples': len(values)}
             api_times = [row.get('native_capture_api_ns') for row in measurements if row.get('native_capture_api_ns')]
             if api_times:
@@ -541,6 +573,19 @@ def main(argv=None):
                 # OFF's single runtime draw is the separate preflight_draw command.
                 report['per_frame_draw_counts'] = [1 + row['runtime_draws'] for row in measurements]
                 report['native_read_time'] = None
+            split = {}
+            for point in ('prior', 'post', 'double'):
+                for stage in ('get', 'conversion'):
+                    values = [row['split_read']['read_' + point + '_' + stage + '_ns_last']
+                              for row in measurements if row.get('read_counts', {}).get(point)
+                              and 'read_' + point + '_' + stage + '_ns_last' in row.get('split_read', {})]
+                    if values:
+                        split[point + '_' + stage] = timing(values)
+            report['split_read_time'] = split
+            ages = [row['render_to_publish_ns'] for row in measurements if row.get('render_to_publish_ns')]
+            report['render_to_publish_time'] = timing(ages) if ages else None
+            report['loaded'] = report['loaded'] or any(row.get('load_average_1m', 0) > 8 for row in measurements)
+            report['split_read_scope'] = 'Last call per point per tick; includes refusals, excludes subsequent unarmed comparator probes.'
             report['applied_capture_profile'] = state['capture_profile']
             report['preflight_capture_scope'] = 'Explicit GUI native capture/ring writes; no peer or phone presentation.'
         else:

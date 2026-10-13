@@ -51,8 +51,12 @@
 // Additive post-draw counters: 12 attempts, 13 hits, 14 read ns,
 // 15 capture-minus-render ns, 16 verify equal, 17 mismatch, 18 Execute skips.
 // 19 owned draws, 20 fallback after draw, 21 synchronous draw ns.
+// 22 deferred refusals (including unarmed diagnostic probes).
+// 50..71 additive read timers: prior/post/double count,get,conversion totals;
+// completion/publish/render epochs; post/prior render-to-publish totals;
+// prior/post/double last get,conversion; prior/post last render-to-publish.
 // 32..47 skip counts in PostDrawSkip order; 100..164 age histogram (100 us).
-#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 22
+#define OMNISCIENT_NATIVE_PERF_COUNTER_COUNT 23
 
 #ifdef __cplusplus
 extern "C" {
