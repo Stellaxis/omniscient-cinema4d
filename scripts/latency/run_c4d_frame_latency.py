@@ -471,7 +471,10 @@ def main(argv=None):
         if 'OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS' in os.environ:
             env['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS'] = os.environ['OMNISCIENT_HELPER_SEND_PACING_HEADROOM_MS']
         log = (output / 'c4d.log').open('w'); handles.append(log)
-        wait_for_no_physical_bench(report)
+        # The guard protects the bench from standalone smoke runs; the bench
+        # itself launches C4D through --bench-session-plan and must not wait on itself.
+        if not args.bench_session_plan:
+            wait_for_no_physical_bench(report)
         report['load_average_1m_at_launch'] = os.getloadavg()[0]
         report['loaded'] = report['load_average_1m_at_launch'] > 8
         suite.host_process = subprocess.Popen(isolated_command(args.c4d, temporary), env=env,
