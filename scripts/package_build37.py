@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import stat
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +31,9 @@ def main():
         manifest = json.loads(contents['Omniscient/runtime/manifest.json'])
         python_names = [name for name in contents if name.startswith('Omniscient/lib/') and name.endswith('.py')]
         local_python = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'Omniscient/lib').rglob('*.py')}
-        assert set(python_names) == local_python
+        assert set(python_names) <= local_python
+        added_python = sorted(local_python - set(python_names))
+        python_names = sorted(local_python)
         for name in python_names:
             contents[name] = (ROOT / name).read_bytes()
         native_sources = [p for p in (ROOT / 'native/c4d_bridge').rglob('*')
@@ -41,6 +44,8 @@ def main():
         # later native experiments. This package deliberately does not build them.
         manifest['candidate_build'] = 37
         manifest['c4d_source'] = identity
+        for name in added_python:
+            manifest['files'][name.removeprefix('Omniscient/')] = digest(contents[name])
         for name in manifest['files']:
             manifest['files'][name] = digest(contents['Omniscient/' + name])
         for artifact in manifest['artifacts'].values():
@@ -50,16 +55,22 @@ def main():
         with zipfile.ZipFile(archive, 'w') as destination:
             for info in source.infolist():
                 destination.writestr(copy.copy(info), contents[info.filename])
+            for name in added_python:
+                info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                destination.writestr(info, contents[name])
     package.audit_archive(archive)
     with zipfile.ZipFile(BASE / NAME) as source, zipfile.ZipFile(archive) as sealed:
-        assert source.namelist() == sealed.namelist()
+        assert sealed.namelist() == source.namelist() + added_python
         for name in source.namelist():
             if name not in python_names and name != 'Omniscient/runtime/manifest.json':
                 assert source.read(name) == sealed.read(name), name
         for name in python_names:
             assert sealed.read(name) == (ROOT / name).read_bytes(), name
     evidence = dict(base_evidence, candidate_build=37, archive_sha256=package.sha256(archive),
-                    c4d_source=identity, packaging_method='Python-only overlay of sealed build 35',
+                    c4d_source=identity, manifest_file_count=len(manifest['files']),
+                    packaged_python_file_count=len(python_names), packaging_method='Python-only overlay of sealed build 35',
                     base_archive_sha256=base_evidence['archive_sha256'],
                     native_and_helper_byte_identity='passed', native_build_run=False,
                     native_source_and_python_coverage='Python coverage passed; native source pin inherited from build 35',
