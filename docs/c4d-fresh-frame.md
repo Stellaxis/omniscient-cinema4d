@@ -9,7 +9,9 @@ plugin startup. `OMNISCIENT_C4D_DEFERRED_DOUBLE_READ=1` requires deferred delta=
 The runtime completes its normal capture-due draw, arms the completed normal
 pass, and posts a **separate** main-thread SDK event. A daemon timer posts delayed
 events; delta=0 still queues an event, never calls the reader inline. No main-thread
-sleep or extra draw is used. Incoming controls/tickets remain queued during the
+sleep or extra draw is used. A queued event from a cancelled tick cannot consume
+a newer tick before its draw-return-plus-delta deadline. Incoming controls/tickets
+remain queued during the
 gap, and ten-Hz document notifications are posted after the read. Worker capture
 and optional forced/black/stale redraws cannot bypass this experiment's event.
 

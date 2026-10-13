@@ -2651,6 +2651,7 @@ class StreamRuntime:
     def schedule_deferred_read(self) -> None:
         """Called after the runtime draw; a separate SDK event owns the read."""
         draw_return = time.monotonic()
+        self._deferred_read_not_before = draw_return + self._deferred_read_ms / 1000.0
         self._deferred_read_pending = True
         self.session.viewport_capture._deferred_capture_pending = True
         self.session.viewport_capture.arm_post_draw_publish()
@@ -2672,7 +2673,8 @@ class StreamRuntime:
     def on_deferred_read_event(self) -> None:
         # No action drain or DrawViews here. Native quiesces/revalidates the
         # armed normal pass, and refuses to read inside a draw callback.
-        if not self._deferred_read_pending:
+        if (not self._deferred_read_pending
+                or time.monotonic() < self._deferred_read_not_before):
             return
         try:
             self._capture_on_main_thread()

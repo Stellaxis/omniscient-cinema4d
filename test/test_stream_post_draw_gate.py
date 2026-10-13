@@ -162,9 +162,14 @@ def test_deferred_event_sequence(monkeypatch, delta):
             runtime.on_main_thread_event()
             assert sequence == ['draw', 'arm']
             if float(delta):
+                # An older queued SDK event cannot consume a newer delay early.
+                with patch('stream.runtime.time.monotonic', return_value=runtime._deferred_read_not_before - .001):
+                    runtime.on_deferred_read_event()
+                assert sequence == ['draw', 'arm']
                 timer_class.call_args.args[1]()
             assert OMNISCIENT_DEFERRED_READ_EVENT_ID in events
-            runtime.on_deferred_read_event()
+            with patch('stream.runtime.time.monotonic', return_value=runtime._deferred_read_not_before):
+                runtime.on_deferred_read_event()
             assert sequence == ['draw', 'arm', 'read', 'notification']
             assert not capture._deferred_capture_pending
             runtime.on_main_thread_event()
