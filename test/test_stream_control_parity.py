@@ -70,7 +70,17 @@ def test_coalescing_override_cannot_queue_or_replay_expired_live_fps():
 @pytest.mark.parametrize('speeds,expected_m', [([1] * 12, .2), ([1] * 6 + [2] * 6, .3)])
 def test_fps_burst_preserves_each_packet_duration_and_speed(speeds, expected_m):
     actions, cam, api = ar.ARControlCompositionTests().fixture()
+    baseline, baseline_cam, baseline_api = ar.ARControlCompositionTests().fixture()
     before = ar.Vector(cam.matrix.off)
+    distance = 0.0
+    for index, speed in enumerate(speeds):
+        with patch('stream.c4d_actions.c4d', baseline_api), patch(
+                'stream.c4d_actions.time.monotonic', return_value=100 + index / 60):
+            previous = ar.Vector(baseline_cam.matrix.off)
+            baseline.dispatch('cam_fps', {'move': [1, 0, 0], 'look': [1, 0],
+                'dt': 1 / 60, 'moveSpeed': speed, 'lookSpeed': speed, 'viewportInputMode': 'joystick'})
+            baseline.action_queue.drain()
+            distance += (baseline_cam.matrix.off - previous).GetLength() / 100
     with patch('stream.c4d_actions.c4d', api):
         for index, speed in enumerate(speeds):
             with patch('stream.c4d_actions.time.monotonic', return_value=100 + index / 60):
@@ -81,9 +91,13 @@ def test_fps_burst_preserves_each_packet_duration_and_speed(speeds, expected_m):
             actions.action_queue.drain()
     # Frozen camera_control_tick.py:657-677 selects remote dt per viewport
     # packet; fixed translation is move * move_speed * dt (751-752).
-    assert (cam.matrix.off - before).GetLength() / 100 == pytest.approx(expected_m)
+    # Movement while turning follows a curved path. Keep the constant-speed
+    # integral equality and require the burst's final pose to match that path.
+    assert distance == pytest.approx(expected_m)
+    assert (cam.matrix.off - baseline_cam.matrix.off).GetLength() < 1e-8
+    assert (cam.matrix.off - before).GetLength() > 0
     assert ar.hpb(cam.matrix).x == pytest.approx(expected_m)
-    assert actions._fps_applied_samples == 1
+    assert actions._fps_applied_samples == len(speeds)
 
 
 def test_touch_burst_integrates_remote_dt_once_with_its_blender_gain():

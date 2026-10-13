@@ -174,6 +174,7 @@ class StreamRuntime:
         self._last_recovery_success_ts = 0.0
         self._connection_retry = ConnectionRetry()
         self._pending_recovery_reason = ""
+        self._recovery_helper_status = None
         self._peer_activity_mono = 0.0
 
         self._control_generation = 0
@@ -1905,6 +1906,10 @@ class StreamRuntime:
                     self._request_session_recovery("preconnect_ready_false", immediate=True)
 
     def _reset_health_tracking(self) -> None:
+        self._recovery_helper_status = None
+        self._media_pipeline_id = None
+        self._media_totals = None
+        self._media_recovery_pipeline = None
         self._webrtc_connected_once = False
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
@@ -1973,6 +1978,7 @@ class StreamRuntime:
         if self._media_totals and any(new < old for new, old in zip(totals, self._media_totals)):
             self.diagnostics.record("warning", "runtime", "Media totals regressed within pipeline", {"pipelineId": pipeline_id})
             return
+        previous_totals = self._media_totals
         self._media_totals = totals
         if (progress.get("paused") is True or self._is_effectively_paused() or
                 not self.session.config.viewport_enabled or not status.get("webrtc_connected") or
@@ -1986,6 +1992,16 @@ class StreamRuntime:
                       for age in ages.values())
         if not stalled:
             self._producer_stall_logged = False
+            send_age = ages["lastSendAgeMs"]
+            if (totals[2] > 0 and type(send_age) in (int, float) and
+                    math.isfinite(send_age) and 0 <= send_age <= STARVATION_GRACE_MS and
+                    (previous_totals is None or totals[2] > previous_totals[2])):
+                # Transport connectivity and a local start ACK cannot prove
+                # encoder/sender recovery. A recent sent frame can.
+                self._cancel_pending_recovery("helper_media_starvation")
+                self._media_recovery_pipeline = None
+                self._connection_retry.reset()
+                self._recovery_attempt = 0
             return
         fresh_at = self.session.viewport_capture.last_fresh_publish_mono
         if fresh_at <= 0 or now - fresh_at > STARVATION_GRACE_MS / 1000.0:
@@ -2033,6 +2049,7 @@ class StreamRuntime:
             )
 
         if helper_status is not None and "webrtc_connected" in helper_status:
+            self._recovery_helper_status = dict(helper_status)
             self._track_media_progress(helper_status, now)
             if self._status_unknown_since > 0.0:
                 self.diagnostics.record("info", "runtime", "Helper status recovered")
@@ -2040,10 +2057,8 @@ class StreamRuntime:
             return
 
         self.diagnostics.increment("helper_status_unknown")
-        # Unknown status must not also run the false-transport watchdog.
-        self._webrtc_disconnected_since = self._control_disconnected_since = 0.0
-        self._control_recovery_attempts = 0
-        self._control_recovery_progress_mono = 0.0
+        # Missing telemetry starts its own watchdog, without renewing an
+        # existing disconnect episode or the helper's repair progress.
         if self._status_unknown_since <= 0.0:
             self._status_unknown_since = now
             self.diagnostics.record(
@@ -2059,12 +2074,18 @@ class StreamRuntime:
             self._request_session_recovery("helper_status_unknown_timeout")
 
     def _track_connection_state(self, helper_status: Optional[Dict[str, Any]]) -> None:
-        if helper_status is None or "webrtc_connected" not in helper_status:
-            return
         if self._recovery_in_progress or (self._recovery_thread and self._recovery_thread.is_alive()):
             return
 
         now = time.monotonic()
+        if helper_status is None or "webrtc_connected" not in helper_status:
+            # Only already-observed disconnects run through missing polls.
+            for reason in ("webrtc_disconnected_timeout", "control_channel_timeout"):
+                if self._transport_failure_due(reason, now):
+                    self._request_session_recovery(reason)
+                    break
+            return
+        self._recovery_helper_status = dict(helper_status)
         peer_age = helper_status.get("peer_last_seen_ms_ago")
         if type(peer_age) in (int, float) and math.isfinite(peer_age) and peer_age >= 0:
             self._peer_activity_mono = max(self._peer_activity_mono, now - peer_age / 1000.0)
@@ -2076,10 +2097,7 @@ class StreamRuntime:
                                                   "helper_status_unknown_timeout"):
                 # A fresh status gives negotiation back to the helper; do not
                 # execute a restart scheduled from an earlier missing status.
-                self._pending_recovery_reason = ""
-                self._next_recovery_allowed_ts = 0.0
-                self._connection_retry.failures = max(0, self._connection_retry.failures - 1)
-                self._connection_retry.waiting_reason = ""
+                self._cancel_pending_recovery(self._pending_recovery_reason)
         if pipeline_state == "connect_failed" and not webrtc_connected:
             self._request_session_recovery("helper_connect_failed")
             return
@@ -2097,11 +2115,10 @@ class StreamRuntime:
             self._webrtc_disconnected_since = 0.0
             if control_connected:
                 self._control_disconnected_since = 0.0
-                if self._pending_recovery_reason != "helper_media_starvation":
-                    self._connection_retry.reset()
-                    self._pending_recovery_reason = ""
-                    self._recovery_attempt = 0
-                    self._next_recovery_allowed_ts = 0.0
+                if self._pending_recovery_reason in ("webrtc_disconnected_timeout", "control_channel_timeout",
+                        "ready_connect_timeout", "preconnect_ready_false", "helper_connect_failed",
+                        "helper_status_unknown_timeout"):
+                    self._cancel_pending_recovery(self._pending_recovery_reason)
         elif self._webrtc_connected_once:
             if self._webrtc_disconnected_since <= 0.0:
                 self._webrtc_disconnected_since = now
@@ -2111,11 +2128,7 @@ class StreamRuntime:
                     "WebRTC disconnected; waiting grace window",
                     {"grace_s": self._webrtc_disconnect_grace_s},
                 )
-            disconnected_for = now - self._webrtc_disconnected_since
-            peer_age_s = self._peer_activity_age_s(now)
-            peer_fresh = peer_age_s is not None and peer_age_s < WEBRTC_DISCONNECT_GRACE_S
-            if (disconnected_for >= self._network_recovery_after_s or
-                    (disconnected_for >= self._webrtc_disconnect_grace_s and not peer_fresh)):
+            if self._transport_failure_due("webrtc_disconnected_timeout", now):
                 self._request_session_recovery("webrtc_disconnected_timeout")
                 return
 
@@ -2128,7 +2141,6 @@ class StreamRuntime:
                     "Control channel disconnected; waiting grace window",
                     {"grace_s": self._control_disconnect_grace_s},
                 )
-            control_for = now - self._control_disconnected_since
             attempts = helper_status.get("control_recovery_attempts")
             maximum = helper_status.get("control_recovery_max_attempts")
             valid = (type(attempts) is int and type(maximum) is int and 0 <= attempts <= maximum and maximum > 0)
@@ -2136,10 +2148,7 @@ class StreamRuntime:
                 self._control_recovery_progress_mono = now
             if valid:
                 self._control_recovery_attempts = attempts
-            progress_fresh = (valid and attempts > 0 and not helper_status.get("control_recovery_exhausted")
-                              and now - self._control_recovery_progress_mono < CONTROL_REPAIR_PROGRESS_GRACE_S)
-            if (control_for >= CONTROL_REPAIR_CEILING_S or
-                    (control_for >= CONTROL_REPAIR_PROGRESS_GRACE_S and not progress_fresh)):
+            if self._transport_failure_due("control_channel_timeout", now):
                 self._request_session_recovery("control_channel_timeout")
                 return
         else:
@@ -2195,6 +2204,49 @@ class StreamRuntime:
         self.diagnostics.record("warning", "runtime", "Published reconnect_request", {"reason": reason})
         return True
 
+    def _cancel_pending_recovery(self, reason: str) -> None:
+        if self._pending_recovery_reason != reason:
+            return
+        self._pending_recovery_reason = ""
+        self._next_recovery_allowed_ts = 0.0
+        # The canceled request never started a worker; refund that reservation
+        # without erasing failures from earlier executed attempts.
+        self._connection_retry.failures = max(0, self._connection_retry.failures - 1)
+        self._connection_retry.waiting_reason = ""
+
+    def _transport_failure_due(self, reason: str, now: float) -> bool:
+        if reason == "webrtc_disconnected_timeout":
+            if self._webrtc_disconnected_since <= 0.0:
+                return False
+            elapsed = now - self._webrtc_disconnected_since
+            peer_age = self._peer_activity_age_s(now)
+            return (elapsed >= self._network_recovery_after_s or
+                    (elapsed >= self._webrtc_disconnect_grace_s and
+                     not (peer_age is not None and peer_age < WEBRTC_DISCONNECT_GRACE_S)))
+        if self._control_disconnected_since <= 0.0:
+            return False
+        status = self._recovery_helper_status or {}
+        attempts, maximum = status.get("control_recovery_attempts"), status.get("control_recovery_max_attempts")
+        valid = (type(attempts) is int and type(maximum) is int and 0 < attempts <= maximum)
+        fresh = (valid and not status.get("control_recovery_exhausted") and
+                 now - self._control_recovery_progress_mono < CONTROL_REPAIR_PROGRESS_GRACE_S)
+        elapsed = now - self._control_disconnected_since
+        return (elapsed >= CONTROL_REPAIR_CEILING_S or
+                (elapsed >= CONTROL_REPAIR_PROGRESS_GRACE_S and not fresh))
+
+    def _recovery_failure_active(self, reason: str, now: float) -> bool:
+        if reason in ("webrtc_disconnected_timeout", "control_channel_timeout"):
+            return self._transport_failure_due(reason, now)
+        if reason == "helper_process_exit":
+            return self.helper_process.poll() is not None
+        if reason == "helper_status_unknown_timeout":
+            return self._status_unknown_since > 0.0 and now - self._status_unknown_since >= self._status_unknown_grace_s
+        status = self._recovery_helper_status
+        if status is not None and reason in ("helper_connect_failed", "ready_connect_timeout", "preconnect_ready_false"):
+            webrtc, control = self._effective_connection_flags(status, now)
+            return not (webrtc and control) and status.get("pipeline_state") != "connecting"
+        return True
+
     def _request_session_recovery(self, reason: str, immediate: bool = False) -> bool:
         with self._lock:
             if not self._desired_running:
@@ -2215,6 +2267,12 @@ class StreamRuntime:
                 self._connection_retry.record_failure(identity, now=now)
                 self._pending_recovery_reason = str(reason)
                 self._next_recovery_allowed_ts = self._connection_retry.next_attempt_mono
+            # Recheck the failure on every retry, including immediately before
+            # claiming a worker. A newer helper ICE attempt may now own a
+            # fresh repair window even while phone proof is still pending.
+            if not new_phone and not self._recovery_failure_active(self._pending_recovery_reason, now):
+                self._cancel_pending_recovery(self._pending_recovery_reason)
+                return False
             previous_wait = self._connection_retry.waiting_reason
             if not self._connection_retry.allowed(identity,
                     ready=None if self._ready_state is None else self._ready_state.ready,
@@ -2304,7 +2362,7 @@ class StreamRuntime:
             now = time.monotonic()
             if success:
                 # A local start ACK is not a successful WebRTC connection.
-                # Keep the retry budget until both transport channels connect.
+                # Keep the retry budget until recent sent frames prove health.
                 self._next_recovery_allowed_ts = 0.0
                 self._last_recovery_success_ts = now
                 self._reset_health_tracking()

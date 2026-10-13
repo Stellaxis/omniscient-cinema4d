@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from test_stream_latency_parity import runtime
+from test_stream_latency_parity import progress_status, runtime
 from stream.runtime import StreamRuntime
 
 
@@ -84,24 +84,28 @@ def test_retry_waits_for_fresh_phone_proof_and_recovers_on_new_ready_edge(runtim
     assert thread.start.call_count == 1
 
 
-def test_unknown_status_and_false_transport_clocks_do_not_overlap(runtime):
+def test_unknown_status_clock_does_not_reset_an_existing_disconnect(runtime):
     runtime._webrtc_connected_once = True
     runtime._webrtc_disconnected_since = 90
     for now in (100, 109.9):
         with patch('stream.runtime.time.monotonic', return_value=now):
             runtime._track_helper_health({})
-            runtime._track_connection_state({})
+    assert runtime._webrtc_disconnected_since == 90
     runtime._request_session_recovery.assert_not_called()
     with patch('stream.runtime.time.monotonic', return_value=110):
         runtime._track_helper_health({})
-        runtime._track_connection_state({})
     runtime._request_session_recovery.assert_called_once_with('helper_status_unknown_timeout')
+    with patch('stream.runtime.time.monotonic', return_value=110):
+        runtime._track_connection_state({})
+    runtime._request_session_recovery.assert_called_with('webrtc_disconnected_timeout')
 
 
-def test_valid_connection_and_peer_change_reset_retry_budget(runtime):
+def test_proven_media_health_and_peer_change_reset_retry_budget(runtime):
     runtime._recovery_attempt = 3
     with patch('stream.runtime.time.monotonic', return_value=100):
         runtime._track_connection_state({'webrtc_connected': True, 'control_connected': True})
+    assert runtime._recovery_attempt == 3
+    runtime._track_media_progress(progress_status(age=0), 100)
     assert runtime._recovery_attempt == 0
     retry = runtime._connection_retry
     for now in (100, 102, 106, 114):
@@ -112,6 +116,7 @@ def test_valid_connection_and_peer_change_reset_retry_budget(runtime):
 
 
 def test_signaling_phone_activity_proves_retry_without_helper_or_ready_pulse(runtime):
+    runtime.helper_process.poll.return_value = 1
     runtime.session.status.session_id = 'session'
     runtime._ready_state = SimpleNamespace(ready=True)
     runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)

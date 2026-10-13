@@ -1182,9 +1182,8 @@ class C4DActions:
                 payload_copy["__motion_deltas"] = deltas
                 payload_copy["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
             elif key == "cam_fps":
-                mapping = (payload_copy.get("viewportInputMode"), payload_copy.get("moveMode"))
                 packets = []
-                if previous and mapping == (previous.get("viewportInputMode"), previous.get("moveMode")):
+                if previous:
                     packets = [packet for packet in previous.get("__fps_packets", [])
                                if payload_copy["__live_rx_mono"] - packet["__live_rx_mono"] <= 0.25]
                 packets.append(dict(payload_copy))
@@ -1203,6 +1202,8 @@ class C4DActions:
                 if generation != self._control_generation or latest_payload is None:
                     return ActionResult(True, "Discarded old control generation")
                 if key in ("cam_motion", "cam_fps") and time.monotonic() - latest_payload["__live_rx_mono"] > 0.25:
+                    # Expire movement, never the take's timeline sampling.
+                    self._tick_camera_recording(self._active_doc(), include_playback=True)
                     return ActionResult(True, "Expired live camera control")
                 if key == "cam_motion":
                     now = time.monotonic()
@@ -1210,22 +1211,27 @@ class C4DActions:
                               if now - rx <= 0.25]
                     latest_payload["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
                 elif key == "cam_fps":
-                    latest_payload = self._integrate_fps_payload(latest_payload, now=time.monotonic())
+                    result = ActionResult(True, "Expired live camera control")
+                    for packet in self._fresh_fps_packets(latest_payload, now=time.monotonic()):
+                        result = apply_payload(packet)
+                        if not result.success:
+                            break
+                    return result
                 return apply_payload(latest_payload)
 
         self.action_queue.submit(_drain_latest)
 
-    def _integrate_fps_payload(self, payload: Dict[str, Any], *, now: float) -> Dict[str, Any]:
-        """Integrate fresh packets once, using each packet's speed and duration.
+    def _fresh_fps_packets(self, payload: Dict[str, Any], *, now: float) -> list[Dict[str, Any]]:
+        """Keep fresh per-packet transforms in order, with bounded remote dt.
 
         Frozen camera_control_tick.py:657-677 clamps *each* remote dt and
         passes it to viewport navigation; :408 multiplies fixed movement by
         speed/dt, :369-370 does the same for look. Touch pan uses its fixed
         3*dt baseline (:409-410), adaptive movement uses multiplier (:93-106).
-        Do not clamp the accumulated duration back to one packet's 100 ms.
+        Rotation changes the axes of subsequent movement (and touch/adaptive
+        gains depend on the current pose), so scalar sums are not equivalent.
         """
-        result = dict(payload)
-        move_integral, look_integral, duration = [0.0] * 3, [0.0] * 2, 0.0
+        packets = []
         for packet in payload.get("__fps_packets", [payload]):
             if now - packet["__live_rx_mono"] > 0.25:
                 continue
@@ -1233,26 +1239,8 @@ class C4DActions:
             if not math.isfinite(dt) or dt <= 0.0:
                 dt = 1.0 / 60.0
             dt = max(1.0 / 240.0, min(0.1, dt))
-            duration += dt
-            move = self._parse_vector3(packet.get("move"))
-            look = packet.get("look")
-            look = look if isinstance(look, (list, tuple)) else []
-            if packet.get("viewportInputMode") == "touch":
-                move_gain = 1.0  # Touch navigation ignores the speed slider.
-            elif packet.get("moveMode") == "adaptive":
-                move_gain = max(1e-6, self._safe_float(packet.get("moveMultiplier"), 1.0))
-            else:
-                move_gain = self._safe_float(packet.get("moveSpeed", packet.get("move_speed")), 2.0)
-            look_gain = self._safe_float(packet.get("lookSpeed", packet.get("look_speed")), 2.0)
-            for i in range(3):
-                move_integral[i] += move[i] * move_gain * dt
-            for i in range(2):
-                look_integral[i] += self._safe_float(look[i] if i < len(look) else 0.0) * look_gain * dt
-        result["dt"] = duration
-        result["move"] = [value / duration if duration else 0.0 for value in move_integral]
-        result["look"] = [value / duration if duration else 0.0 for value in look_integral]
-        result["moveSpeed"] = result["lookSpeed"] = result["moveMultiplier"] = 1.0
-        return result
+            packets.append(dict(packet, dt=dt))
+        return packets
 
     def _submit_scan_action(self, payload: Dict[str, Any]) -> None:
         payload_copy = dict(payload or {})
@@ -2986,8 +2974,8 @@ class C4DActions:
                 current_payload.get("lookSpeed", current_payload.get("look_speed", 2.0)),
                 2.0,
             )
-            # The slot already integrated bounded remote durations, like
-            # Blender viewport navigation. Apply that integral exactly once.
+            # The slot bounded each packet's remote duration, like Blender
+            # viewport navigation. Apply its transform exactly once.
             now_mono = time.monotonic()
             if self._last_cam_fps_ts > 0.0 and now_mono - self._last_cam_fps_ts > 1.0:
                 self._invalidate_orbit()
@@ -3654,16 +3642,20 @@ class C4DActions:
     def _handle_camera_record(self, payload: Dict[str, Any]) -> ActionResult:
         action = str(payload.get("action", "")).strip().lower()
         def _apply() -> ActionResult:
+            doc = self._active_doc()
             if action == "start":
                 self._timeline_recording = True
                 self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
                 self._reset_camera_record_state()
                 self._record_bake_every_frame = True
             elif action in ("stop", "pause"):
+                # Stop is a queue barrier. Flush through the current frame
+                # while recording ownership and pending pose samples exist.
+                self._tick_camera_recording(doc, include_playback=True)
+                self._log_camera_record_summary(action)
                 self._timeline_recording = False
                 self._timeline_playing = False
                 self._reset_camera_record_state()
-            doc = self._active_doc()
             if doc is not None:
                 if action == "start":
                     cam = self._prepare_record_camera(doc)
@@ -3696,7 +3688,6 @@ class C4DActions:
                     if self.record_start_finished_callback is not None:
                         self.record_start_finished_callback()
                 elif action in ("stop", "pause"):
-                    self._log_camera_record_summary(action)
                     self._restore_camera_anim_override(doc, None)
                     self._set_timeline_playback(doc, False)
                     self._sync_draw_views(c4d, animate=True)
