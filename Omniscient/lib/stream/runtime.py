@@ -1676,11 +1676,16 @@ class StreamRuntime:
 
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
+            # Anchor the cadence before either network request. Readiness owns
+            # the first slot; status gets only the remaining deadline budget.
+            deadline = time.monotonic() + (0.25 if self._webrtc_connected_once else self._poll_interval_s)
             try:
                 generation = self._control_generation
-                helper_status = self.session.poll_helper_status(timeout_s=0.2)
+                self._poll_ready_state()
+                helper_status = self.session.poll_helper_status(
+                    timeout_s=max(0.001, min(0.2, deadline - time.monotonic())))
                 if generation != self._control_generation or self._recovery_in_progress:
-                    self._poll_stop.wait(self._poll_interval_s)
+                    self._poll_stop.wait(max(0.0, deadline - time.monotonic()))
                     continue
                 self._helper_reachable = helper_status is not None
                 self._update_remote_paused_state(helper_status)
@@ -1688,7 +1693,6 @@ class StreamRuntime:
                 self._track_helper_health(helper_status)
                 self._track_connection_state(helper_status)
                 self._publish_latency_report(helper_status)
-                self._poll_ready_state()
                 if self._pending_recovery_reason:
                     self._request_session_recovery(self._pending_recovery_reason)
                 self._queue_periodic_timeline_snapshot()
@@ -1699,8 +1703,7 @@ class StreamRuntime:
                     self._post_main_thread_event()
             except Exception:
                 logger.exception("Stream poll loop error")
-            self._poll_stop.wait(min(self._poll_interval_s, 0.1)
-                                 if self._webrtc_connected_once else self._poll_interval_s)
+            self._poll_stop.wait(max(0.0, deadline - time.monotonic()))
 
     def _capture_pump_loop(self) -> None:
         try:
@@ -1841,7 +1844,7 @@ class StreamRuntime:
             self._ready_state = None
             return
 
-        ready = self.signaling.ready_state(signaling_url, session_id)
+        ready = self.signaling.ready_state(signaling_url, session_id, timeout_s=0.1 if self._webrtc_connected_once else 0.4)
         if ready is None:
             return
 
@@ -2294,20 +2297,20 @@ class StreamRuntime:
             now = time.monotonic()
             identity = (str(self.session.status.session_id or self.session.config.session_id or ""),
                         str(self._last_peer_session_instance or ""))
-            new_phone = reason in ("ios_goodbye", "ios_session_instance_changed", "ready_false_reconnect_pulse")
-            fast_recovery = reason in ("ready_false_reconnect_pulse", "control_recovery_exhausted")
-            if fast_recovery and self._pending_recovery_reason:
-                self._cancel_pending_recovery(self._pending_recovery_reason)
+            # Only the observed event may bypass policy, never its queued retry.
+            fast_recovery = (immediate and not self._pending_recovery_reason
+                             and reason in ("ready_false_reconnect_pulse", "control_recovery_exhausted"))
+            new_phone = reason in ("ios_goodbye", "ios_session_instance_changed")
             if new_phone:
                 self._connection_retry.reset()
-            elif not self._pending_recovery_reason:
+            elif not fast_recovery and not self._pending_recovery_reason:
                 self._connection_retry.record_failure(identity, now=now)
                 self._pending_recovery_reason = str(reason)
                 self._next_recovery_allowed_ts = self._connection_retry.next_attempt_mono
             # Recheck the failure on every retry, including immediately before
             # claiming a worker. A newer helper ICE attempt may now own a
             # fresh repair window even while phone proof is still pending.
-            if not new_phone and not self._recovery_failure_active(self._pending_recovery_reason, now):
+            if not fast_recovery and not new_phone and not self._recovery_failure_active(self._pending_recovery_reason, now):
                 self._cancel_pending_recovery(self._pending_recovery_reason)
                 return False
             previous_wait = self._connection_retry.waiting_reason
