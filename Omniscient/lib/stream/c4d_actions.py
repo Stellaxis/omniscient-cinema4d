@@ -1181,6 +1181,14 @@ class C4DActions:
                 deltas = deltas[-180:]
                 payload_copy["__motion_deltas"] = deltas
                 payload_copy["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
+            elif key == "cam_fps":
+                mapping = (payload_copy.get("viewportInputMode"), payload_copy.get("moveMode"))
+                packets = []
+                if previous and mapping == (previous.get("viewportInputMode"), previous.get("moveMode")):
+                    packets = [packet for packet in previous.get("__fps_packets", [])
+                               if payload_copy["__live_rx_mono"] - packet["__live_rx_mono"] <= 0.25]
+                packets.append(dict(payload_copy))
+                payload_copy["__fps_packets"] = packets[-180:]
             slots[key] = payload_copy
             if enqueued.get(key, False):
                 return
@@ -1201,9 +1209,50 @@ class C4DActions:
                     deltas = [(rx, delta) for rx, delta in latest_payload["__motion_deltas"]
                               if now - rx <= 0.25]
                     latest_payload["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
+                elif key == "cam_fps":
+                    latest_payload = self._integrate_fps_payload(latest_payload, now=time.monotonic())
                 return apply_payload(latest_payload)
 
         self.action_queue.submit(_drain_latest)
+
+    def _integrate_fps_payload(self, payload: Dict[str, Any], *, now: float) -> Dict[str, Any]:
+        """Integrate fresh packets once, using each packet's speed and duration.
+
+        Frozen camera_control_tick.py:657-677 clamps *each* remote dt and
+        passes it to viewport navigation; :408 multiplies fixed movement by
+        speed/dt, :369-370 does the same for look. Touch pan uses its fixed
+        3*dt baseline (:409-410), adaptive movement uses multiplier (:93-106).
+        Do not clamp the accumulated duration back to one packet's 100 ms.
+        """
+        result = dict(payload)
+        move_integral, look_integral, duration = [0.0] * 3, [0.0] * 2, 0.0
+        for packet in payload.get("__fps_packets", [payload]):
+            if now - packet["__live_rx_mono"] > 0.25:
+                continue
+            dt = self._safe_float(packet.get("dt"), 1.0 / 60.0)
+            if not math.isfinite(dt) or dt <= 0.0:
+                dt = 1.0 / 60.0
+            dt = max(1.0 / 240.0, min(0.1, dt))
+            duration += dt
+            move = self._parse_vector3(packet.get("move"))
+            look = packet.get("look")
+            look = look if isinstance(look, (list, tuple)) else []
+            if packet.get("viewportInputMode") == "touch":
+                move_gain = 1.0  # Touch navigation ignores the speed slider.
+            elif packet.get("moveMode") == "adaptive":
+                move_gain = max(1e-6, self._safe_float(packet.get("moveMultiplier"), 1.0))
+            else:
+                move_gain = self._safe_float(packet.get("moveSpeed", packet.get("move_speed")), 2.0)
+            look_gain = self._safe_float(packet.get("lookSpeed", packet.get("look_speed")), 2.0)
+            for i in range(3):
+                move_integral[i] += move[i] * move_gain * dt
+            for i in range(2):
+                look_integral[i] += self._safe_float(look[i] if i < len(look) else 0.0) * look_gain * dt
+        result["dt"] = duration
+        result["move"] = [value / duration if duration else 0.0 for value in move_integral]
+        result["look"] = [value / duration if duration else 0.0 for value in look_integral]
+        result["moveSpeed"] = result["lookSpeed"] = result["moveMultiplier"] = 1.0
+        return result
 
     def _submit_scan_action(self, payload: Dict[str, Any]) -> None:
         payload_copy = dict(payload or {})
@@ -2937,21 +2986,13 @@ class C4DActions:
                 current_payload.get("lookSpeed", current_payload.get("look_speed", 2.0)),
                 2.0,
             )
-            # Local dt (like Blender): use wall-clock time since last apply
-            # instead of remote per-message dt.  With coalescing, multiple
-            # messages merge into one apply, so the remote dt is too small.
+            # The slot already integrated bounded remote durations, like
+            # Blender viewport navigation. Apply that integral exactly once.
             now_mono = time.monotonic()
-            if self._last_cam_fps_ts <= 0.0:
-                dt = self._safe_float(current_payload.get("dt", 1.0 / 60.0), 1.0 / 60.0)
-            else:
-                dt = now_mono - self._last_cam_fps_ts
-                # Large gap means disconnect/reconnect (or long pause).
-                # Reset orbit state so it re-reads the current camera
-                # position — the user may have moved the camera in C4D.
-                if dt > 1.0:
-                    self._invalidate_orbit()
+            if self._last_cam_fps_ts > 0.0 and now_mono - self._last_cam_fps_ts > 1.0:
+                self._invalidate_orbit()
             self._last_cam_fps_ts = now_mono
-            dt = max(0.0, min(dt, 0.1))
+            dt = self._safe_float(current_payload.get("dt"), 0.0)
             self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
             # viewportInputMode is sticky: if the client sends it once on
             # gesture begin but omits it in subsequent delta updates, the
