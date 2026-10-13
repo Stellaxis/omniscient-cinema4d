@@ -1,0 +1,908 @@
+{
+  "rows": [
+    {
+      "mode": "off",
+      "motion": "stationary",
+      "status": "passed",
+      "exit_code": 0,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": null,
+      "fallbacks": null,
+      "refusal_reasons": {},
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": {
+        "mean_ms": 7.571490826086957,
+        "p50_ms": 6.988209,
+        "p95_ms": 9.685375,
+        "samples": 23
+      },
+      "conversion": {
+        "mean_ms": 12.415431130434783,
+        "p50_ms": 11.301333,
+        "p95_ms": 16.479709,
+        "samples": 23
+      },
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1748.8950333333335,
+        "p50_ms": 785.017,
+        "p95_ms": 7302.173,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": null,
+      "fallback_conversion": null,
+      "redraw_cancellations": 1,
+      "metal_assertions": 0,
+      "native_read_count": 23,
+      "byte_equal": null,
+      "byte_mismatch": null,
+      "execute_skips": null,
+      "loaded": true,
+      "load_at_launch": 34.33837890625,
+      "load_range": [
+        34.7392578125,
+        46.3359375
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-off-stationary/summary.json"
+    },
+    {
+      "mode": "off",
+      "motion": "moving",
+      "status": "passed",
+      "exit_code": 0,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": null,
+      "fallbacks": null,
+      "refusal_reasons": {},
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": {
+        "mean_ms": 7.259023222222222,
+        "p50_ms": 6.976208,
+        "p95_ms": 9.291167,
+        "samples": 9
+      },
+      "conversion": {
+        "mean_ms": 12.868824111111111,
+        "p50_ms": 12.897084,
+        "p95_ms": 14.512209,
+        "samples": 9
+      },
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 5039.511799999999,
+        "p50_ms": 3250.912,
+        "p95_ms": 14708.394,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": null,
+      "fallback_conversion": null,
+      "redraw_cancellations": 2,
+      "metal_assertions": 0,
+      "native_read_count": 9,
+      "byte_equal": null,
+      "byte_mismatch": null,
+      "execute_skips": null,
+      "loaded": true,
+      "load_at_launch": 89.3544921875,
+      "load_range": [
+        132.34619140625,
+        148.466796875
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-off-moving/summary.json"
+    },
+    {
+      "mode": "post35",
+      "motion": "stationary",
+      "status": "passed",
+      "exit_code": 0,
+      "frames": 30,
+      "hits": 17,
+      "hit_rate": 0.5666666666666667,
+      "fallbacks": 13,
+      "refusal_reasons": {
+        "draw_expired": 13
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": {
+        "mean_ms": 8.51534805882353,
+        "p50_ms": 8.587167,
+        "p95_ms": 10.435625,
+        "samples": 17
+      },
+      "conversion": {
+        "mean_ms": 12.737188764705882,
+        "p50_ms": 12.868291,
+        "p95_ms": 13.204125,
+        "samples": 17
+      },
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1946.9865333333332,
+        "p50_ms": 26.641,
+        "p95_ms": 9857.255,
+        "samples": 30
+      },
+      "accepted_render_to_publish": {
+        "p50_ms": 24.969,
+        "p95_ms": 28.532,
+        "samples": 17
+      },
+      "fallback_get": null,
+      "fallback_conversion": null,
+      "redraw_cancellations": 9,
+      "metal_assertions": 0,
+      "native_read_count": 17,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 126.3212890625,
+      "load_range": [
+        141.8662109375,
+        175.57958984375
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-post35-stationary/summary.json"
+    },
+    {
+      "mode": "post35",
+      "motion": "moving",
+      "status": "passed",
+      "exit_code": 0,
+      "frames": 30,
+      "hits": 16,
+      "hit_rate": 0.5333333333333333,
+      "fallbacks": 14,
+      "refusal_reasons": {
+        "draw_expired": 14
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": {
+        "mean_ms": 9.152664,
+        "p50_ms": 8.822792,
+        "p95_ms": 12.538542,
+        "samples": 16
+      },
+      "conversion": {
+        "mean_ms": 12.91835925,
+        "p50_ms": 12.71325,
+        "p95_ms": 16.973916,
+        "samples": 16
+      },
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 968.3840666666667,
+        "p50_ms": 30.112,
+        "p95_ms": 2846.012,
+        "samples": 30
+      },
+      "accepted_render_to_publish": {
+        "p50_ms": 25.293,
+        "p95_ms": 31.189,
+        "samples": 16
+      },
+      "fallback_get": null,
+      "fallback_conversion": null,
+      "redraw_cancellations": 8,
+      "metal_assertions": 0,
+      "native_read_count": 16,
+      "byte_equal": 3,
+      "byte_mismatch": 0,
+      "execute_skips": 32,
+      "loaded": true,
+      "load_at_launch": 170.39453125,
+      "load_range": [
+        130.7333984375,
+        153.18603515625
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-post35-moving/summary.json"
+    },
+    {
+      "mode": "delta0",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 7665.317633333334,
+        "p50_ms": 2176.573,
+        "p95_ms": 37563.512,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 7.622666545454546,
+        "p50_ms": 7.307792,
+        "p95_ms": 9.698083,
+        "samples": 11
+      },
+      "fallback_conversion": {
+        "mean_ms": 12.997556818181819,
+        "p50_ms": 12.720083,
+        "p95_ms": 14.116792,
+        "samples": 11
+      },
+      "redraw_cancellations": 3,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 137.1181640625,
+      "load_range": [
+        135.9677734375,
+        150.98291015625
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta0-stationary/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.685375,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta0",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 774.5436000000001,
+        "p50_ms": 641.067,
+        "p95_ms": 2461.484,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 8.9835,
+        "p50_ms": 8.9835,
+        "p95_ms": 8.9835,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 10.862833,
+        "p50_ms": 10.862833,
+        "p95_ms": 10.862833,
+        "samples": 1
+      },
+      "redraw_cancellations": 4,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 116.10498046875,
+      "load_range": [
+        84.37353515625,
+        98.119140625
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta0-moving/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.291167,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta6",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 489.6899666666667,
+        "p50_ms": 492.083,
+        "p95_ms": 790.149,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 8.8015737,
+        "p50_ms": 6.964417,
+        "p95_ms": 21.2095,
+        "samples": 30
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.170202766666668,
+        "p50_ms": 10.701291,
+        "p95_ms": 12.268333,
+        "samples": 30
+      },
+      "redraw_cancellations": 1,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 76.2509765625,
+      "load_range": [
+        61.58740234375,
+        66.86767578125
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta6-stationary/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.685375,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta6",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1057.2707,
+        "p50_ms": 848.149,
+        "p95_ms": 2193.623,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 16.400958,
+        "p50_ms": 16.400958,
+        "p95_ms": 16.400958,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.276375,
+        "p50_ms": 11.276375,
+        "p95_ms": 11.276375,
+        "samples": 1
+      },
+      "redraw_cancellations": 1,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 61.154296875,
+      "load_range": [
+        58.2080078125,
+        80.51171875
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta6-moving/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.291167,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta10",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1118.4339,
+        "p50_ms": 422.783,
+        "p95_ms": 6578.446,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 6.47504336,
+        "p50_ms": 6.442375,
+        "p95_ms": 7.486792,
+        "samples": 25
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.246196600000001,
+        "p50_ms": 10.972125,
+        "p95_ms": 12.48375,
+        "samples": 25
+      },
+      "redraw_cancellations": 4,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 110.384765625,
+      "load_range": [
+        198.07275390625,
+        228.89208984375
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta10-stationary/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.685375,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta10",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1052.0925,
+        "p50_ms": 968.266,
+        "p95_ms": 2157.528,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 8.472458,
+        "p50_ms": 8.472458,
+        "p95_ms": 8.472458,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.5605,
+        "p50_ms": 11.5605,
+        "p95_ms": 11.5605,
+        "samples": 1
+      },
+      "redraw_cancellations": 1,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 175.09912109375,
+      "load_range": [
+        121.884765625,
+        135.29736328125
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta10-moving/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.291167,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta14",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1673.2822666666666,
+        "p50_ms": 838.236,
+        "p95_ms": 5404.608,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 6.753416611111111,
+        "p50_ms": 6.51475,
+        "p95_ms": 8.64375,
+        "samples": 18
+      },
+      "fallback_conversion": {
+        "mean_ms": 10.980053166666666,
+        "p50_ms": 10.667041,
+        "p95_ms": 12.63525,
+        "samples": 18
+      },
+      "redraw_cancellations": 11,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 170.357421875,
+      "load_range": [
+        243.353515625,
+        315.07763671875
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta14-stationary/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.685375,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta14",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 687.8996000000001,
+        "p50_ms": 580.726,
+        "p95_ms": 2155.867,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 7.261292,
+        "p50_ms": 7.261292,
+        "p95_ms": 7.261292,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.204792,
+        "p50_ms": 11.204792,
+        "p95_ms": 11.204792,
+        "samples": 1
+      },
+      "redraw_cancellations": 3,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 259.00634765625,
+      "load_range": [
+        152.90673828125,
+        196.17822265625
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta14-moving/summary.json",
+      "qualification_checks": {
+        "matched_off_get_p95_ms": 9.291167,
+        "get_p95_within_plus_2_ms": false,
+        "render_to_publish_p50_at_most_20_ms": false,
+        "hits_at_least_90_percent": false,
+        "zero_assertions": true,
+        "zero_byte_mismatches": true
+      },
+      "qualifies": false
+    },
+    {
+      "mode": "delta18",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 200.7814666666667,
+        "p50_ms": 166.176,
+        "p95_ms": 341.612,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 6.384818,
+        "p50_ms": 6.149834,
+        "p95_ms": 7.439666,
+        "samples": 30
+      },
+      "fallback_conversion": {
+        "mean_ms": 10.975211033333332,
+        "p50_ms": 11.094375,
+        "p95_ms": 11.315958,
+        "samples": 30
+      },
+      "redraw_cancellations": 5,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 138.20947265625,
+      "load_range": [
+        89.52685546875,
+        102.173828125
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta18-stationary/summary.json"
+    },
+    {
+      "mode": "delta18",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 289.05576666666667,
+        "p50_ms": 258.388,
+        "p95_ms": 439.312,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 6.598625,
+        "p50_ms": 6.598625,
+        "p95_ms": 6.598625,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 10.7705,
+        "p50_ms": 10.7705,
+        "p95_ms": 10.7705,
+        "samples": 1
+      },
+      "redraw_cancellations": 1,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 77.76708984375,
+      "load_range": [
+        58.28515625,
+        64.5107421875
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-delta18-moving/summary.json"
+    },
+    {
+      "mode": "double0",
+      "motion": "stationary",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 424.9422333333333,
+        "p50_ms": 353.55,
+        "p95_ms": 789.697,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 7.6665761724137935,
+        "p50_ms": 7.05925,
+        "p95_ms": 15.991375,
+        "samples": 29
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.353639413793102,
+        "p50_ms": 11.095042,
+        "p95_ms": 12.449333,
+        "samples": 29
+      },
+      "redraw_cancellations": 3,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 51.5625,
+      "load_range": [
+        41.50390625,
+        46.8583984375
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-double0-stationary/summary.json"
+    },
+    {
+      "mode": "double0",
+      "motion": "moving",
+      "status": "failed",
+      "exit_code": 1,
+      "frames": 30,
+      "hits": 0,
+      "hit_rate": 0.0,
+      "fallbacks": 30,
+      "refusal_reasons": {
+        "arm_expired": 30
+      },
+      "reason_scope": "Per-frame native attempts; unarmed includes build35 refusal retries. Extra comparator probes excluded.",
+      "get": null,
+      "conversion": null,
+      "double_get": null,
+      "double_conversion": null,
+      "render_to_publish": {
+        "mean_ms": 1077.5750666666668,
+        "p50_ms": 797.812,
+        "p95_ms": 2432.077,
+        "samples": 30
+      },
+      "accepted_render_to_publish": null,
+      "fallback_get": {
+        "mean_ms": 7.623333,
+        "p50_ms": 7.623333,
+        "p95_ms": 7.623333,
+        "samples": 1
+      },
+      "fallback_conversion": {
+        "mean_ms": 11.163042,
+        "p50_ms": 11.163042,
+        "p95_ms": 11.163042,
+        "samples": 1
+      },
+      "redraw_cancellations": 5,
+      "metal_assertions": 0,
+      "native_read_count": 0,
+      "byte_equal": 0,
+      "byte_mismatch": 0,
+      "execute_skips": 0,
+      "loaded": true,
+      "load_at_launch": 42.48193359375,
+      "load_range": [
+        44.345703125,
+        120.37939453125
+      ],
+      "cleanup_errors": [],
+      "summary": "output/performance-release-36/final-double0-moving/summary.json"
+    }
+  ],
+  "qualified_modes": [],
+  "complete_sweep": true,
+  "decision": "D1 does not qualify for a physical phone test",
+  "defaults": "unchanged; both experiments OFF",
+  "caveats": [
+    "Explicit GUI commands, not a 30 fps video-clock or phone presentation test.",
+    "Loaded when any recorded one-minute load >8; unmatched time/load is a confounder.",
+    "Last call per native read point per tick; subsequent comparator probes are excluded from latency samples.",
+    "Byte equal/mismatch counters include back-to-back comparisons in double0.",
+    "Stationary runs may have zero sampled comparisons; zero mismatches alone is not pixel-equivalence evidence.",
+    "SDK draw-thread quiescence and generation detection do not provide a GPU fence."
+  ]
+}
