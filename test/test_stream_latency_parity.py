@@ -134,7 +134,7 @@ def test_recording_live_and_focal_backlogs_are_bounded_latest_slots():
     assert actions.action_queue.size() == 3
     assert actions._coalesced_payloads['cam_fps']['move'][0] == 1000
     assert actions._coalesced_payloads['focal_length']['mm'] == 1000
-    assert actions._coalesced_payloads['cam_motion']['deltaTranslation'] == [1000, 0, 0]
+    assert actions._coalesced_payloads['cam_motion']['deltaTranslation'] == [180, 0, 0]
 
 
 def test_ar_origin_and_release_watermarks_reject_delayed_mirrors():

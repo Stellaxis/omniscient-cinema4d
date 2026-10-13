@@ -143,9 +143,6 @@ class C4DActions:
         self._coalesced_lock = threading.Lock()
         self._coalesced_payloads: Dict[str, Dict[str, Any]] = {}
         self._coalesced_enqueued: Dict[str, bool] = {}
-        self._coalesce_camera_controls = str(
-            os.environ.get("OMNISCIENT_C4D_COALESCE_CAMERA_CONTROLS", "1")
-        ).strip().lower() in ("1", "true", "yes", "on")
         # Repeated EventAdd calls during high-frequency camera control can trigger
         # recursive redraw pressure in C4D's AppKit draw cycle, so keep a strict
         # throttle. Redraw forcing is enabled by default to keep viewport streaming
@@ -1169,16 +1166,21 @@ class C4DActions:
         with self._coalesced_lock:
             slots, enqueued = self._coalesced_payloads, self._coalesced_enqueued
             previous = slots.get(key)
-            if (key == "cam_motion" and previous and previous.get("originId") == payload_copy.get("originId")
-                    and payload_copy["__live_rx_mono"] - previous["__live_rx_mono"] <= 0.25):
-                if not isinstance(payload_copy.get("initialViewMatrix"), dict):
-                    payload_copy["initialViewMatrix"] = previous.get("initialViewMatrix")
-                before, after = previous.get("deltaTranslation"), payload_copy.get("deltaTranslation")
-                before = before if isinstance(before, (list, tuple)) else []
-                after = after if isinstance(after, (list, tuple)) else []
-                payload_copy["deltaTranslation"] = [
-                    self._safe_float(before[i] if i < len(before) else 0) +
-                    self._safe_float(after[i] if i < len(after) else 0) for i in range(3)]
+            if key == "cam_motion":
+                # Frozen Blender bounds AR ingress to 180 packets and expires
+                # live input at 250 ms. Refreshing the latest receipt must not
+                # refresh the age of every earlier legacy translation delta.
+                now = payload_copy["__live_rx_mono"]
+                deltas = []
+                if previous and previous.get("originId") == payload_copy.get("originId"):
+                    deltas = [(rx, delta) for rx, delta in previous.get("__motion_deltas", [])
+                              if now - rx <= 0.25]
+                    if deltas and not isinstance(payload_copy.get("initialViewMatrix"), dict):
+                        payload_copy["initialViewMatrix"] = previous.get("initialViewMatrix")
+                deltas.append((now, self._parse_vector3(payload_copy.get("deltaTranslation"))))
+                deltas = deltas[-180:]
+                payload_copy["__motion_deltas"] = deltas
+                payload_copy["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
             slots[key] = payload_copy
             if enqueued.get(key, False):
                 return
@@ -1194,6 +1196,11 @@ class C4DActions:
                     return ActionResult(True, "Discarded old control generation")
                 if key in ("cam_motion", "cam_fps") and time.monotonic() - latest_payload["__live_rx_mono"] > 0.25:
                     return ActionResult(True, "Expired live camera control")
+                if key == "cam_motion":
+                    now = time.monotonic()
+                    deltas = [(rx, delta) for rx, delta in latest_payload["__motion_deltas"]
+                              if now - rx <= 0.25]
+                    latest_payload["deltaTranslation"] = [sum(delta[i] for _, delta in deltas) for i in range(3)]
                 return apply_payload(latest_payload)
 
         self.action_queue.submit(_drain_latest)
@@ -3294,10 +3301,7 @@ class C4DActions:
             payload["moveMultiplier"] = self._last_move_multiplier
 
         payload["__live_rx_mono"] = time.monotonic()
-        if self._coalesce_camera_controls or (self._timeline_recording and self._timeline_playing):
-            self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
-        else:
-            self.action_queue.submit(lambda: _apply_from_payload(dict(payload or {})))
+        self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
         return ActionResult(True, "Queued cam_fps")
 
     @staticmethod
