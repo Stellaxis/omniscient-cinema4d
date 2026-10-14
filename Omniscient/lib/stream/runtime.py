@@ -1407,6 +1407,8 @@ class StreamRuntime:
                 )
                 return False
 
+            # All workers share this stop event; reset it before the first starts.
+            self._poll_stop.clear()
             try:
                 self._start_udp_listener_locked()
             except OSError as exc:
