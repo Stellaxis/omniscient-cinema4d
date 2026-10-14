@@ -22,6 +22,10 @@ from types import ModuleType
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FROZEN_HELPER_SHA = '46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3'
+# Build 39+ ship the same frozen helper re-signed with the stable Apple Development identity (firewall):
+# identical __TEXT/__DATA/__LINKEDIT bytes, only the code signature differs. Evidence:
+# omniscient-maya/output/helper-rc-03s4/shipped-helper-resign-evidence.md
+FROZEN_HELPER_SHAS = {FROZEN_HELPER_SHA, '21bb9fa38c1a8e62827fbab9ffbe96890f353c4d9aaa8fa8a790c899275129c5'}
 sys.path.insert(0, str(ROOT / 'scripts/acceptance'))
 from archive_support import extract_package
 from device_support import BUNDLE, device_call, redact, select_phone, stop_owned, validate_app
@@ -430,7 +434,7 @@ def main(argv=None):
         plugin, manifest = extract_package(saved_package, temporary / 'prefs/plugins')
         report.update(package_sha256=hashlib.sha256(saved_package.read_bytes()).hexdigest(), package_manifest=manifest)
         report['helper_sha256'] = manifest['artifacts']['helper']['sha256']
-        if report['helper_sha256'] != FROZEN_HELPER_SHA:
+        if report['helper_sha256'] not in FROZEN_HELPER_SHAS:
             raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
         worker_dir = temporary / 'worker/OmniscientLatency'
         worker_dir.mkdir(parents=True)
