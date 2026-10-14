@@ -1,0 +1,238 @@
+WS33 — C4D build 40: bounded controls and idempotent barriers
+2026-10-14; branch c4d-control-queue; base abc1f34134c36c43b66636d589beda8ba2727103
+
+Delivered source/package commit:
+f8448b2c851dde42e81455b52ee34468edcf4f39
+Bound C4D controls and preserve idempotent barriers through helper recovery.
+A subsequent documentation-only commit records this report.
+
+All edits/commits were made in:
+/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-control-queue
+Only the explicitly authorized performance-release-40 output directory was
+written in the live C4D checkout. No C4D launch, installation, preferences,
+scene, native build, push, or other-user-process interruption occurred.
+Reference source and historical evidence remained read-only.
+
+Why the storm did not apply
+
+Evidence session:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/output/helper-rc-04b/isolated/session-e7c-any-1/session-002
+Evidence bench:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/output/acceptance/latency-bench-24/session-e7c-any-1/002-c4d-overflow-observe-attempt1
+Retained extraction: output/ws33/historical-evidence.json.
+
+The newer dispatched JSONL establishes host receipt and queue admission,
+unlike the older b5c run discussed in ws32-c4d-control-observe.md. The fault
+report joins event/type/send epoch: 356 retained send events, 343 received
+and accepted, two applied (the later re-arm release/FPS), no failed application
+or explicit dispatch rejection. Retained sends are a sampled subset of fillers.
+
+The worker sleeps on the SDK main thread from monotonic 310086.919705583
+through 310096.920743166. The production queue drains on SpecialEventAdd's
+main-thread handler (runtime.py:2930), not the worker's observation timer.
+During this deliberate stall the SDK cannot drain scene mutations. Playback
+fillers each enqueue a callback; the unbounded queue peaked at 1,286.
+
+Mode/record/release events 2685-2689 and 2691 were admitted during the stall,
+including mirrored retries. The recenter (2684, origin 7001, sequence 1) was
+consumed as "Ignored duplicate/stale cam_motion": build39 compared sequence 1
+with the previous origin's 1504 without resetting the origin's sequence space.
+This is a separate confirmed non-application bug, hidden by dispatch success.
+
+helper.log:274 records a stop at 03:44:32.916104 UTC, before stall end at
+approximately 03:44:34.421 UTC. It records a replacement start at
+03:44:34.103938. Storm dispatches have runtime generation 1; the later probe
+2706/2705 has generation 2 and applied at monotonic 310098.332/310098.362.
+Build39's runtime recovery calls _invalidate_live_controls before helper stop,
+which unconditionally clears the queue. Thus the pending storm was flushed
+before the main thread could resume. This is the supported loss mechanism;
+it is not a missing timeline/mode/record hook or persistent timer-only drain
+starvation after stall end. The exact first recovery trigger is not retained
+in runtime diagnostics; the final ios_goodbye reason belongs to later cleanup
+and is not evidence of that trigger. No physical reproduction was attempted.
+
+Implementation and changed files (lines at source commit)
+
+Omniscient/lib/stream/c4d_actions.py:51
+  256-entry FIFO; camera input cannot consume the last 32 command slots.
+  queue_bound, queue_peak and queue_rejections exposed, plus _queue.maxsize
+  for the existing bench observer. Overflow removes only a noop or an older
+  state with a later same-kind state, including the incoming state. Prefer
+  redundant playback/noop traffic, then superseded mode/record states. There
+  is no arbitrary-oldest fallback; retained order never changes. Reentrant
+  drains cannot execute a later callback inside an earlier SDK action.
+  Discard callbacks release pending event identities and coalescing flags.
+
+c4d_actions.py:413, :466, :474
+  Dedupe discrete timeline/mode/record/recenter by canonical kind, positive
+  uint64 event ID, immutable sender send epoch, scoped to the phone session.
+  Receive timestamp and helper generation do not form retry identity.
+  Admission is tied to actual queue submission; shed, cleared or rejected
+  work is retryable. Continuous FPS and ordinary motion bypass the ledger.
+  Send epoch also scopes live-release fencing so fresh reused counters can
+  proceed while delayed pre-release FPS/motion remains fenced.
+
+c4d_actions.py:1284, :1584, :2570, :2622, :3528, :3663, :3809
+  Each stamped seek/recenter has its own slot. Recenter seals preceding and
+  subsequent motion slots, survives the live-motion 250ms expiry, and retains
+  generation invalidation for a full disconnect/new sender. Motion sequences
+  are compared only within the same origin; rejected admission restores the
+  old sequence/origin watermark. Later motion cannot update an earlier slot.
+  Playback/mode/record submissions carry supersession metadata. Periodic
+  snapshots are expendable notifications; recording ticks retain their
+  sampling identity and clear their pending flag on rejection/discard.
+
+Omniscient/lib/stream/control_trace.py:8
+  Candidate42-style O(1) ledger: pending events pinned until drain/discard,
+  last 1,024 completed events in an OrderedDict. Sparse numeric IDs do not
+  grow storage. Pending memory is bounded by the 256-entry queue.
+
+Omniscient/lib/stream/runtime.py:461, :713, :2015, :2445, :2930
+  Phone session callback scopes replay memory independently of helper lifetime.
+  Accepted timeline/record/recenter controls post a main-thread event directly;
+  existing mode/early-joystick wakes remain. Backlog event reposts remain active.
+  Same-phone helper recovery drops continuous input and auxiliary work while
+  preserving queued discrete barriers and their pending identities in order.
+  Explicit stop/new-phone recovery still clears old work. If all 256 retained
+  entries are independent, local recovery camera release waits for a free slot
+  without exceeding the bound or losing an authoritative barrier.
+
+scripts/package_build40.py:1, :45, :93
+  Build39's Python-only builder, updated for candidate40 and its output path.
+  Uses sealed build35 native bytes; required sign_helper.py runs before hashes.
+scripts/ws33_wait_and_run.py:1
+  Shared-bench process guard followed by nice -n 15.
+test/test_stream_control_queue.py:47, :85, :112, :128, :145, :157, :170, :194, :202, :219
+  Production control_script/control_gate with 1,100 fillers plus 300 later
+  fillers, seven barriers exactly once/in order after a simulated ten-second
+  stall and optional queue-preserving recovery; triple release across real
+  runtime helper recovery (pending/drained); mixed play/pause; mode/record
+  shedding and rejected retry; sparse bounded IDs; fresh reused-ID motion/FPS
+  with no ledger calls; motion/barrier FIFO; reentrant drain; direct wake;
+  fresh discrete epoch; stale recenter generation; all-independent recovery.
+  Tests use C4D SDK fixtures; the storm isolates AR matrix effects but uses
+  production admission/coalescing/queue and timeline/mode/record handlers.
+docs/ws33-c4d-build40-report.txt:1
+  Delivery report.
+
+Validation (all from the authorized worktree)
+
+Every test, package and independent package-verification command used:
+  PYTHONDONTWRITEBYTECODE=1 [PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 for tests]
+  python3 -B scripts/ws33_wait_and_run.py <command>
+The guard checks exactly the equivalent of:
+  ps -axo command | grep -E '^caffeinate -ims python scripts/acceptance/bench.py'
+It waits at 60-second intervals while matching, then execs nice -n 15.
+Every guard was clear immediately; no other process was stopped.
+
+Final focused command:
+  PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B scripts/ws33_wait_and_run.py python3 -B -m pytest -p no:cacheprovider test/test_stream_control_queue.py test/test_stream_latency_parity.py test/test_stream_control_parity.py test/test_stream_relisten.py test/test_stream_candidate31.py test/test_stream_m5.py -q
+  170 passed in 0.62s; output/ws33/focused-tests-final.log.
+
+Final full command:
+  PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B scripts/ws33_wait_and_run.py python3 -B -m pytest -p no:cacheprovider test -q
+  433 passed, 1 skipped, 7 failed in 50.64s; exit 1.
+  output/ws33/full-tests-release.log.
+  All seven failures reproduce against exported build39 abc1f34:
+  PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B scripts/ws33_wait_and_run.py python3 -B -m pytest -p no:cacheprovider output/ws33/build39-baseline/test/test_c4d_frame_latency_runner.py output/ws33/build39-baseline/test/test_stream_m1.py output/ws33/build39-baseline/test/test_stream_m3.py output/ws33/build39-baseline/test/test_stream_recovery_parity.py output/ws33/build39-baseline/test/test_stream_review_regressions.py -q
+  90 passed, same 7 failed in 45.85s; output/ws33/build39-baseline-tests.log.
+  Baseline failure identities:
+  - test_c4d_frame_latency_runner.py: shared_analyzer_creates_phone_trace_and_summary_by_read_only_path;
+    receiver16_shared_exchange_rejects_foreign_probe_without_device_copy.
+    Both cannot import shared benchmark modules from their synthetic package.
+  - test_stream_m1.py: reset_health_tracking_starts_a_new_webrtc_connection_episode.
+    Its helper-control fixture lacks build39's stream_generation.
+  - test_stream_m3.py: poll_ready_state_preconnect_ready_false_recovers_after_grace;
+    poll_ready_state_triggers_recovery_on_session_instance_change.
+    Their ready_state lambda fixtures lack build39's timeout_s keyword.
+  - test_stream_recovery_parity.py: local_start_ack_does_not_reset_three_retry_budget.
+  - test_stream_review_regressions.py: connected_channels_with_broken_media_cannot_renew_retry_budget.
+    Both use retry/readiness expectations predating build39's relisten guard.
+  These inherited failures were not changed as part of this narrow deliverable.
+
+Intermediate logs remain in output/ws33: focused-tests.log (initial syntax
+collection error corrected before execution), focused-tests-2.log (68 passed,
+one test corrected to respect reserved camera slots), focused-tests-passing.log
+(84 passed), full-tests.log (423 passed, 15 failures; redundant event posting
+and clear fixture incompatibility corrected), full-tests-final.log (433 passed,
+same seven inherited failures, 1 skipped). No failures or logs were hidden.
+
+Packaging / independent checks:
+  PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/ws33_wait_and_run.py python3 -B scripts/package_build40.py
+  Exit 0; output/ws33/package-build40.log.
+  Required signer executed by the nice builder:
+  python3 -I /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/scripts/acceptance/sign_helper.py <staged helper>
+  Exit 0, Apple Development; identifier com.omniscient.helper.
+  PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/ws33_wait_and_run.py python3 -B output/ws33/verify-build40.py
+  Exit 0; output/ws33/package-verification.log. Independently verified archive
+  audit, every manifest/SHA256SUMS pin, clean source commit, all 30 Python
+  modules and entrypoint against worktree, exact build35 bridge, normalized
+  helper compiled payload, codesign --verify --strict and Development identity.
+  Helper was extracted for verification only, never executed.
+  git diff --check passed.
+
+Package
+
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-40/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+Archive SHA-256:
+f48d472a03c3e55c5267d8387e6d6f2d06350bdb9150999faa3d01d058e461e8
+Native bridge SHA-256:
+1063ea7d7fa64beae0dec84c5c0c7df1cdcb0cdeeee4a672289e35d7cbb09810
+Signed helper SHA-256:
+673d962a065cef0eb1a97836ee6f54cdae9dd00b18b9dabe4591c10e209ae9d7
+Helper CDHash: af5a20274af8327eb1b8faf356e45d96e85bce1c
+Original build35 helper SHA-256:
+46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3
+Normalized compiled helper payload SHA-256:
+fecfd49da6f2844ed1e1f4ed20886a84179e4bc27675cff5e7c1000d026d3060
+
+Package source pin is the clean implementation commit f8448b2c851dde42e81455b52ee34468edcf4f39.
+The bridge and all other non-Python native members retain build35 bytes and
+provenance. Re-signing changes helper signature metadata, not compiled payload.
+The builder retains build35's native source pin; newer native experiments in
+this branch were not built. The packaged helper is build35/frozen Blender
+3.0.28's compiled helper, as in build39; RC4b was the observed phone-run helper.
+
+OMNISCIENT_C4D_POST_DRAW_PUBLISH default remains OFF (unset or anything except
+exact string "1"). Python native_boundary.py:19 and native PluginStart both
+require "1". Neither native code nor the environment default was changed.
+
+Records beside archive: SHA256SUMS, build-evidence.json, archive-named manifest
+JSON, helper-signing.log, package-build40.py, package-build40.log,
+package-verification.log, focused-tests-final.log, full-tests-release.log,
+build39-baseline-tests.log, historical-evidence.json and build-record.txt.
+
+Cleanup used mv only. Signing scratch:
+~/.Trash/ws33-build40-9dh7bw3p
+Baseline export:
+~/.Trash/ws33-c4d-build39-baseline-20261014
+Independent verification scratch destination is recorded in package-verification.log.
+Logs and the verification script remain in output/ws33; no scratch baseline or
+extracted binary remains in the worktree. No installed plugin was touched.
+
+Risks and physical verification
+
+- No physical C4D/phone run was performed. Re-run overflow-barrier-order and
+  release-loss using build40 in an owned isolated install. Require the seven
+  barriers exactly once/in order, viewport then camera, record start then stop,
+  recording off, final quiet release, bounded peak <=256, positive shedding,
+  actual host receipt/dispatch/application rows and no delayed old motion.
+- Verify after main-thread stall and same-phone helper restart, including pending
+  and drained release retries. Pending discrete commands now survive same-phone
+  recovery intentionally; explicit stop or a changed phone session drops them.
+  Verify record setup and AR recenter with the real SDK after helper restart.
+- Queue capacity is strict. If 256 independent latest/irreplaceable commands
+  occupy it, the next independent barrier is rejected and not remembered,
+  allowing retry. Camera input can reject at 224 entries. Internal local recovery
+  release is deferred until a slot opens. Shed states/noops are not effects.
+- Replay retention expires after 1,024 later completed discrete events. Older
+  retries may execute again; pending events do not expire. Immutable retries
+  must retain ID and send epoch. Barriers without IDs remain repeatable;
+  legacy ID-only barriers use kind/ID within the phone session/window.
+- AR recenter sequence/origin and release epoch fixes retain ordinary motion
+  ordering. Verify fresh reused-ID FPS/motion and lower phone counters with new
+  send epochs, mirrored old motion, and recenter across new-phone/disconnect.
+- The historical recovery loss mechanism is supported by receipt/admission,
+  helper lifecycle and generation evidence; the exact recovery trigger cannot
+  be recovered from retained diagnostics. No claim of a new phone latency or
+  frame-rate measurement is made.
