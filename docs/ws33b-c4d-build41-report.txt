@@ -1,0 +1,247 @@
+WS33b — C4D build 41: review fixes and post-draw publication default ON
+2026-10-14; worktree c4d-control-queue; base 17d6515 (build 40).
+
+Implementation/package-builder commit:
+3910c0a38ff5147883aafebd6626e65f79642985
+Fix C4D barrier session fencing and retries; enable post-draw by default.
+A subsequent documentation-only commit records this report.
+
+All source edits and commits were made in:
+/Users/raphael/Documents/GitHub/Omniscient/worktrees/c4d-control-queue
+Only the explicitly authorized performance-release-41 directory was written in
+the live C4D checkout. No C4D/Maya launch, installation, installed plugins,
+preferences, scene, push, or interruption of another user's processes occurred.
+Maya and the shared SDK remained read-only; SDK generation used a private copy.
+
+Per finding
+
+1. Goodbye fully invalidates pending barriers.
+   Omniscient/lib/stream/runtime.py:755 immediately invalidates on accepted
+   goodbye, including when a recovery request cannot start another worker.
+   runtime.py:2451 never preserves for ios_goodbye or new-phone recovery;
+   transport recovery requires an already observed nonempty phone identity.
+   c4d_actions.py:1608 resets generation and replay memory on full invalidation.
+   Focused regression: test/test_stream_build41.py:31, pending camera_record
+   start followed by real goodbye handling and recovery never starts recording.
+
+2. Execution-time phone-session fence and readiness invalidation during recovery.
+   Omniscient/lib/stream/c4d_actions.py:427 captures (phone identity, action
+   generation) at discrete admission, including ID-less barriers. :477 validates
+   immediately before callback execution under the dispatch lock. A stale
+   callback releases its pending identity/coalescing state without scene writes.
+   Same-phone recovery keeps the action generation; full invalidation changes it.
+   runtime.py:1871 invalidates whenever ready=True establishes a different phone
+   identity, independent of helper phase, desired-running or recovery state.
+   The existing active-phase check only determines whether to request a restart.
+   Focused regression: test/test_stream_build41.py:46, replacement ready while
+   IDLE/recovering invalidates timeline, mode and record work; a callback already
+   dequeued and ID-less work also fail the execution fence.
+
+3. Camera selection and shading no longer supersede each other.
+   Omniscient/lib/stream/c4d_actions.py:3757 uses viewport_camera for camera and
+   viewport_shading for wireframe/lines. Viewport resets both camera selection and
+   shading; it is conservatively irreplaceable instead of using an incomplete
+   single-dimension key. Existing queue order/bound/shedding behavior is retained.
+   Focused regression: test/test_stream_build41.py:78, full queue plus latest
+   shading sheds old shading while retaining/applying camera selection.
+
+4. Failed barriers are retryable; partial effects are explicit.
+   Omniscient/lib/stream/c4d_actions.py:494 completes identities only on success.
+   Definite ActionResult(False) and exceptions before mutation release admission.
+   Mutation checkpoints in timeline, recenter, mode and recording callbacks
+   identify uncertain partial effects. Those failures are logged and quarantined
+   separately by control_trace.py:27, never claimed as completed. The separate
+   OrderedDict is bounded to 1,024 entries and survives same-phone recovery.
+   viewport_mode viewport now reports a failed SetSceneCamera instead of silently
+   continuing and reporting success (c4d_actions.py:3731).
+   Focused regression: test/test_stream_build41.py:90, failed SDK mode switch and
+   pre-mutation exception both allow identical-event retry; successful retry runs
+   once; post-switch exception is tracked as partial, suppressing destructive retry.
+
+5. Post-draw publication defaults ON; explicit 0 disables.
+   Omniscient/lib/stream/native_boundary.py:19 and native startup at
+   native/c4d_bridge/src/omniscient_c4d_bridge.cpp:2033 agree on unset/1 ON, 0 OFF.
+   Scripts/latency worker and runner use the same default. Existing tests that
+   exercise OFF now explicitly select it; default capture expectation includes
+   the native arm handoff. docs/c4d-fresh-frame.md:3 and :658 document build41.
+   Deferred-read experiments remain opt-in and require explicit post-draw=0.
+   Historical build40 reports remain historical records of that build's default.
+   Focused regression: test/test_stream_build41.py:120 checks Python runtime and
+   boundary defaults and compiles/runs the native startup expression for unset,
+   1 and 0. Independent packaging verification additionally compiles the actual
+   build35-plus-default startup expression used for the packaged native module.
+
+Other changed files
+   scripts/package_build41.py:1 provides the build40-style sealed overlay,
+   native default-only rebuild and required helper signing.
+   scripts/ws33_wait_and_run.py:7 adds the requested 180-minute guard limit.
+   test/test_stream_control_trace.py, test/test_stream_post_draw_gate.py,
+   test/test_stream_protocol.py, test/test_c4d_frame_latency_runner.py contain
+   only updates to expectations/configuration affected by the approved default.
+   There are exactly five new focused tests, one per numbered requirement.
+
+Validation
+
+All tests and every native-build/package/independent-verification command used
+PYTHONDONTWRITEBYTECODE=1 and:
+  python3 -B scripts/ws33_wait_and_run.py <command>
+The guard checks the exact prefix matched by:
+  ps -axo command | grep -E '^caffeinate -ims python scripts/acceptance/bench.py'
+It polls every 60 seconds, refuses after 180 minutes, and execs nice -n 15.
+All guards were clear immediately; no other process was stopped.
+Tests also used PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 and -p no:cacheprovider.
+
+Final focused command (with the guard/env above):
+  python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws33b/pytest-focused-final2 test/test_stream_build41.py test/test_stream_control_queue.py test/test_stream_post_draw_gate.py test/test_stream_control_trace.py test/test_stream_protocol.py test/test_stream_latency_parity.py test/test_stream_control_parity.py test/test_stream_relisten.py test/test_stream_candidate31.py test/test_stream_m5.py test/test_c4d_frame_latency_runner.py::test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path -q
+  275 passed, 1 skipped in 3.12s; exit 0.
+  output/ws33b/focused-tests-final2.log.
+
+Final full command (with the guard/env above):
+  python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws33b/pytest-full-final test -q
+  438 passed, 1 skipped, 7 failed in 50.05s; exit 1.
+  output/ws33b/full-tests-final.log.
+  Build40 reported 433 passes; the five new regressions account for 438.
+
+The failure identities exactly match the retained build39 baseline log, compared
+programmatically in output/ws33b/baseline-comparison.json; no new failures:
+- test_c4d_frame_latency_runner.py::test_shared_analyzer_creates_phone_trace_and_summary_by_read_only_path
+- test_c4d_frame_latency_runner.py::test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy
+- test_stream_m1.py::RuntimeReceiverMitigationTests::test_reset_health_tracking_starts_a_new_webrtc_connection_episode
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_preconnect_ready_false_recovers_after_grace
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_triggers_recovery_on_session_instance_change
+- test_stream_recovery_parity.py::test_local_start_ack_does_not_reset_three_retry_budget
+- test_stream_review_regressions.py::test_connected_channels_with_broken_media_cannot_renew_retry_budget
+Retained baseline: output/ws33/build39-baseline-tests.log (90 passed, same 7
+failed), recorded in docs/ws33-c4d-build40-report.txt. It was not rerun here.
+The two synthetic benchmark imports, one missing stream_generation fixture,
+two missing timeout_s fixtures and two old relisten-budget expectations remain.
+
+Earlier logs remain visible in output/ws33b: first focused 204 passed; first
+full 435 passed/10 failed (three old-default assumptions); intermediate focused
+273 passed/1 failed (an over-specified test callback expectation corrected);
+focused-release 274 passed/1 skipped; intermediate full-release 437 passed/8
+failed (one benchmark-worker OFF assumption corrected). These were test/default
+expectation updates, and all are included in the final focused/full run.
+Git diff --check passed; package-builder and test-file syntax checks passed.
+
+Read-only Maya candidate42 parity
+
+Root: /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya
+Observed HEAD: 9416df81fa2dd10fb92eae91d580afc3f0330604
+Method: static read-only inspection of omniscient_maya/stream; no host launch,
+Maya edits or Maya test execution. Inspected file hashes: output/ws33b/maya-parity.json.
+The file:line references below are relative to omniscient_maya/stream/.
+
+1. Affected. runtime_control.py:191/216 handles goodbye with
+   session_manager.mark_remote_disconnect; session_manager.py:514 increments
+   control_generation but does not clear pending actions. maya_actions.py:293
+   executes direct timeline/mode/record callbacks without generation validation.
+   runtime_control_drain.py:42 has no disconnected-phase queue fence. The only
+   action_queue.clear is maya_actions.py:1090 in reset_session, called for explicit
+   runtime.stop_stream (runtime.py:1525), not this goodbye path. A queued record
+   start can therefore execute after goodbye once the main thread drains.
+
+2. Affected. runtime.py:1358 and runtime_control.py:17/32 update observed sender
+   without invalidating barriers. maya_actions.py:272 scopes the identity ledger
+   only at admission, while :301 executes without a sender check. Its coalesced
+   generation validation (:1470/:1582) covers camera input/lens, not direct
+   timeline, mode or record callbacks (:3875/:4462/:5296). Session generation
+   changes cannot fence those retained callbacks during phone replacement.
+
+3. Not affected by this failure mode. maya_actions.py:4400 maps wireframe/lines
+   to viewport before dispatch. :4405 selects which camera to look through;
+   no independent shading setting is applied. The shared key at :4464 therefore
+   supersedes one camera-selection dimension rather than accidentally discarding
+   camera selection in favor of an independent C4D shading mutation.
+
+4. Affected. maya_actions.py:301-304 calls ledger.add(identity) in finally, even
+   if the action reports failure or throws. Failed modes at :4430/:4437 are thus
+   remembered as completed and cannot retry within the identity window.
+
+Package and provenance
+
+Package command (with guard/env above):
+  python3 -B scripts/package_build41.py --native-cache output/ws33b/native-41.json
+  Exit 0; output/ws33b/package-build41.log.
+Native cache was created by the same builder's build_native() under the guard
+and nice 15; exact invocation is in native-build-command-3.log. SHA-256 and the
+expected native source digest were revalidated on reuse before packaging.
+A default invocation of scripts/package_build41.py rebuilds native sources.
+
+Reusing build35 native bytes would leave unset OFF in native PluginStart.
+Instead, export sealed build35 commit 27683b8fb3884d52f3ebe82712f0385e32a8d21d
+native/c4d_bridge, change exactly its g_postDrawEnabled startup expression,
+verify every compiled source against that Git tree plus one-line delta, and
+build in a private SDK copy. Later native experiments in this branch are excluded.
+This is the necessary difference from build40's Python-only overlay.
+
+Xcode 27.0 / private Maxon SDK 2026.1 / arm64 / macOS deployment target 13.0.
+The first two native attempts failed on Maxon's std::is_constructible<Generic>
+specialization with the newer compiler. The SDK clears CMAKE_CXX_FLAGS, so the
+successful attempt applies -Wno-invalid-specialization through the private SDK
+warning configuration; SDK/native runtime source was not changed by this switch.
+ARCHS=arm64 and ONLY_ACTIVE_ARCH=NO override the SDK's standard architecture set.
+Logs native-build-attempt1.log, native-build-attempt2.log and native-build.log
+retain all attempts. Strict signature, arm64-only, exported ABI and system-only
+Mach-O dependencies passed. No native binary was loaded into a host.
+
+The helper retains frozen Blender 3.0.28 compiled payload, as builds39/40 do.
+Required signing command ran before SHA pins:
+  python3 -I /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/scripts/acceptance/sign_helper.py <staged helper>
+Apple Development, identifier com.omniscient.helper; exit 0.
+No helper execution occurred. Helper CDHash:
+af5a20274af8327eb1b8faf356e45d96e85bce1c
+
+Independent command (with guard/env above):
+  python3 -B output/ws33b/verify-build41.py
+  Exit 0; output/ws33b/package-verification.log.
+Verified archive audit, every SHA256SUMS and manifest pin, clean source commit,
+all 30 Python modules/entrypoint, unchanged other sealed members, exact audited
+native cache bytes, native source delta digest, native Mach-O audit, normalized
+helper compiled payload, strict Development signature and compiled native default.
+
+Package:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-41/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+Archive SHA-256:
+1b49081016e6c4efb8ca760ab4d1660cbe542b5219ffea988648d1d2bccbaeb9
+Native bridge SHA-256:
+a6cf090c18735771fffdd0892da45e6a77a841b85cab1c1242f7f8f79361c83c
+Signed helper SHA-256:
+4ab0c43ba880727efc014dbe12cf3fb05281a6d3b439643f6bdb03ce210b84c4
+Compiled native source digest:
+ecf5ac4a397700206999f1a78cb4bbe451a39da96d4cd088c5b8065e0ab2cd0f
+Normalized helper compiled payload SHA-256:
+fecfd49da6f2844ed1e1f4ed20886a84179e4bc27675cff5e7c1000d026d3060
+Source pin: clean implementation commit 3910c0a38ff5147883aafebd6626e65f79642985.
+
+Records beside archive include SHA256SUMS, build-evidence.json, archive-named
+manifest JSON, build-record.txt, builder, verifier, signing/build/test logs,
+baseline comparison and Maya parity records. Cleanup used mv to ~/.Trash only;
+owned pytest directories, native cache binary and build/sign/verify scratch were
+moved there. Exact final cleanup destinations: cleanup.json.
+
+Risks and required physical verification
+
+No physical C4D/phone validation was performed. In an owned isolated install,
+verify unset post-draw ON and explicit 0 OFF, visible fresh frames, control-to-
+display latency and recording with the real SDK. Native was rebuilt using newer
+Xcode because the older build35 toolchain is no longer installed; unchanged source
+apart from the default does not guarantee byte-equivalent SDK/compiler behavior.
+The packaged native retains build35 capture/ABI behavior, including the old-module
+handoff fallback; later native experiments were intentionally not included.
+
+Repeat stall/overflow controls and same-phone transport recovery: seven barriers
+once/in order, recording off after stop, final release, peak <=256 and no delayed
+old motion. Navigate away with a pending record start: it must never replay.
+During ready_false recovery, replace phone identity while helper is IDLE: no
+retained timeline/mode/record/recenter or ID-less action may start on the new peer.
+An action already executing cannot be rolled back by a later goodbye.
+
+Definite failures now retry. A failure after a known/potential mutation is logged
+and quarantined instead of blindly repeating record/track edits; inspect the host
+state and issue a fresh event if needed. Partial quarantine expires after 1,024
+later partial events or full invalidation; completed dedupe retains its existing
+1,024-event window. ID-less barriers remain repeatable. Conservative viewport
+shedding can reject more all-independent traffic; rejected commands remain
+retryable and the 256-entry bound is unchanged. The three Maya findings above
+remain unfixed, because Maya edits were prohibited by this packet.
