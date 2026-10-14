@@ -417,11 +417,14 @@ class C4DActions:
             return ActionResult(success=False, message="Unhandled control message: {0}".format(msg_type))
         payload = dict(payload or {})
         payload.pop("__c4d_barrier_admission", None)
+        payload.pop("__c4d_session_token", None)
+        payload.pop("__c4d_partial_application", None)
         with self._dispatch_lock:
             recenter = msg_type in ("cam_motion", "cam_pose") and self._is_recenter(payload)
             discrete = msg_type in ("timeline", "viewport_mode", "camera_record") or recenter
             if discrete:
                 sender = self.control_sender_callback()
+                payload["__c4d_session_token"] = (sender, self._control_generation)
                 if sender != self._control_event_sender:
                     self._control_event_sender = sender
                     self._control_event_ids = ControlEventIds()
@@ -473,23 +476,44 @@ class C4DActions:
 
     def _submit_control_action(self, callback, payload, *, on_discard=None, **kwargs):
         admission = payload.pop("__c4d_barrier_admission", None)
-        if not admission:
+        token = payload.pop("__c4d_session_token", None)
+        if not admission and token is None:
             return self.action_queue.submit(callback, on_discard=on_discard, **kwargs)
-        ledger, identity = admission
-
-        @wraps(callback)
-        def apply():
-            try:
-                return callback()
-            finally:
-                ledger.add(identity)
+        ledger, identity = admission if admission else (None, None)
 
         def discard():
-            ledger.discard(identity)
+            if ledger is not None:
+                ledger.discard(identity)
             if on_discard is not None:
                 on_discard()
 
-        ledger.admit(identity)
+        @wraps(callback)
+        def apply():
+            with self._dispatch_lock:
+                if token is not None and token != (self.control_sender_callback(), self._control_generation):
+                    discard()
+                    return ActionResult(False, "Discarded old phone session")
+                try:
+                    result = callback()
+                except Exception:
+                    if ledger is not None and payload.get("__c4d_partial_application"):
+                        ledger.retain_partial(identity)
+                        _log.exception("Control partially applied; retry quarantined: %s", identity)
+                    else:
+                        discard()
+                    raise
+                if ledger is not None:
+                    if result.success:
+                        ledger.add(identity)
+                    elif payload.get("__c4d_partial_application") or (result.data or {}).get("partial_application"):
+                        ledger.retain_partial(identity)
+                        _log.warning("Control partially applied; retry quarantined: %s", identity)
+                    else:
+                        discard()
+                return result
+
+        if ledger is not None:
+            ledger.admit(identity)
         try:
             self.action_queue.submit(apply, on_discard=discard, **kwargs)
         except Exception:
@@ -1585,6 +1609,7 @@ class C4DActions:
         """Drop queued camera/timeline live-control state to prevent stale replay."""
         if not preserve_barriers:
             self._control_generation += 1
+            self._control_event_ids = ControlEventIds()
         with self._cam_motion_lock:
             self._cam_motion_pending = None
             self._cam_motion_accumulated_delta = [0.0, 0.0, 0.0]
@@ -2657,6 +2682,7 @@ class C4DActions:
             if vm is None:
                 return ActionResult(False, "cam_motion viewMatrix malformed")
             now_mono = time.monotonic()
+            current_payload["__c4d_partial_application"] = True
             self._set_camera_anim_override(doc, cam, manual_active=True, now_mono=now_mono)
 
             # Current AR rotation in C4D space
@@ -3537,6 +3563,7 @@ class C4DActions:
                 doc = self._active_doc()
                 if doc is None:
                     return ActionResult(False, "No active document")
+                p["__c4d_partial_application"] = True
                 self._restore_camera_anim_override(doc, None)
                 self._reset_camera_input_state()
                 fps = self._doc_fps(doc)
@@ -3566,6 +3593,7 @@ class C4DActions:
                 and time.monotonic() < max(self._ar_active_until, self._camera_manual_active_until)
             )
             if action != "pause" and not preserve_live_pose:
+                payload["__c4d_partial_application"] = True
                 self._restore_camera_anim_override(doc, None)
                 self._reset_camera_input_state()
 
@@ -3576,6 +3604,7 @@ class C4DActions:
                 infinite = self._parse_bool(payload.get("end_infinite", payload.get("endInfinite")),
                                             self._is_timeline_end_infinite(doc))
                 doc.SetMinTime(c4d.BaseTime(start, fps))
+                payload["__c4d_partial_application"] = True
                 doc.SetMaxTime(c4d.BaseTime(end, fps))
                 doc.SetLoopMinTime(c4d.BaseTime(start, fps))
                 doc.SetLoopMaxTime(c4d.BaseTime(end, fps))
@@ -3602,10 +3631,12 @@ class C4DActions:
                 changed = self._set_timeline_playback(doc, True)
                 self._timeline_playing = True
             elif action in ("pause", "stop"):
+                payload["__c4d_partial_application"] = True
                 changed = self._set_timeline_playback(doc, False)
                 self._timeline_playing = False
 
             if changed:
+                payload["__c4d_partial_application"] = True
                 # Synchronous DrawViews so the SceneHook cache has the new
                 # frame before the next capture-pump read.  EventAdd alone is
                 # async and often too late.  animate=True so C4D evaluates
@@ -3684,6 +3715,7 @@ class C4DActions:
                     bd.SetSceneCamera(cam)
                 except Exception:
                     return ActionResult(False, "Failed to switch to camera view")
+                payload["__c4d_partial_application"] = True
                 self._reset_camera_input_state()
                 self._invalidate_camera_cache()
                 self._sync_draw_views(c4d)
@@ -3699,7 +3731,8 @@ class C4DActions:
                 try:
                     bd.SetSceneCamera(None)
                 except Exception:
-                    pass
+                    return ActionResult(False, "Failed to switch to viewport view")
+                payload["__c4d_partial_application"] = True
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_GOURAUD
                 self._reset_camera_input_state()
                 self._invalidate_camera_cache()
@@ -3714,14 +3747,17 @@ class C4DActions:
                 return ActionResult(True, "Applied viewport_mode viewport")
             elif mode in ("wireframe", "lines"):
                 bd[c4d.BASEDRAW_DATA_SDISPLAYACTIVE] = c4d.BASEDRAW_SDISPLAY_NOSHADING
+                payload["__c4d_partial_application"] = True
             else:
                 return ActionResult(False, "Unsupported viewport_mode {0}".format(mode or ""))
             self._request_redraw()
             self._emit_control_trace_applied(payload)
             return ActionResult(True, "Applied viewport_mode")
 
-        self._submit_control_action(_apply, payload, persistent=True, supersession="viewport_mode"
-            if str(payload.get("mode", "")).lower() in ("camera", "viewport", "wireframe", "lines") else "")
+        mode = str(payload.get("mode", "")).lower()
+        # Viewport also writes shading, so neither dimension can safely shed it.
+        supersession = "viewport_camera" if mode == "camera" else "viewport_shading" if mode in ("wireframe", "lines") else ""
+        self._submit_control_action(_apply, payload, persistent=True, supersession=supersession)
         return ActionResult(True, "Queued viewport_mode")
 
     def _handle_scan_anchor_start(self, payload: Dict[str, Any]) -> ActionResult:
@@ -3812,10 +3848,12 @@ class C4DActions:
             doc = self._active_doc()
             if action == "start":
                 self._timeline_recording = True
+                payload["__c4d_partial_application"] = True
                 self._timeline_playing = self._parse_bool(payload.get("autoplay"), True)
                 self._reset_camera_record_state()
                 self._record_bake_every_frame = True
             elif action in ("stop", "pause"):
+                payload["__c4d_partial_application"] = True
                 # Stop is a queue barrier. Flush through the current frame
                 # while recording ownership and pending pose samples exist.
                 self._tick_camera_recording(doc, include_playback=True)

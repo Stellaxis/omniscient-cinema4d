@@ -752,6 +752,7 @@ class StreamRuntime:
         self._publish_state("goodbye_ack", {"sessionInstanceId": goodbye_session_instance, "ts": time.time()})
         self.diagnostics.record("info", "runtime", "iOS goodbye received")
         self._suppress_watchdogs(5.0)
+        self._invalidate_live_controls(reset_watermarks=True)
         self._request_session_recovery("ios_goodbye", immediate=True)
 
     def _suspend_capture(self, duration_s: float) -> None:
@@ -1867,6 +1868,13 @@ class StreamRuntime:
                 and session_instance != prev_session_instance):
             return  # A previous phone session cannot tear down the current one.
 
+        if ready.ready and session_instance and session_instance != prev_session_instance:
+            # Recovery can leave the helper IDLE. Phone identity still fences
+            # every retained callback, independently of the helper phase.
+            with self.actions._dispatch_lock:
+                self._last_peer_session_instance = session_instance
+                self._invalidate_live_controls(reset_watermarks=True)
+
         if (
             ready.ready
             and session_instance
@@ -1888,8 +1896,6 @@ class StreamRuntime:
                 },
             )
             self._last_peer_session_instance = session_instance
-            with self.actions._dispatch_lock:
-                self.actions.clear_live_control_buffers(reset_watermarks=True)
             self._request_session_recovery("ios_session_instance_changed", immediate=True)
             return
 
@@ -2442,7 +2448,8 @@ class StreamRuntime:
             with self._lock:
                 if self._desired_running:
                     self._reset_relisten_tracking(time.monotonic())
-                    self._invalidate_live_controls(preserve_barriers=reason != "ios_session_instance_changed")
+                    self._invalidate_live_controls(preserve_barriers=bool(self._last_peer_session_instance)
+                        and reason not in ("ios_goodbye", "ios_session_instance_changed"))
                     self.session.stop_session()
             # Keep the existing recovery owner while the receiver replaces its
             # peer connection. No offer may be sent during the false pulse.

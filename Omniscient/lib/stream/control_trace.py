@@ -17,11 +17,21 @@ class ControlEventIds:
         self.limit = limit
         self.pending = set()
         self.completed = OrderedDict()
+        self.partial = OrderedDict()
         self._lock = threading.RLock()
 
     def contains(self, event):
         with self._lock:
-            return event in self.pending or event in self.completed
+            return event in self.pending or event in self.completed or event in self.partial
+
+    def retain_partial(self, event):
+        """Quarantine uncertain effects separately; replay could repeat track edits."""
+        with self._lock:
+            self.pending.discard(event)
+            self.partial[event] = None
+            self.partial.move_to_end(event)
+            while len(self.partial) > self.limit:
+                self.partial.popitem(last=False)
 
     def admit(self, event):
         with self._lock:

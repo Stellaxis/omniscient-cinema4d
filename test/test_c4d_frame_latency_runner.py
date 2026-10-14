@@ -84,7 +84,8 @@ def test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path(tmp_pat
             instance.execute({'action': 'preflight_draw'})
             draw.assert_called_once()
             capture.assert_not_called()
-            instance.execute({'action': 'preflight_capture'})
+            with patch.dict(os.environ, {'OMNISCIENT_C4D_POST_DRAW_PUBLISH': '0'}):
+                instance.execute({'action': 'preflight_capture'})
             capture.assert_called_once_with(force=True)
             draw.return_value = True
             with patch.dict(os.environ, {'OMNISCIENT_C4D_POST_DRAW_PUBLISH': '1'}):

@@ -213,7 +213,8 @@ def test_native_binding_uses_traced_call_only_when_enabled():
     assert boundary.last_capture_pose is None
 
 
-def test_optional_pose_exports_are_not_resolved_when_telemetry_is_off():
+def test_optional_pose_exports_are_not_resolved_when_telemetry_is_off(monkeypatch):
+    monkeypatch.setenv('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '0')
     boundary = NativeCaptureBoundary(enabled=False)
     functions = {'OmniscientNative_GetAbiVersion': Mock(return_value=1),
         'OmniscientNative_IsReady': Mock(return_value=1), 'OmniscientNative_CaptureViewportRGBA': Mock(return_value=0)}
@@ -347,7 +348,8 @@ def test_reject_reasons_are_checkpoint_only_with_matrix_ulp_distances():
     assert capture._control_tag_reject[1]['controlTagReject'] == 'no_applied_pose'
 
 
-def test_native_source_four_and_optional_arm_are_flag_gated():
+def test_native_source_four_and_optional_arm_are_flag_gated(monkeypatch):
+    monkeypatch.setenv('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '0')
     boundary = NativeCaptureBoundary(enabled=False)
     boundary._enabled = True
     boundary._refresh_plugin_registration_if_needed = Mock()
