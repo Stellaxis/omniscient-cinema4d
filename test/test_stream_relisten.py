@@ -6,18 +6,24 @@ from test_stream_latency_parity import runtime
 from stream.runtime import StreamRuntime
 
 
-def ready_poll(instance, value, now):
+def ready_poll(instance, value, now, peer=''):
     instance.session.status.session_id = 'session'
     instance.session.status.signaling_url = 'http://receiver'
-    instance.signaling.ready_state = Mock(return_value=SimpleNamespace(ready=value, raw={}))
+    raw = {'peer': {'sessionInstanceId': peer}} if peer else {}
+    instance.signaling.ready_state = Mock(return_value=SimpleNamespace(ready=value, raw=raw))
     with patch('stream.runtime.time.monotonic', return_value=now):
         instance._poll_ready_state()
 
 
+def stable_connection(instance, now=90, peer=''):
+    with patch('stream.runtime.time.monotonic', return_value=now):
+        instance._track_connection_state({'webrtc_connected': True, 'control_connected': True})
+    ready_poll(instance, True, now, peer)
+
+
 def test_connected_pulse_stops_once_and_starts_on_true(runtime):
     runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)
-    runtime._webrtc_connected_once = True
-    runtime._ready_state = SimpleNamespace(ready=True)
+    stable_connection(runtime)
     runtime.session.stop_session = Mock()
     runtime.session.start_session = Mock(return_value=True)
     thread = Mock()
@@ -103,7 +109,8 @@ def test_failed_fast_start_uses_delay_and_three_retry_limit(runtime, reason):
     runtime._recovery_helper_status = {'control_recovery_exhausted': True}
     runtime.session.stop_session = Mock()
     runtime.session.start_session = Mock(return_value=False)
-    runtime._poll_ready_state = Mock()
+    runtime._poll_ready_state = Mock(side_effect=lambda: setattr(
+        runtime, '_ready_state', SimpleNamespace(ready=True)))
     runtime._peer_activity_age_s = Mock(return_value=0)
     thread = Mock()
     thread.is_alive.return_value = False
@@ -113,6 +120,7 @@ def test_failed_fast_start_uses_delay_and_three_retry_limit(runtime, reason):
             assert runtime._request_session_recovery(reason, immediate=True)
             runtime._recovery_worker(reason)
         for failure in range(1, 4):
+            runtime._poll_ready_state()  # Runtime polls fresh readiness before queued retries.
             assert runtime._connection_retry.failures == failure
             deadline = runtime._connection_retry.next_attempt_mono
             with patch('stream.runtime.time.monotonic', return_value=deadline - .01):
@@ -120,6 +128,7 @@ def test_failed_fast_start_uses_delay_and_three_retry_limit(runtime, reason):
             with patch('stream.runtime.time.monotonic', return_value=deadline):
                 assert runtime._request_session_recovery(reason, immediate=True)
                 runtime._recovery_worker(reason)
+        runtime._poll_ready_state()
         with patch('stream.runtime.time.monotonic', return_value=1000):
             assert not runtime._request_session_recovery(reason, immediate=True)
             assert not runtime._request_session_recovery(reason)
@@ -130,8 +139,7 @@ def test_failed_fast_start_uses_delay_and_three_retry_limit(runtime, reason):
 
 def test_flapping_and_pulse_during_recovery_do_not_start_second_worker(runtime):
     runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)
-    runtime._webrtc_connected_once = True
-    runtime._ready_state = SimpleNamespace(ready=True)
+    stable_connection(runtime)
     thread = Mock()
     thread.is_alive.return_value = False
     with patch('stream.runtime.threading.Thread', return_value=thread):
@@ -208,8 +216,7 @@ def test_slow_status_keeps_ready_poll_deadlines(runtime):
 
 def test_pulse_during_another_recovery_does_not_start_worker(runtime):
     runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)
-    runtime._webrtc_connected_once = True
-    runtime._ready_state = SimpleNamespace(ready=True)
+    stable_connection(runtime)
     runtime._recovery_in_progress = True
     runtime._last_recovery_reason = 'helper_process_exit'
     with patch('stream.runtime.threading.Thread') as thread:
@@ -217,3 +224,88 @@ def test_pulse_during_another_recovery_does_not_start_worker(runtime):
         ready_poll(runtime, True, 100.3)
     thread.assert_not_called()
     assert runtime._last_recovery_reason == 'helper_process_exit'
+
+
+@pytest.mark.parametrize('restart', ['bench_helper_restart', 'helper_process_exit',
+                                   'helper_status_unknown_timeout'])
+def test_restart_new_connection_and_late_false_do_not_restart(runtime, restart):
+    stable_connection(runtime)
+    with patch('stream.runtime.time.monotonic', return_value=100):
+        if restart == 'bench_helper_restart':
+            # The physical bench bypasses the runtime worker and session manager.
+            with patch.object(runtime.helper_control, 'send_command'):
+                runtime.helper_control.stop()
+                runtime.helper_control.start(runtime.session.config)
+            runtime._track_connection_state({'webrtc_connected': True, 'control_connected': True})
+        else:
+            runtime.session.stop_session = Mock()
+            runtime.session.start_session = Mock(return_value=True)
+            runtime._recovery_worker(restart)
+        assert runtime._resume_reconnect_until_mono == 106
+    ready_poll(runtime, True, 100.1)  # A cached true before new connection cannot arm it.
+    with patch('stream.runtime.time.monotonic', return_value=100.5):
+        runtime._track_connection_state({'webrtc_connected': True, 'control_connected': True})
+    ready_poll(runtime, True, 101)
+    runtime._connection_retry.record_failure(('session', ''), now=102)
+    runtime._pending_recovery_reason = 'ready_false_reconnect_pulse'
+    ready_poll(runtime, False, 104)  # Receiver detects the dead previous peer late.
+    with patch('stream.runtime.time.monotonic', return_value=104):
+        assert not StreamRuntime._request_session_recovery(runtime, 'ready_false_reconnect_pulse')
+    ready_poll(runtime, True, 104.3)
+    assert runtime._connection_retry.failures == 1
+    assert not runtime._connection_retry.saw_not_ready
+    ready_poll(runtime, False, 106)  # Guard expiry alone cannot reuse its cached true.
+    runtime._request_session_recovery.assert_not_called()
+    assert runtime._webrtc_connected_once
+    assert not runtime._ready_since_helper_start
+
+
+def test_genuine_relisten_after_restart_guard_stops_and_restarts_once(runtime):
+    runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)
+    runtime.session.stop_session = Mock()
+    runtime.session.start_session = Mock(return_value=True)
+    with patch('stream.runtime.time.monotonic', return_value=100):
+        runtime._recovery_worker('helper_process_exit')
+    stable_connection(runtime, 107, 'current')
+    runtime.session.stop_session.reset_mock()
+    runtime.session.start_session.reset_mock()
+    thread = Mock()
+    thread.is_alive.return_value = False
+    with patch('stream.runtime.threading.Thread', return_value=thread):
+        ready_poll(runtime, False, 120, 'current')
+        ready_poll(runtime, False, 120.3, 'current')
+        thread.start.assert_called_once()
+        def receiver_edge(_delay):
+            runtime.session.stop_session.assert_called_once()
+            runtime.session.start_session.assert_not_called()
+            ready_poll(runtime, True, 121, 'current')
+            return False
+        with patch('stream.runtime.time.monotonic', return_value=120.6):
+            with patch.object(runtime._poll_stop, 'wait', side_effect=receiver_edge):
+                runtime._recovery_worker('ready_false_reconnect_pulse')
+    runtime.session.stop_session.assert_called_once()
+    runtime.session.start_session.assert_called_once()
+
+
+def test_old_session_false_after_pulse_restart_cannot_restart_current_session(runtime):
+    runtime._request_session_recovery = StreamRuntime._request_session_recovery.__get__(runtime)
+    stable_connection(runtime, peer='old')
+    runtime.session.stop_session = Mock()
+    runtime.session.start_session = Mock(return_value=True)
+    thread = Mock()
+    thread.is_alive.return_value = False
+    with patch('stream.runtime.threading.Thread', return_value=thread):
+        ready_poll(runtime, False, 100, 'old')
+        ready_poll(runtime, True, 100.3, 'current')
+        with patch('stream.runtime.time.monotonic', return_value=100.6):
+            runtime._recovery_worker('ready_false_reconnect_pulse')
+        stable_connection(runtime, 101, 'current')
+        ready_poll(runtime, False, 104, 'old')
+        assert runtime._ready_state.ready is True
+        stable_connection(runtime, 108, 'current')
+        ready_poll(runtime, False, 110, 'old')  # Explicit old identity, even after six seconds.
+        assert runtime._ready_state.ready is True
+    thread.start.assert_called_once()
+    runtime.session.stop_session.assert_called_once()
+    runtime.session.start_session.assert_called_once()
+    assert runtime._last_peer_session_instance == 'current'
