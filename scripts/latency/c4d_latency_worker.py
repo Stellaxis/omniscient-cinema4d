@@ -190,14 +190,14 @@ class LatencyWorker(AcceptanceWorker):
             # This explicit GUI-only command checks one real native/ring frame;
             # it neither fakes a connection nor drains production actions.
             capture = self.runtime.session.viewport_capture
-            if command.get('moving') and (os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            if command.get('moving') and (os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '1') == '1'
                     or 'OMNISCIENT_C4D_DEFERRED_READ_MS' in os.environ):
                 self.preflight_motion_steps += 1
                 matrix = c4d.Matrix(self.baseline)
                 matrix.off.x += 50.0 * math.sin(self.preflight_motion_steps * 0.15)
                 self.cam.SetMg(matrix)
                 self.doc.GetActiveBaseDraw().GetEditorCamera().SetMg(matrix)
-            post_draw = os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            post_draw = os.environ.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '1') == '1'
             deferred = os.environ.get('OMNISCIENT_C4D_DEFERRED_READ_MS') is not None
             native = capture._native_boundary
             with native._lock:

@@ -1,6 +1,53 @@
 """Exact checkpoints and rendered-pose matching for opt-in latency telemetry."""
+from collections import OrderedDict
 import math
 import struct
+import threading
+
+
+class ControlEventIds:
+    """Pending barriers plus a bounded window of completed sender events.
+
+    Pending work is bounded by the action queue and must stay deduplicated until
+    it drains. Discarded work is forgotten so a retry can repair a lost barrier.
+    Continuous camera samples never enter this ledger.
+    """
+
+    def __init__(self, limit=1024):
+        self.limit = limit
+        self.pending = set()
+        self.completed = OrderedDict()
+        self.partial = OrderedDict()
+        self._lock = threading.RLock()
+
+    def contains(self, event):
+        with self._lock:
+            return event in self.pending or event in self.completed or event in self.partial
+
+    def retain_partial(self, event):
+        """Quarantine uncertain effects separately; replay could repeat track edits."""
+        with self._lock:
+            self.pending.discard(event)
+            self.partial[event] = None
+            self.partial.move_to_end(event)
+            while len(self.partial) > self.limit:
+                self.partial.popitem(last=False)
+
+    def admit(self, event):
+        with self._lock:
+            self.pending.add(event)
+
+    def add(self, event):
+        with self._lock:
+            self.pending.discard(event)
+            self.completed[event] = None
+            self.completed.move_to_end(event)
+            while len(self.completed) > self.limit:
+                self.completed.popitem(last=False)
+
+    def discard(self, event):
+        with self._lock:
+            self.pending.discard(event)
 
 
 def positive_uint64(value):

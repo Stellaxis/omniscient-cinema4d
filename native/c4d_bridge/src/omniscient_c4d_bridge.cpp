@@ -2030,7 +2030,7 @@ cinema::Bool cinema::PluginStart()
 {
 	g_pluginStartCalled.store(true);
     const char* postDrawFlag = std::getenv("OMNISCIENT_C4D_POST_DRAW_PUBLISH");
-    const bool post = postDrawFlag && std::strcmp(postDrawFlag, "1") == 0;
+    const bool post = !postDrawFlag || std::strcmp(postDrawFlag, "1") == 0;
     const char* deferred = std::getenv("OMNISCIENT_C4D_DEFERRED_READ_MS");
     const char* doubleRead = std::getenv("OMNISCIENT_C4D_DEFERRED_DOUBLE_READ");
     g_deferredDoubleRead = doubleRead && std::strcmp(doubleRead, "1") == 0;

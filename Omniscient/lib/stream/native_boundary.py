@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 def capture_experiment_config():
     """Validate bench switches before binding or scheduling host work."""
-    post = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH") == "1"
+    post = os.environ.get("OMNISCIENT_C4D_POST_DRAW_PUBLISH", "1") == "1"
     raw = os.environ.get("OMNISCIENT_C4D_DEFERRED_READ_MS")
     delta = None
     if raw is not None:

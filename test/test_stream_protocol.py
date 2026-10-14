@@ -504,7 +504,8 @@ class ControlsOnlyTests(unittest.TestCase):
             runtime.on_main_thread_event()
             runtime.on_main_thread_event()
             runtime.session.capture_tick.assert_called_once_with(force=True)
-            runtime.actions.flush_redraw.assert_called_once_with(capture_due=True)
+            runtime.actions.flush_redraw.assert_called_once_with(capture_due=True,
+                native_draw_arm=runtime.session.viewport_capture.arm_capture_due_draw)
         finally:
             runtime.shutdown()
 

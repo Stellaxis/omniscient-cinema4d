@@ -516,7 +516,7 @@ def main(argv=None):
             # in one worker call so the optional post-draw gate is exercised.
             report['preflight_capture_attempts'] = []
             deadline = time.monotonic() + 600  # retain 30 samples even on an overloaded GUI host
-            post_draw = (env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH') == '1'
+            post_draw = (env.get('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '1') == '1'
                          or 'OMNISCIENT_C4D_DEFERRED_READ_MS' in env)
             successes = 0
             while time.monotonic() < deadline:

@@ -1,6 +1,8 @@
 # C4D candidate 36 — deferred bare-read experiment
 
-Workstream 7, branch `c4d-fresh-frame`. Both experiments remain OFF by default.
+Workstream 7, branch `c4d-fresh-frame`. From build 41, post-draw publication is
+ON by default; `OMNISCIENT_C4D_POST_DRAW_PUBLISH=0` disables it. Deferred read
+remains OFF by default and requires that explicit post-draw OFF switch.
 `OMNISCIENT_C4D_DEFERRED_READ_MS` accepts a finite number in 0..20; unset is OFF.
 It is mutually exclusive with `OMNISCIENT_C4D_POST_DRAW_PUBLISH=1` (build 35's
 single native draw). Invalid combinations fail validation in Python and native
@@ -652,8 +654,9 @@ values are null. Reused/fallback frames remain untagged.
 
 ## Post-draw publication
 
-Only the exact `OMNISCIENT_C4D_POST_DRAW_PUBLISH=1` enables new work, independently
-of telemetry. With the flag off Python does not look up the arm export or arm;
+From build 41, an unset `OMNISCIENT_C4D_POST_DRAW_PUBLISH` or the exact value
+`1` enables post-draw work, independently of telemetry; explicit `0` disables it.
+Builds through 40 required the exact value `1`. With the flag off Python does not look up the arm export or arm;
 native code does not probe a token, update callback generations, lock admission,
 read/verify post-draw pixels or read the new counters. Old Python never arms;
 old native modules lack the optional export and keep streaming.

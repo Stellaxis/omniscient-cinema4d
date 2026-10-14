@@ -135,7 +135,7 @@ def test_deferred_event_sequence(monkeypatch, delta):
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
     from stream.runtime import StreamRuntime, OMNISCIENT_DEFERRED_READ_EVENT_ID
-    monkeypatch.delenv('OMNISCIENT_C4D_POST_DRAW_PUBLISH', raising=False)
+    monkeypatch.setenv('OMNISCIENT_C4D_POST_DRAW_PUBLISH', '0')
     monkeypatch.setenv('OMNISCIENT_C4D_DEFERRED_READ_MS', delta)
     sequence, events = [], []
     runtime = StreamRuntime()
