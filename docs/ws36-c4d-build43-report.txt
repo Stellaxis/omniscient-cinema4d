@@ -1,0 +1,200 @@
+WS36 — C4D build 43: real-path regression coverage and continuous backpressure
+2026-10-14; worktree/branch c4d-control-queue; base 9e5c8c0 (build 42).
+Implementation, tests, audit and builder commit:
+93ae3daccb4005bdc900126b15f05f246355dba3
+A subsequent documentation-only commit records this report.
+
+Status / acceptance limitation
+Build 43 is packaged and independently verified, not installed or phone-approved.
+The supplied evidence does NOT demonstrate duplicate barrier application or a
+viewport handler failure. Exact event joins show the seven storm barriers once,
+in order; the probe's six setup barriers never reached C4D. The failing phone
+fault cannot be made to pass by a Python-only C4D fix to dispatch/dedupe alone.
+Required phone-fault acceptance remains blocked on upstream control delivery
+and a new physical run. No claim of a passing phone fault is made here.
+
+Root causes, with original log lines
+Define SESSION as:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/output/helper-rc-04h/isolated/session-e10c-any-1/session-002
+Define BENCH as:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/output/acceptance/latency-bench-24/session-e10c-any-1/002-c4d-b42-robustness-attempt1
+The audit reads these paths without edits. output/ws36/phone-evidence.json
+retains one-based original lines, full send payloads, joined dispatch/application
+rows, collision examples and source SHA-256 pins. Reproduce with:
+  nice -n 15 python3 -B scripts/ws36_phone_evidence.py
+
+(c) Examined the three dispatch_exception rows first:
+SESSION/fault-controls-dispatched.jsonl:5860,5874,5882 are cam_fps 1101,
+1101,1108. All say "C4D action queue is full; retry this command".
+Build42 c4d_actions.py:72-74 reserves the final 32 slots for barriers and throws
+at camera admission; :1379-1386 cleans up a failed coalesced slot and rethrows.
+These are expected continuous backpressure, not mode/record/AR exceptions.
+Final build43 references: c4d_actions.py:51,78,103,455-461 distinguish capacity
+from SDK errors and return ActionResult(False, ..., {queue_rejected: True}) for
+continuous traffic. The queue bound, reservation and discard cleanup remain.
+Discrete barriers and unrelated errors retain their existing exception semantics.
+A failed admission is still a rejection, not an application or delivery ACK.
+
+(a) The supplied replay counts are reproduced by joining only numeric event IDs
+from the whole session. The parent replay implementation itself was not supplied. Those counters were reused by the fault script. Example:
+SESSION/fault-controls-applied.jsonl:962 is earlier continuous cam_motion event
+1104 with send epoch 1791955094918169088; :1469 is viewport_mode event 1104
+with epoch 1791955152618390016. These are different sender events.
+The same collision accounts for counts of two at 1102 (:961/:1467),
+1105 (:963/:1470), 1106 (:964/:1471), 1107 (:965/:1472),
+1109 (:967/:1473) and probe release event 1124 (:980/:1474).
+
+Join (controlEventId, type, clientSendEpochNs), as production dedupe does at
+final c4d_actions.py:437-440 and harness bench_faults.py:156-168.
+All storm meaningful barriers 1102,1103,1104,1105,1106,1107,1109 are then
+applied exactly once and in order at SESSION/fault-controls-applied.jsonl:
+1467,1468,1469,1470,1471,1472,1473 (monotonic 315784.879..315784.911).
+The SAME-event retries are explicitly ignored in SESSION/fault-controls-
+dispatched.jsonl:5876,5878,5880. There is no evidence of a dedupe bypass/reset
+for this burst. Therefore no ledger rewrite is warranted by these logs.
+Existing same-phone retention is runtime.py:2453; execution fencing and successful
+completion are final c4d_actions.py:505/519. Full invalidation remains at :1622,
+runtime.py:755 (goodbye), :1878 (different phone), :1515 (local stop).
+
+(b) Probe logical identities are not their numeric events:
+  logical 2002 2003 2004 2005 2006 2007 2015
+  event   1111 1112 1113 1114 1115 1116 1124
+BENCH/live-measurements.jsonl:38687,38696,38703,38710,38715,38724 contain
+phone send attempts for the six setup barriers. None has a matching received,
+dispatch, failed application or successful application row in SESSION logs.
+Only final release event 1124 is received once (:5885), dispatched once (:5886)
+and applied once (fault-controls-applied.jsonl:1474), despite three phone attempts
+at BENCH/live-measurements.jsonl:38773,38792,38809.
+The viewport failure is therefore absence of delivery, not absence of an effect
+from an admitted command. All six probe setup barriers are missing, not only modes.
+
+SESSION/helper.log:1255 control channel closes at 05:19:20.775791 UTC;
+:1258 stop command, :1264 helper restarts, :1293 start ACK before connection;
+:1318 control channel opens at 05:19:23.693060 UTC, :1322 reports connected.
+Probe payload send epochs were allocated around 05:19:23.027 UTC; its mode
+commands are scheduled at 150/300 ms (bench_faults.py:129/132). This timing,
+the relisten phone row at phone-bench.jsonl:36220, and absent host receipt strongly
+indicate the probe raced reconnection. Phone and host clocks differ; allocated
+send stamps are not precise actual-send times. The exact point of loss between
+phone and helper cannot be proven by these logs. Absence at C4D is directly proven.
+
+The harness at bench_faults.py:421-429 requires a stall ACK, empty host action
+queue and script_sends; it does not require an open control channel before probe.
+Empty FIFO and attempted sends are not delivery ACKs. Its :194-195 gate chooses
+final seven meaningful logical identities, which are the probe barriers. The
+six missing probe effects explain "Barrier missing or duplicated effect".
+C4D runtime.py:2820/2837 only dispatches received UDP data; viewport application
+at final c4d_actions.py:3706/3772 works when a packet arrives, including recovery.
+No plugin can reconstruct missing sender payloads, events and immutable epochs.
+
+Read-only Maya comparison
+Current Maya candidate43 maya_actions.py:278-298 uses the same immutable
+(kind,event,send epoch) ledger identity; :343-355 execution-fences retained work.
+Its passing phone run does not establish that this C4D probe was delivered.
+No Maya/shared-harness/helper source was modified or executed as a host.
+
+Changed files
+Omniscient/lib/stream/c4d_actions.py:51/78/103/455 — typed capacity rejection;
+only continuous dispatch converts it to an unsuccessful ActionResult.
+test/test_stream_control_queue.py:62 — recognize that normal rejection result
+in the existing storm test; all original barrier assertions remain.
+test/test_stream_build43.py:72 — pending and completed storm barriers through
+session.handle_control_message -> production router/runtime dispatch -> actions
+-> production main-thread event drain; real ready=false relisten recovery;
+retry every immutable barrier with new receive epoch/transport generation;
+assert final seven once/FIFO and shared harness control_gate passes.
+:111 — all delivered probe barriers, including both viewport modes, same-event
+triple release across recovery, correct logical/event mapping and release fence;
+shared probe gate passes. :138 — exact three continuous capacity rejects through
+real router/runtime; clean slots and successful identical-event admission later.
+SDK camera movement/vector math and host capture services are faked; production
+admission, identity ledger, recovery, queue, runtime hooks and drain are retained.
+The existing build41 goodbye/different-phone, failed-mode and partial-effect
+regressions pass. The new storm/probe tests also pass build42 semantics in principle;
+the capacity-result test captures the actual build43 behavior change.
+scripts/ws36_phone_evidence.py:1 — durable read-only exact-identity evidence audit.
+scripts/package_build43.py:1 — build42-style Python overlay on sealed build41;
+required Development helper signing, identical native bytes and package audit.
+docs/ws36-c4d-build43-report.txt — this report.
+
+Checks and results
+All tests/packaging/verification execute under nice -n 15, with the guard run
+before each. Guard output/ws36/wait-bench.py checks ps -axo command for prefix
+^caffeinate -ims python scripts/acceptance/bench.py, polls 60 s, timeout 10800 s
+(180 min). Every guard was clear immediately. Waiter argv contains no -m pytest.
+No other process was stopped. No C4D, helper or Maya host launch occurred.
+
+Runner:
+  nice -n 15 python3 -B output/ws36/run-tests.py
+Sets PYTHONDONTWRITEBYTECODE=1, PYTHONPATH=Omniscient/lib:test,
+OMNISCIENT_C4D_AUTO_OPEN_QR=0. Exact commands are the first lines of the logs:
+Focused: python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws36/pytest-focused test/test_stream_build43.py test/test_stream_build42.py test/test_stream_build41.py test/test_stream_control_queue.py test/test_stream_post_draw_gate.py test/test_stream_control_trace.py test/test_stream_protocol.py test/test_stream_latency_parity.py test/test_stream_control_parity.py test/test_stream_relisten.py test/test_stream_candidate31.py test/test_stream_m5.py test/test_c4d_frame_latency_runner.py::test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path -q
+280 passed, 1 skipped in 3.23 s; exit 0; output/ws36/focused-tests.log.
+Full: python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws36/pytest-full test -q
+443 passed, 1 skipped, 7 failed in 51.44 s; exit 1; output/ws36/full-tests.log.
+Four new cases account for the increase from build42's 439 passes.
+Initial focused run: 278 passed, 1 skipped, 2 failed because the recording SDK
+fake lacked motion vector GetNormalized; isolated the SDK motion apply service
+and retained real admission/coalescing/release checks; final focused/full above.
+Initial log retained at output/ws36/focused-tests-initial.log.
+
+output/ws36/baseline-comparison.json verifies identical failure identities to
+output/ws35/full-tests.log (also the same seven build39/41 pre-existing failures):
+- test_c4d_frame_latency_runner.py::test_shared_analyzer_creates_phone_trace_and_summary_by_read_only_path
+- test_c4d_frame_latency_runner.py::test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy
+- test_stream_m1.py::RuntimeReceiverMitigationTests::test_reset_health_tracking_starts_a_new_webrtc_connection_episode
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_preconnect_ready_false_recovers_after_grace
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_triggers_recovery_on_session_instance_change
+- test_stream_recovery_parity.py::test_local_start_ack_does_not_reset_three_retry_budget
+- test_stream_review_regressions.py::test_connected_channels_with_broken_media_cannot_renew_retry_budget
+No new final-suite failures. git diff --check and Python in-memory syntax checks
+of the new builder, audit and tests pass.
+
+Packaging / provenance
+After clean implementation commit, guard then:
+  PYTHONDONTWRITEBYTECODE=1 nice -n 15 python3 -B scripts/package_build43.py
+Exit 0; output/ws36/package-build43.log. No native build.
+Mandatory signer invoked with python3 -I and the authorized shared sign_helper.py;
+Apple Development, identifier com.omniscient.helper; exit 0 before SHA pins.
+Compiled helper payload unchanged; CDHash af5a20274af8327eb1b8faf356e45d96e85bce1c.
+Guard then independent verifier:
+  PYTHONDONTWRITEBYTECODE=1 nice -n 15 python3 -B output/ws36/verify-build43.py
+Exit 0; output/ws36/package-verification.log. Verified manifest/all SHA256SUMS,
+all Python against pinned commit, archive audit, strict signatures, arm64 Mach-O
+and dependencies, exact build41 native bytes. Against build42 only c4d_actions.py,
+helper signature and manifest differ. No installed files/prefs/live source edits.
+Post-draw default stays build41 ON (=1), with explicit 0 OFF.
+
+Package directory:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-43/
+Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+Archive SHA-256:
+0dc2b0e1fe7d7e4b19d61ebd45e71eca3fa06f614fcb006ae7e7bf69fc54de03
+Native SHA-256:
+a6cf090c18735771fffdd0892da45e6a77a841b85cab1c1242f7f8f79361c83c
+Signed helper SHA-256:
+9e63328fb7d5b7f06bacb622c8a1d9d095a8cd394f1e905288e556dd28a9fa3d
+Source commit: 93ae3daccb4005bdc900126b15f05f246355dba3 (clean at sealing).
+SHA256SUMS, manifest, build-evidence, signing log and build-record accompany it.
+Owned pytest/signing/verifier intermediates were moved to ~/.Trash via mv;
+cleanup destinations recorded in output/ws36/cleanup.json. Evidence/logs retained.
+
+Remaining risks / next concrete step
+The exact original phone fault remains unpassed. A Python-only C4D change cannot
+fix absent probe receipt. output/ws36/harness-rearm-proposal.patch is an UNAPPLIED
+reviewable minimum shared-harness change: before rearm probe, require helper
+control_connected and webrtc_connected and no host recovery, held for 500 ms.
+Its source hash is pinned in harness-rearm-proposal.json; Python syntax verified.
+It needs review/application by the shared harness owner and a phone rerun; the
+proposal was not executed or installed. This gate addresses the observed race,
+but is not a delivery acknowledgement or an all-conditions reliability guarantee.
+For transport-loss recovery, resend all discrete barrier identities/payloads with
+the same event and immutable epoch after confirmed connectivity; never replay
+old continuous motion. Judge applications with the full event stamp, and record
+host receipt explicitly. No change to phone/helper/harness outside scope was made.
+
+In an owned isolated phone run verify seven storm plus seven probe barriers once
+and FIFO, both viewport modes, recording stopped, final release once, no old motion,
+queue <=256, and normal capacity rejection rows instead of dispatch_exception.
+Repeat goodbye/new-phone invalidation. SDK mocks cannot establish physical mode,
+recording or latency behavior; no such physical validation was authorized here.
