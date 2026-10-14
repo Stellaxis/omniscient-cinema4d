@@ -188,6 +188,30 @@ def latency_sandbox(root=None):
     return tempfile.TemporaryDirectory(prefix='c4d-frame-latency-', dir=parent)
 
 
+def retain_c4d_bug_reports(sandbox, output, report):
+    copied = []
+    sandbox = Path(sandbox)
+    destination = Path(output) / 'c4d-bug-reports'
+    try:
+        reports = sorted(sandbox.rglob('_BugReport*.txt'))
+    except Exception as error:
+        report['cleanup_errors'].append('C4D bug report retention: ' + redact(error))
+        report['c4d_bug_reports'] = copied
+        return
+    for source in reports:
+        try:
+            if not source.is_file():
+                continue
+            relative = source.relative_to(sandbox)
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            copied.append(relative.as_posix())
+        except Exception as error:
+            report['cleanup_errors'].append('C4D bug report retention: ' + redact(error))
+    report['c4d_bug_reports'] = copied
+
+
 def final_status(report):
     return 'failed' if (report.get('error') or report['cleanup_errors'] or
         any(c['status'] == 'failed' for c in report['checks'])) else 'passed'
@@ -702,6 +726,7 @@ def main(argv=None):
             server.shutdown(); server.server_close()
         for handle in handles:
             handle.close()
+        retain_c4d_bug_reports(sandbox.name, output, report)
         try:
             sandbox.cleanup()
         except Exception as error:

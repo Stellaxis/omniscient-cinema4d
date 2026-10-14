@@ -200,6 +200,22 @@ def test_long_tmpdir_uses_internal_short_socket_parent():
     temporary.assert_called_once_with(prefix='c4d-frame-latency-', dir='/private/tmp')
 
 
+def test_c4d_bug_reports_are_retained_before_sandbox_cleanup(tmp_path):
+    sandbox = tmp_path / 'sandbox'
+    (sandbox / 'prefs/sub').mkdir(parents=True)
+    (sandbox / 'prefs/_BugReport.txt').write_text('crash')
+    (sandbox / 'prefs/sub/_BugReportUI.txt').write_text('ui crash')
+    (sandbox / 'prefs/unrelated.txt').write_text('ignore')
+    report = {'cleanup_errors': []}
+
+    runner.retain_c4d_bug_reports(sandbox, tmp_path / 'output', report)
+
+    assert (tmp_path / 'output/c4d-bug-reports/prefs/_BugReport.txt').read_text() == 'crash'
+    assert (tmp_path / 'output/c4d-bug-reports/prefs/sub/_BugReportUI.txt').read_text() == 'ui crash'
+    assert not (tmp_path / 'output/c4d-bug-reports/prefs/unrelated.txt').exists()
+    assert report['c4d_bug_reports'] == ['prefs/_BugReport.txt', 'prefs/sub/_BugReportUI.txt']
+
+
 def test_final_status_replaces_provisional_timing_failure_but_preserves_errors():
     report = {'status': 'failed', 'checks': [{'status': 'passed'}], 'cleanup_errors': []}
     assert runner.final_status(report) == 'passed'
