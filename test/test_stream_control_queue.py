@@ -59,7 +59,8 @@ def test_fault_script_final_seven_once_fifo_after_stall(effects, recover):
                               **{k: v for k, v in row['payload'].items() if k != 'type'})
             sent.append(dict(kind='fault_control_send', identity=row['identity'], event=payload['controlEventId'], payload=payload))
             try:
-                assert actions.dispatch(payload['type'], payload).success
+                result = actions.dispatch(payload['type'], payload)
+                assert result.success or (payload['type'] == 'cam_fps' and result.data.get('queue_rejected'))
             except RuntimeError:
                 assert payload['type'] == 'cam_fps'
             assert actions.action_queue.size() <= 256

@@ -48,6 +48,10 @@ class _QueuedAction:
     persistent: bool = False
 
 
+class ActionQueueFull(RuntimeError):
+    """Admission backpressure, distinct from an action/SDK failure."""
+
+
 class MainThreadActionQueue:
     """Queue for scene mutations that must execute on C4D's main thread."""
 
@@ -71,7 +75,7 @@ class MainThreadActionQueue:
             # this submission) may be shed. Never remove a sole/latest state.
             if kind == "camera" and self._queue.qsize() >= self._queue.maxsize - 32:
                 self.queue_rejections += 1
-                raise RuntimeError("C4D action queue is full; retry this command")
+                raise ActionQueueFull("C4D action queue is full; retry this command")
             if kind == "barrier" and self._queue.full():
                 with self._queue.mutex:
                     pending = self._queue.queue
@@ -96,7 +100,7 @@ class MainThreadActionQueue:
                 self.queue_peak = max(self.queue_peak, self._queue.qsize())
             except Full as error:
                 self.queue_rejections += 1
-                raise RuntimeError("C4D action queue is full; retry this command") from error
+                raise ActionQueueFull("C4D action queue is full; retry this command") from error
         if discarded is not None and discarded.on_discard is not None:
             discarded.on_discard()
 
@@ -446,7 +450,15 @@ class C4DActions:
                     self._coalesced_enqueued = {}
             if msg_type == "viewport_mode":
                 self._handle_config(payload)
-            result = handler(payload)
+            try:
+                result = handler(payload)
+            except ActionQueueFull as error:
+                if barrier or discrete:
+                    raise
+                # Continuous traffic can hit the reserved command slots during
+                # a stall. Report normal admission failure after slot cleanup;
+                # do not present expected backpressure as a dispatch exception.
+                return ActionResult(False, str(error), {"queue_rejected": True})
             if result.success and msg_type == "timeline" and payload.get("action") == "release_live_camera":
                 sent = positive_uint64(payload.get("clientSendEpochNs", payload.get("client_send_epoch_ns")))
                 event = positive_uint64(payload.get("controlEventId", payload.get("control_event_id")))
