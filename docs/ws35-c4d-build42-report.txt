@@ -1,0 +1,119 @@
+WS35 — C4D build 42: control UDP receive worker survives stop/start
+2026-10-14; branch/worktree c4d-control-queue; base 50e7579 (build 41).
+Implementation commit: 82e6d0f2b58784d3548397522e8bac4bbc8a23b0.
+A subsequent documentation-only commit records validation and package provenance.
+
+Changes
+Omniscient/lib/stream/runtime.py:1410-1411 clears the shared _poll_stop event
+following successful session startup, before any UDP/poll/capture worker starts.
+The existing poller clear remains for its direct callers. Stop semantics are
+unchanged: set event, close socket, join workers, clear worker references.
+Poll/capture both depend on this event; capture previously started after the
+poller's clear, so was unaffected. Recovery creation at :2352 rejects a set event
+and occurs only with desired-running true; it needs no additional clear.
+test/test_stream_build42.py:12 drives the real runtime and real UDP/poll/capture
+workers through start -> stop -> start. Only SDK/helper HTTP/session operations
+and pairing output are stubbed. Both starts receive a real loopback datagram at
+an OS-assigned control port; dispatcher and counter advance. Each worker starts
+with the shared event clear, remains alive, and terminates on stop.
+scripts/package_build42.py:1 adapts build41's builder to overlay Python onto the
+sealed build41 archive, retaining identical native bridge bytes. No native build
+path exists. Required Development helper signing happens before computing pins;
+normalized compiled helper payload identity is asserted. All other sealed members
+apart from Python/manifest/helper signature are retained.
+
+Machine constraints and checks
+Work/commits only in the authorized worktree; external writes only to authorized
+performance-release-42 and ~/.Trash. No C4D or helper execution, installation,
+preferences/installed plugin changes, Xcode build, push, or process interruption.
+Read the supplied common-constraints.md before work.
+All tests/packaging/verifier runs use nice -n 15 and PYTHONDONTWRITEBYTECODE=1.
+Before each, output/ws35/wait-bench.py inspects ps -axo command for the exact
+prefix ^caffeinate -ims python scripts/acceptance/bench.py, polling every 60 sec,
+with a 7,200 sec deadline. It waited for the existing Maya acceptance bench and
+then cleared. The waiter's command line contains no '-m pytest' argument.
+The test runner itself is invoked as:
+  nice -n 15 python3 -B output/ws35/run-tests.py
+It guards each suite and sets PYTHONPATH=Omniscient/lib:test and
+OMNISCIENT_C4D_AUTO_OPEN_QR=0. Exact pytest commands are the first log lines:
+  /Users/raphael/miniforge3/bin/python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws35/pytest-focused test/test_stream_build42.py test/test_stream_build41.py test/test_stream_control_queue.py test/test_stream_post_draw_gate.py test/test_stream_control_trace.py test/test_stream_protocol.py test/test_stream_latency_parity.py test/test_stream_control_parity.py test/test_stream_relisten.py test/test_stream_candidate31.py test/test_stream_m5.py test/test_c4d_frame_latency_runner.py::test_worker_imports_staged_sibling_without_c4d_adding_it_to_sys_path -q
+  276 passed, 1 skipped in 3.23s
+  /Users/raphael/miniforge3/bin/python3 -B -m pytest -p no:cacheprovider --basetemp=output/ws35/pytest-full test -q
+  7 failed, 439 passed, 1 skipped in 51.89s
+Focused exit 0; full exit 1. Same seven failure identities as build39:
+- test_c4d_frame_latency_runner.py::test_shared_analyzer_creates_phone_trace_and_summary_by_read_only_path
+- test_c4d_frame_latency_runner.py::test_receiver16_shared_exchange_rejects_foreign_probe_without_device_copy
+- test_stream_m1.py::RuntimeReceiverMitigationTests::test_reset_health_tracking_starts_a_new_webrtc_connection_episode
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_preconnect_ready_false_recovers_after_grace
+- test_stream_m3.py::ReadyAndGoodbyeSessionInstanceTests::test_poll_ready_state_triggers_recovery_on_session_instance_change
+- test_stream_recovery_parity.py::test_local_start_ack_does_not_reset_three_retry_budget
+- test_stream_review_regressions.py::test_connected_channels_with_broken_media_cannot_renew_retry_budget
+Programmatic comparison normalizes retained baseline worktree prefixes against
+output/ws33/build39-baseline-tests.log: exactly seven, no new/resolved failures.
+output/ws35/baseline-comparison.json records the identities.
+Initial focused run: 275 passed, 1 skipped, 1 failed due to the new pairing stub
+missing session_id. Corrected the stub; final focused result above is authoritative.
+Red proof (guarded, nice 15; PYTEST_DISABLE_PLUGIN_AUTOLOAD=1):
+  python3 -B output/ws35/red-regression.py
+Removes only the new clear from start_stream in memory, then runs the regression.
+Expected one failure on the second start, at checked_start: event still set for
+omniscient-stream-udp. Wrapper exit 0 (expected pytest exit 1); production source
+was never reverted. Final fixed regression passes in both focused/full suites.
+Git diff --check and AST syntax checks for builder/test passed.
+
+Prior shipped builds
+Git blame on start_stream's UDP-before-poller calls, _start_poller_locked's clear,
+_start_udp_listener_locked's thread startup, and _stop_threads_locked's set all
+points to 9ae1b6a7ff45f68117454eb7f221e14b39f855fc (2026-02-10), the initial C4D
+runtime/control wiring commit (then OmniscientImporter/lib/stream/runtime.py).
+Commands: git blame -L 1410,1431 Omniscient/lib/stream/runtime.py;
+  git blame -L 1625,1655 Omniscient/lib/stream/runtime.py
+  git log --follow --oneline -- Omniscient/lib/stream/runtime.py
+  git show 9ae1b6a7:OmniscientImporter/lib/stream/runtime.py
+  git show f068893:Omniscient/lib/stream/runtime.py
+  git merge-base --is-ancestor 9ae1b6a7 f068893 (exit 0; build35).
+Build35 source calls UDP first (:1398), poller second (:1413), clears only in the
+poller (:1612), and sets in stop (:1636). The identical defect predates build39.
+Direct read-only inspection of shipped build35/36/37/38 archive runtime.py confirms
+UDP-before-poller with no prior clear (also build39). output/ws35/history.json
+records actual archive paths/results. Earlier shipped descendants of the initial
+runtime inherit the same order; we did not independently inspect every older zip.
+
+Package and verification
+Guarded commands (nice 15, PYTHONDONTWRITEBYTECODE=1):
+  python3 -B scripts/package_build42.py
+  python3 -B output/ws35/verify-build42.py
+Both exit 0. Builder pins clean implementation commit 82e6d0f above.
+Required signer:
+  python3 -I /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/scripts/acceptance/sign_helper.py <staged helper>
+Apple Development / com.omniscient.helper, signing exit 0; CDHash
+ af5a20274af8327eb1b8faf356e45d96e85bce1c.
+Independent verifier checks archive audit, exact SHA256SUMS, clean source identity,
+all Python bytes, member list, allowed changed members, strict codesign verification
+and Mach-O audits of native/helper. Only runtime.py, manifest and helper signature
+changed vs build41. Native is byte-identical; helper compiled payload is identical.
+No Xcode build. Native provenance/toolchain metadata is inherited from build41.
+
+Package:
+/Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-42/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+Archive SHA-256:
+52fb73a3104f1f9239cee6fe5b40d9ae1b2c7e1c7b58230187b40bbe1a339eb5
+Native SHA-256 (identical to build41):
+a6cf090c18735771fffdd0892da45e6a77a841b85cab1c1242f7f8f79361c83c
+Signed helper SHA-256:
+e0155edb59d5efd58ee1cedd31a6db616873e7e3ed5e7fb22ef34923e9b65a46
+Helper compiled payload SHA-256:
+fecfd49da6f2844ed1e1f4ed20886a84179e4bc27675cff5e7c1000d026d3060
+
+Records alongside archive: SHA256SUMS, build-evidence.json, archive-named JSON,
+build-record.txt, builder, verifier, test/package/signing/guard logs, history and
+baseline comparison. Intermediates moved using /bin/mv to ~/.Trash; cleanup.json
+records final owned paths (builder/verifier scratch also moved there internally).
+
+Remaining physical validation
+No C4D/phone check performed. In an authorized isolated install, verify repeated
+Stop/Start and failed-first-helper-start recovery retain fresh video and live
+controls; control_messages_received must advance with sends after each restart.
+Repeat the phone bench that previously showed +13 / 1,131 sends and confirm control
+responsiveness/latency. Existing seven suite failures remain. Timed worker joins
+and other lifecycle behavior are unchanged by this two-line production fix.
