@@ -184,6 +184,7 @@ class StreamRuntime:
         self._peer_activity_mono = 0.0
 
         self._control_generation = 0
+        self._recovery_release_pending = False
         self._control_recovery_attempts = 0
         self._control_recovery_progress_mono = 0.0
         self._control_recovery_exhausted_since = 0.0
@@ -457,6 +458,7 @@ class StreamRuntime:
         self.diagnostics = StreamDiagnostics()
         self.state_publisher = StatePublisher()
         self.actions = C4DActions(state_callback=self._publish_state)
+        self.actions.control_sender_callback = lambda: self._last_peer_session_instance
         self.actions.record_start_finished_callback = self._finish_camera_record_transition
         self.router = ControlMessageRouter()
         self.helper_process = HelperProcess(process_config)
@@ -709,7 +711,8 @@ class StreamRuntime:
                 with self._event_state_lock:
                     self._joystick_redraw_requested = True
                 self._post_main_thread_event()
-            elif msg_type in ("viewport_mode", "render_mode"):
+            elif (msg_type in ("viewport_mode", "render_mode", "timeline", "camera_record")
+                  or (msg_type in ("cam_motion", "cam_pose") and self.actions._is_recenter(payload))):
                 self._post_main_thread_event()
 
         if msg_type == "config":
@@ -2009,12 +2012,23 @@ class StreamRuntime:
 
         return webrtc_connected, control_connected
 
-    def _invalidate_live_controls(self, *, reset_watermarks: bool = False) -> None:
+    def _invalidate_live_controls(self, *, reset_watermarks: bool = False, preserve_barriers: bool = False) -> None:
         self._control_generation += 1
         with self.actions._dispatch_lock:
-            self.actions.clear_live_control_buffers(reset_watermarks=reset_watermarks)
-            self.actions.action_queue.clear()
-            self.actions.queue_release_live_camera()
+            self.actions.clear_live_control_buffers(reset_watermarks=reset_watermarks, preserve_barriers=preserve_barriers)
+            if preserve_barriers:
+                self.actions.action_queue.clear(preserve_barriers=True)
+            else:
+                self.actions.action_queue.clear()
+            self._recovery_release_pending = False
+            try:
+                self.actions.queue_release_live_camera()
+            except RuntimeError:
+                if not preserve_barriers:
+                    raise
+                # An all-authoritative FIFO has no expendable entry. Restore
+                # local camera ownership once the main drain creates a slot.
+                self._recovery_release_pending = True
         self._post_main_thread_event()
 
     def _track_media_progress(self, status: Dict[str, Any], now: float) -> None:
@@ -2428,7 +2442,7 @@ class StreamRuntime:
             with self._lock:
                 if self._desired_running:
                     self._reset_relisten_tracking(time.monotonic())
-                    self._invalidate_live_controls()
+                    self._invalidate_live_controls(preserve_barriers=reason != "ios_session_instance_changed")
                     self.session.stop_session()
             # Keep the existing recovery owner while the receiver replaces its
             # peer connection. No offer may be sent during the false pulse.
@@ -2928,6 +2942,12 @@ class StreamRuntime:
             applied = self.actions.action_queue.drain(max_items=int(self._main_thread_action_drain_max))
             if applied:
                 self.diagnostics.increment("main_thread_actions_applied", applied)
+            if self._recovery_release_pending:
+                try:
+                    self.actions.queue_release_live_camera()
+                    self._recovery_release_pending = False
+                except RuntimeError:
+                    pass  # Another receive filled the slot; retry next event.
             if self.actions.action_queue.has_items():
                 self.diagnostics.increment("main_thread_backlog_reposts")
                 self._post_main_thread_event()
