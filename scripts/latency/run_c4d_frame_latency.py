@@ -435,7 +435,12 @@ def main(argv=None):
         report.update(package_sha256=hashlib.sha256(saved_package.read_bytes()).hexdigest(), package_manifest=manifest)
         report['helper_sha256'] = manifest['artifacts']['helper']['sha256']
         if report['helper_sha256'] not in FROZEN_HELPER_SHAS:
-            raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
+            # Any re-signing changes the sha256; compare the code itself (signature excluded).
+            identity = bench_module(args.maya_root, 'helper_identity')
+            shipped = plugin / 'runtime/macos-arm64/bin/omniscient-helper'
+            report['helper_code_digest'] = identity.code_digest(shipped)
+            if report['helper_code_digest'] != identity.FROZEN_HELPER_CODE_DIGEST:
+                raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
         worker_dir = temporary / 'worker/OmniscientLatency'
         worker_dir.mkdir(parents=True)
         for source, destination in ((HERE / 'c4d_latency_worker.py', 'c4d_latency_worker.pyp'),
