@@ -221,7 +221,7 @@ class LocalSignalingServer:
         self._module_name = None
         return None
 
-    def ready_state(self, base_url: str, session_id: str) -> Optional[SignalingReadyState]:
+    def ready_state(self, base_url: str, session_id: str, *, timeout_s: float = 0.4) -> Optional[SignalingReadyState]:
         if not base_url or not session_id:
             return None
         url = "{0}/pair/webrtc/ready?session={1}".format(
@@ -229,12 +229,12 @@ class LocalSignalingServer:
             urllib.parse.quote(session_id, safe=""),
         )
         try:
-            with urllib.request.urlopen(url, timeout=0.4) as response:
+            with urllib.request.urlopen(url, timeout=timeout_s) as response:
                 payload = response.read()
             data = json.loads((payload or b"{}").decode("utf-8", "ignore"))
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or type(data.get("ready")) is not bool:
                 return None
-            return SignalingReadyState(ready=bool(data.get("ready", False)), raw=data)
+            return SignalingReadyState(ready=data["ready"], raw=data)
         except Exception:
             return None
 

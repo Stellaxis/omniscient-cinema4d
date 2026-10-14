@@ -55,6 +55,7 @@ WEBRTC_RECOVERY_CEILING_S = 15.0
 CONTROL_REPAIR_PROGRESS_GRACE_S = 18.0
 CONTROL_REPAIR_CEILING_S = 60.0
 HELPER_ICE_RESTART_WINDOW_S = 10.0
+RELISTEN_RESUME_WINDOW_S = 6.0
 STARVATION_GRACE_MS = 5000
 
 SCAN_MESH_CHUNK_HEADER_BYTES = 20
@@ -185,6 +186,7 @@ class StreamRuntime:
         self._control_generation = 0
         self._control_recovery_attempts = 0
         self._control_recovery_progress_mono = 0.0
+        self._control_recovery_exhausted_since = 0.0
         self._media_pipeline_id = None
         self._media_pipeline_since = 0.0
         self._media_totals = None
@@ -193,6 +195,9 @@ class StreamRuntime:
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
         self._webrtc_connected_once = False
+        self._ready_since_helper_start = False
+        self._resume_reconnect_until_mono = 0.0
+        self._helper_stream_generation = 0
         self._webrtc_disconnected_since = 0.0
         self._ready_not_ready_since = 0.0
         self._ready_connecting_since = 0.0
@@ -1675,11 +1680,16 @@ class StreamRuntime:
 
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
+            # Anchor the cadence before either network request. Readiness owns
+            # the first slot; status gets only the remaining deadline budget.
+            deadline = time.monotonic() + (0.25 if self._webrtc_connected_once else self._poll_interval_s)
             try:
                 generation = self._control_generation
-                helper_status = self.session.poll_helper_status(timeout_s=0.2)
+                self._poll_ready_state()
+                helper_status = self.session.poll_helper_status(
+                    timeout_s=max(0.001, min(0.2, deadline - time.monotonic())))
                 if generation != self._control_generation or self._recovery_in_progress:
-                    self._poll_stop.wait(self._poll_interval_s)
+                    self._poll_stop.wait(max(0.0, deadline - time.monotonic()))
                     continue
                 self._helper_reachable = helper_status is not None
                 self._update_remote_paused_state(helper_status)
@@ -1687,7 +1697,6 @@ class StreamRuntime:
                 self._track_helper_health(helper_status)
                 self._track_connection_state(helper_status)
                 self._publish_latency_report(helper_status)
-                self._poll_ready_state()
                 if self._pending_recovery_reason:
                     self._request_session_recovery(self._pending_recovery_reason)
                 self._queue_periodic_timeline_snapshot()
@@ -1698,7 +1707,7 @@ class StreamRuntime:
                     self._post_main_thread_event()
             except Exception:
                 logger.exception("Stream poll loop error")
-            self._poll_stop.wait(self._poll_interval_s)
+            self._poll_stop.wait(max(0.0, deadline - time.monotonic()))
 
     def _capture_pump_loop(self) -> None:
         try:
@@ -1828,7 +1837,10 @@ class StreamRuntime:
 
     def _poll_ready_state(self) -> None:
         now = time.monotonic()
-        if now - self._last_ready_poll_ts < 1.0:
+        self._sync_helper_stream_generation(now)
+        fast_poll = self._webrtc_connected_once or self._recovery_in_progress
+        interval = 0.25 if fast_poll else 1.0
+        if now - self._last_ready_poll_ts < interval:
             return
         self._last_ready_poll_ts = now
 
@@ -1838,13 +1850,19 @@ class StreamRuntime:
             self._ready_state = None
             return
 
-        ready = self.signaling.ready_state(signaling_url, session_id)
+        ready = self.signaling.ready_state(signaling_url, session_id, timeout_s=0.1 if fast_poll else 0.4)
+        # A direct helper restart may have overlapped the readiness request.
+        if self._sync_helper_stream_generation(time.monotonic()):
+            return
         if ready is None:
             return
 
         prev_ready = None if self._ready_state is None else self._ready_state.ready
         prev_session_instance = str(self._last_peer_session_instance or "").strip()
         session_instance = self._extract_ready_peer_session_instance(ready.raw)
+        if (ready.ready is False and session_instance and prev_session_instance
+                and session_instance != prev_session_instance):
+            return  # A previous phone session cannot tear down the current one.
 
         if (
             ready.ready
@@ -1874,13 +1892,26 @@ class StreamRuntime:
 
         changed = self._ready_state is None or (self._ready_state.ready != ready.ready)
         self._ready_state = ready
-        if ready.ready is False and self._connection_retry.failures:
+        relisten_armed = (self._webrtc_connected_once and self._ready_since_helper_start
+                          and now >= self._resume_reconnect_until_mono
+                          and not self._recovery_in_progress)
+        if (ready.ready is False and self._connection_retry.failures
+                and now >= self._resume_reconnect_until_mono and not self._recovery_in_progress):
             self._connection_retry.saw_not_ready = True
         if changed:
             self.diagnostics.record("info", "pairing", "Ready state changed", {"ready": ready.ready})
 
+        if (prev_ready is True and ready.ready is False and relisten_armed
+                and self._desired_running
+                and self.session.status.phase in (SessionPhase.RUNNING, SessionPhase.PAUSED)):
+            self._request_session_recovery("ready_false_reconnect_pulse", immediate=True)
+            return
+
         if ready.ready:
             self._ready_not_ready_since = 0.0
+            if (self._webrtc_connected_once and not self._recovery_in_progress
+                    and now >= self._resume_reconnect_until_mono):
+                self._ready_since_helper_start = True
             if session_instance:
                 self._last_peer_session_instance = session_instance
         else:
@@ -1912,12 +1943,29 @@ class StreamRuntime:
                     )
                     self._request_session_recovery("preconnect_ready_false", immediate=True)
 
+    def _reset_relisten_tracking(self, now: float) -> None:
+        self._webrtc_connected_once = False
+        self._ready_since_helper_start = False
+        self._ready_state = None
+        self._last_ready_poll_ts = 0.0
+        self._ready_not_ready_since = 0.0
+        self._resume_reconnect_until_mono = now + RELISTEN_RESUME_WINDOW_S
+
+    def _sync_helper_stream_generation(self, now: float) -> bool:
+        generation = self.helper_control.stream_generation
+        if generation == self._helper_stream_generation:
+            return False
+        self._helper_stream_generation = generation
+        self._reset_relisten_tracking(now)
+        return True
+
     def _reset_health_tracking(self) -> None:
         self._recovery_helper_status = None
         self._media_pipeline_id = None
         self._media_totals = None
         self._media_recovery_pipeline = None
-        self._webrtc_connected_once = False
+        self._helper_stream_generation = self.helper_control.stream_generation
+        self._reset_relisten_tracking(time.monotonic())
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
@@ -1925,6 +1973,7 @@ class StreamRuntime:
         self._ready_connecting_since = 0.0
         self._control_recovery_attempts = 0
         self._control_recovery_progress_mono = 0.0
+        self._control_recovery_exhausted_since = 0.0
         self._stale_main_event_consecutive = 0
         self._last_reconnect_request_ts = 0.0
         self._last_control_udp_rx_ts = 0.0
@@ -2085,6 +2134,9 @@ class StreamRuntime:
             return
 
         now = time.monotonic()
+        self._sync_helper_stream_generation(now)
+        if self.helper_control.stream_generation % 2:
+            return  # A stop/start command is still in flight.
         if helper_status is None or "webrtc_connected" not in helper_status:
             # Only already-observed disconnects run through missing polls.
             for reason in ("webrtc_disconnected_timeout", "control_channel_timeout"):
@@ -2117,6 +2169,16 @@ class StreamRuntime:
         if control_changed:
             self.diagnostics.record("info", "runtime", "Control channel connected={0}".format(control_connected))
 
+        if helper_status.get("control_recovery_exhausted") is True and not control_connected:
+            if self._control_recovery_exhausted_since <= 0.0:
+                self._control_recovery_exhausted_since = now
+            if now - self._control_recovery_exhausted_since >= 3.0:
+                self._request_session_recovery("control_recovery_exhausted", immediate=True)
+                return
+        else:
+            self._control_recovery_exhausted_since = 0.0
+            self._cancel_pending_recovery("control_recovery_exhausted")
+
         if webrtc_connected:
             self._webrtc_connected_once = True
             self._webrtc_disconnected_since = 0.0
@@ -2135,7 +2197,8 @@ class StreamRuntime:
                     "WebRTC disconnected; waiting grace window",
                     {"grace_s": self._webrtc_disconnect_grace_s},
                 )
-            if self._transport_failure_due("webrtc_disconnected_timeout", now):
+            if (helper_status.get("control_recovery_exhausted") is not True
+                    and self._transport_failure_due("webrtc_disconnected_timeout", now)):
                 self._request_session_recovery("webrtc_disconnected_timeout")
                 return
 
@@ -2233,6 +2296,8 @@ class StreamRuntime:
         if self._control_disconnected_since <= 0.0:
             return False
         status = self._recovery_helper_status or {}
+        if status.get("control_recovery_exhausted") is True:
+            return False  # The separate three-second exhaustion clock owns repair.
         attempts, maximum = status.get("control_recovery_attempts"), status.get("control_recovery_max_attempts")
         valid = (type(attempts) is int and type(maximum) is int and 0 < attempts <= maximum)
         fresh = (valid and not status.get("control_recovery_exhausted") and
@@ -2242,6 +2307,10 @@ class StreamRuntime:
                 (elapsed >= CONTROL_REPAIR_PROGRESS_GRACE_S and not fresh))
 
     def _recovery_failure_active(self, reason: str, now: float) -> bool:
+        if reason == "control_recovery_exhausted":
+            return (self._control_recovery_exhausted_since > 0.0
+                    and now - self._control_recovery_exhausted_since >= 3.0
+                    and (self._recovery_helper_status or {}).get("control_recovery_exhausted") is True)
         if reason in ("webrtc_disconnected_timeout", "control_channel_timeout"):
             return self._transport_failure_due(reason, now)
         if reason == "helper_process_exit":
@@ -2267,22 +2336,28 @@ class StreamRuntime:
             now = time.monotonic()
             identity = (str(self.session.status.session_id or self.session.config.session_id or ""),
                         str(self._last_peer_session_instance or ""))
+            # Only the observed event may bypass policy, never its queued retry.
+            fast_recovery = (immediate and not self._pending_recovery_reason
+                             and reason in ("ready_false_reconnect_pulse", "control_recovery_exhausted"))
             new_phone = reason in ("ios_goodbye", "ios_session_instance_changed")
             if new_phone:
                 self._connection_retry.reset()
-            elif not self._pending_recovery_reason:
+            elif not fast_recovery and not self._pending_recovery_reason:
                 self._connection_retry.record_failure(identity, now=now)
                 self._pending_recovery_reason = str(reason)
                 self._next_recovery_allowed_ts = self._connection_retry.next_attempt_mono
             # Recheck the failure on every retry, including immediately before
             # claiming a worker. A newer helper ICE attempt may now own a
             # fresh repair window even while phone proof is still pending.
-            if not new_phone and not self._recovery_failure_active(self._pending_recovery_reason, now):
+            if not fast_recovery and not new_phone and not self._recovery_failure_active(self._pending_recovery_reason, now):
                 self._cancel_pending_recovery(self._pending_recovery_reason)
                 return False
             previous_wait = self._connection_retry.waiting_reason
-            if not self._connection_retry.allowed(identity,
-                    ready=None if self._ready_state is None else self._ready_state.ready,
+            retry_ready = None if self._ready_state is None else self._ready_state.ready
+            if retry_ready is False and now < self._resume_reconnect_until_mono:
+                retry_ready = None  # A late pulse is not renewed phone intent.
+            if not fast_recovery and not self._connection_retry.allowed(identity,
+                    ready=retry_ready,
                     now=now, peer_activity_age=self._peer_activity_age_s(now)):
                 if self._connection_retry.waiting_reason != previous_wait:
                     self.diagnostics.record("warning", "runtime", "Session recovery waiting", {
@@ -2352,8 +2427,19 @@ class StreamRuntime:
         try:
             with self._lock:
                 if self._desired_running:
+                    self._reset_relisten_tracking(time.monotonic())
                     self._invalidate_live_controls()
                     self.session.stop_session()
+            # Keep the existing recovery owner while the receiver replaces its
+            # peer connection. No offer may be sent during the false pulse.
+            if reason == "ready_false_reconnect_pulse":
+                while self._desired_running and not self._poll_stop.is_set():
+                    self._poll_ready_state()
+                    if self._ready_state is not None and self._ready_state.ready is True:
+                        break
+                    self._poll_stop.wait(0.1)
+            with self._lock:
+                if self._desired_running and not self._poll_stop.is_set():
                     success = self.session.start_session(
                         session_id=session_id,
                         signaling_url=signaling_url,

@@ -45,6 +45,8 @@ class HelperControlClient:
         self._lock = threading.RLock()
         self._recv_buffer = bytearray()
         self._pending_response: Optional[str] = None
+        # Includes direct bench stop/start commands that bypass StreamRuntime.
+        self.stream_generation = 0
 
     def is_connected(self) -> bool:
         return self._socket is not None
@@ -177,19 +179,29 @@ class HelperControlClient:
         signaling_url: Optional[str] = None,
         timeout_s: float = 20.0,
     ) -> Optional[ControlResponse]:
-        return self.send_command(
-            "start",
-            config=config,
-            session_id=session_id,
-            signaling_url=signaling_url,
-            timeout_s=timeout_s,
-        )
+        with self._lock:
+            self.stream_generation += 1
+            try:
+                return self.send_command(
+                    "start",
+                    config=config,
+                    session_id=session_id,
+                    signaling_url=signaling_url,
+                    timeout_s=timeout_s,
+                )
+            finally:
+                self.stream_generation += 1
 
     def configure(self, config: StreamConfig, timeout_s: float = 5.0) -> Optional[ControlResponse]:
         return self.send_command("configure", config=config, timeout_s=timeout_s)
 
     def stop(self, timeout_s: float = 5.0) -> Optional[ControlResponse]:
-        return self.send_command("stop", timeout_s=timeout_s)
+        with self._lock:
+            self.stream_generation += 1
+            try:
+                return self.send_command("stop", timeout_s=timeout_s)
+            finally:
+                self.stream_generation += 1
 
     def pause(self, timeout_s: float = 5.0) -> Optional[ControlResponse]:
         return self.send_command("pause", timeout_s=timeout_s)
