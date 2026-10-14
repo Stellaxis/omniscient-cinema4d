@@ -1,0 +1,146 @@
+WS24 — C4D build 39 relisten guard — 2026-10-14
+
+Result: build 38 is statically exposed to the restart loop seen in Maya.
+Build 39 guards readiness by helper lifetime, a six-second resume window,
+fresh connected/ready proof, and explicit phone session identity. No Cinema 4D
+was launched; no installed plugin, preference, iOS source or live source checkout
+was changed. Only the authorized performance-release-39 directory was written
+in the live checkout. No native build, install or push was performed.
+
+Analysis (baseline lines refer to ca6a866, build 38):
+- Omniscient/lib/stream/runtime.py:1888-1891 accepts any true->false edge once
+  _webrtc_connected_once is true, with no post-restart deadline or fresh-ready
+  proof. runtime.py:1932 resets that flag on recovery but retains _ready_state;
+  runtime.py:2144 sets it true as soon as the replacement helper connects.
+  runtime.py:2418 invokes the incomplete reset after a successful restart.
+- runtime.py:2301-2302 gives each newly observed pulse an initial fast bypass.
+  A successful stop/start is not a failed retry. Repeated late false/true pulses
+  can therefore restart successive healthy helpers despite the build-38 bounds
+  on failed starts. This is a code-level exposure, not a reproduced C4D phone run.
+- The WS23 packet's evidence shows Maya stops at 23:49:40.87, :45.60, :49.98,
+  :54.51 and :58.39 UTC, each 1-4 seconds after the preceding helper connected;
+  receiver false scheduling precedes each stop by about 0.2-0.3 seconds.
+  The packet attributes these pulses to the previous peer. That attribution is
+  plausible timing evidence; C4D has not independently established peer ownership.
+- The shared bench's bench_fault_worker.py:209-224 calls client.stop/start
+  directly. It bypasses runtime recovery and would retain the old connected flag.
+- Frozen Blender pairing_tick.py:711 requires prev_ready and
+  webrtc_was_connected; startup.py:134 resets connection proof per lifetime.
+  pairing_tick.py:717 and :796 assign a six-second resume window. Inspection of
+  ui/streamPanel.py:151-157 shows that window is UI state, not an existing pulse
+  suppression check. Build 39 uses the same duration as the requested explicit
+  lifecycle guard; it does not claim Blender already has that hard guard.
+
+Implementation (current source lines):
+- runtime.py:1838 synchronizes helper control start/stop generations before
+  readiness polling, and :1855 discards a response overlapping a generation change.
+- runtime.py:1863 rejects explicitly mismatched false session instances before
+  updating readiness or retry state. A new true session keeps the prior handoff path.
+- runtime.py:1895 and :1912 require new helper connection proof and a fresh true
+  poll after the six-second window. Cached true from the prior lifetime, true
+  observed before connection, and true observed only inside the window cannot arm
+  a pulse. Guard expiry alone cannot manufacture an eligible falling edge.
+- runtime.py:1946 clears readiness and connection proof and starts the window;
+  :1954 observes all control-client lifetime boundaries; :1967 resets on start ACK;
+  :2427 disarms before runtime recovery stops the old helper.
+- helper_control_client.py:182 and :199 increment stream_generation before and
+  after start/stop under the existing RLock (including failure/exception exits).
+  Odd generations denote in-flight commands; runtime.py:2136 ignores their
+  connection statuses. This covers bench restarts and negotiation recovery too.
+- runtime.py:2340 retains the build-38 initial-event-only fast bypass. Guarded
+  false pulses cannot reset the retry budget through allowed() (:2356).
+  The three-second exhaustion backup remains at :2175 and is not suppressed.
+  OMNISCIENT_C4D_POST_DRAW_PUBLISH and other flag defaults are unchanged.
+
+Changed files:
+  Omniscient/lib/stream/runtime.py
+  Omniscient/lib/stream/helper_control_client.py
+  test/test_stream_relisten.py
+  scripts/package_build39.py
+  docs/c4d-relisten-build39.txt
+
+Packaged source commit: 0d4bf6f121eee62c1763774e10c3f02aa54a1800 (clean).
+The following documentation commit changes only this report.
+
+Checks and commands, run in the authorized worktree:
+Before EVERY test, packaging and package-verification run the following gate
+was used. No matching bench was present at these checks; no process was stopped
+except the test process started for this task.
+  ws24_waited=0
+  while ps -axo command | grep -E '^caffeinate -ims python scripts/acceptance/bench.py'; do
+    if [ "$ws24_waited" -ge 9000 ]; then exit 124; fi
+    sleep 60
+    ws24_waited=$((ws24_waited + 60))
+  done
+
+  nice -n 15 env PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider test/test_stream_relisten.py -q
+  Result: 20 passed in 0.12s. Includes (a) late false after direct bench restart,
+  process-exit recovery and negotiation/status recovery; no restart or retry-budget
+  renewal, (b) stable genuine pulse -> one stop and one start on true, (c) explicit
+  old-session false after pulse recovery -> no second restart, inside and outside
+  the window, (d) all inherited pulse/exhaustion, flapping, unknown/HTTP-error,
+  cadence, failed-start retry bounds and preconnect checks.
+
+  nice -n 15 env PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider test/test_stream_latency_parity.py -k 'status_timeout_retains or late_status_cannot or response_type_mismatch or recovery_discards_old_work' -q
+  Result: 5 passed, 26 deselected in 0.11s. Existing control-client framing,
+  timeout/stop and recovery-generation checks, needed for the changed client.
+
+  nice -n 15 env PYTHONDONTWRITEBYTECODE=1 python3 scripts/package_build39.py
+  Result: exit 0; archive layout/manifest audit, 30 Python files matching the
+  worktree, exact build-35 bridge and normalized helper payload all passed.
+
+  python3 -I /Users/raphael/Documents/GitHub/Omniscient/omniscient-maya/scripts/acceptance/sign_helper.py <staged helper>
+  Executed by the nice packaging process before hashing. Result: exit 0;
+  Apple Development signature, identifier com.omniscient.helper, strict verify
+  and designated requirement passed. Re-signing changes the helper's signature
+  bytes and hash, not its compiled payload. Helper provenance records both hashes.
+
+  nice -n 15 env PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY' ... PY
+  Independent inline verification: audit_archive(), every SHA256SUMS entry,
+  candidate 39/clean source pin, 30 Python files, exact bridge bytes, normalized
+  helper payload, codesign --verify --strict, and codesign -dvvv -r- all passed.
+  The extracted helper's Development authority, identifier and CDHash were checked.
+  No helper executable was run. Full result is in package-verification.log.
+
+  git diff --check
+  Result: exit 0.
+
+During development, one old retry mock hung after readiness was intentionally
+cleared; the owned pytest process was interrupted (4 passed, exit 2). Two subsequent
+runs each had 19 passed/1 failed because the same exhaustion fixture did not poll
+fresh readiness before retries/final limit checks. The fixture now models those
+polls; final results above passed. First packaging audit rejected stale unsigned
+helper provenance; corrected provenance and the final audit passed. Failed archive,
+interrupted log, scratch extractions and signing stages were moved with mv to Trash.
+
+Package:
+  /Users/raphael/Documents/GitHub/Omniscient/omniscient-cinema4d/output/performance-release-39/Omniscient_c4d_v1.0.2-macos-arm64-stream.zip
+  archive SHA-256: c706491c0b34555c99a562eacc9993ee3dd42141aa7969372e82d209d1a5cd1e
+  native bridge SHA-256: 1063ea7d7fa64beae0dec84c5c0c7df1cdcb0cdeeee4a672289e35d7cbb09810
+  signed helper SHA-256: 21bb9fa38c1a8e62827fbab9ffbe96890f353c4d9aaa8fa8a790c899275129c5
+  helper CDHash: af5a20274af8327eb1b8faf356e45d96e85bce1c
+  original helper SHA-256: 46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3e6dd3
+  Records beside ZIP: SHA256SUMS, build-evidence.json, archive-named manifest JSON,
+  helper-signing.log and build-record.txt (a copy of this report).
+  The original helper was ad-hoc signed. The required Development signature is
+  the only departure from exact helper bytes; C4D native bridge bytes are exact.
+
+Retained worktree logs (output/ws24/):
+  relisten-tests-final.log, control-regressions.log, base-helper-signature.log,
+  package-build39.log, package-verification.log.
+Cleanup: mv only, no rm. Intermediates are in ~/.Trash/ws24-c4d-relisten-intermediates,
+~/.Trash/ws24-build39-gmltt047, ~/.Trash/ws24-build39-xn40naws, and
+~/.Trash/ws24-verify-2fq4ks7m. No task scratch remains in the worktree.
+
+Remaining risks / phone verification:
+- No physical C4D run. Verify producer-stall still gives helper stop <=1.5s after
+  an eligible false edge, a fresh offer, control reopening <=3s and fresh presentation
+  <=4s after stall end. Repeat bench helper restart/negotiation/restart-under-load;
+  no autonomous stop/start cycle and no control-callback leak should occur.
+- Genuine relistens during the six-second guard intentionally do not take the
+  fast path; the unchanged three-second exhaustion backup remains available.
+- Phone session_instance identifies a phone session, not every RTCPeerConnection.
+  A missing/same-session false pulse after the guard and a fresh true remains
+  indistinguishable from genuine relisten intent. A receiver generation-tagging or
+  cancellation fix may still be needed if physical runs show later stale callbacks.
+  No receiver code was changed.
