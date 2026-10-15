@@ -1,4 +1,5 @@
 """Argument/output-layout tests only: no apps, helpers, devices or builds."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -357,3 +358,20 @@ def test_cycle_scene_commands_are_owned_and_cleanup_faults_documents(tmp_path):
             instance.execute({'action':'finish'})
             assert killed==['old'] and closed and not instance.bench_documents
         finally:runner.sys.modules.pop('c4d_worker',None)
+
+
+def test_shipped_helper_accepts_frozen_listed_candidate_and_rejects_others(tmp_path, monkeypatch):
+    shipped = tmp_path / 'omniscient-helper'
+    shipped.write_bytes(b'candidate helper')
+    digest = hashlib.sha256(b'candidate helper').hexdigest()
+    assert runner.check_shipped_helper(next(iter(runner.FROZEN_HELPER_SHAS)), shipped, None) == 'frozen'
+    monkeypatch.setenv(runner.CANDIDATE_HELPER_ENV, 'other, ' + digest)
+    assert runner.check_shipped_helper(digest, shipped, None) == 'candidate'
+    shipped.write_bytes(b'tampered')
+    with pytest.raises(RuntimeError, match='candidate helper bytes differ'):
+        runner.check_shipped_helper(digest, shipped, None)
+    monkeypatch.delenv(runner.CANDIDATE_HELPER_ENV)
+    identity = SimpleNamespace(code_digest=lambda path: 'not-frozen', FROZEN_HELPER_CODE_DIGEST='frozen')
+    monkeypatch.setattr(runner, 'bench_module', lambda root, name: identity)
+    with pytest.raises(RuntimeError, match='differs from the frozen'):
+        runner.check_shipped_helper(digest, shipped, None)

@@ -26,6 +26,8 @@ FROZEN_HELPER_SHA = '46b70a92a6d63d588f1a445542734c4715600d2b1f40ce2e681a1032ae3
 # identical __TEXT/__DATA/__LINKEDIT bytes, only the code signature differs. Evidence:
 # omniscient-maya/output/helper-rc-03s4/shipped-helper-resign-evidence.md
 FROZEN_HELPER_SHAS = {FROZEN_HELPER_SHA, '21bb9fa38c1a8e62827fbab9ffbe96890f353c4d9aaa8fa8a790c899275129c5'}
+# Release candidates ship a newer helper: list their exact shipped helper sha256 (comma-separated) to bench them.
+CANDIDATE_HELPER_ENV = 'OMNISCIENT_BENCH_C4D_CANDIDATE_HELPER_SHA256'
 sys.path.insert(0, str(ROOT / 'scripts/acceptance'))
 from archive_support import extract_package
 from device_support import BUNDLE, device_call, redact, select_phone, stop_owned, validate_app
@@ -173,6 +175,22 @@ def stop_owned_group(process):
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+
+
+def check_shipped_helper(helper_sha256, shipped, maya_root):
+    """Return how the shipped helper is accepted: frozen bytes, frozen code re-signed, or a listed candidate."""
+    if helper_sha256 in FROZEN_HELPER_SHAS:
+        return 'frozen'
+    candidates = {value.strip() for value in os.environ.get(CANDIDATE_HELPER_ENV, '').split(',') if value.strip()}
+    if helper_sha256 in candidates:
+        if hashlib.sha256(Path(shipped).read_bytes()).hexdigest() != helper_sha256:
+            raise RuntimeError('C4D candidate helper bytes differ from the package manifest')
+        return 'candidate'
+    # Any re-signing changes the sha256; compare the code itself (signature excluded).
+    identity = bench_module(maya_root, 'helper_identity')
+    if identity.code_digest(shipped) != identity.FROZEN_HELPER_CODE_DIGEST:
+        raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
+    return 'frozen-code'
 
 
 def latency_sandbox(root=None):
@@ -458,13 +476,8 @@ def main(argv=None):
         plugin, manifest = extract_package(saved_package, temporary / 'prefs/plugins')
         report.update(package_sha256=hashlib.sha256(saved_package.read_bytes()).hexdigest(), package_manifest=manifest)
         report['helper_sha256'] = manifest['artifacts']['helper']['sha256']
-        if report['helper_sha256'] not in FROZEN_HELPER_SHAS:
-            # Any re-signing changes the sha256; compare the code itself (signature excluded).
-            identity = bench_module(args.maya_root, 'helper_identity')
-            shipped = plugin / 'runtime/macos-arm64/bin/omniscient-helper'
-            report['helper_code_digest'] = identity.code_digest(shipped)
-            if report['helper_code_digest'] != identity.FROZEN_HELPER_CODE_DIGEST:
-                raise RuntimeError('C4D helper differs from the frozen Blender 3.0.28 shared-bench artifact')
+        report['helper_identity'] = check_shipped_helper(
+            report['helper_sha256'], plugin / 'runtime/macos-arm64/bin/omniscient-helper', args.maya_root)
         worker_dir = temporary / 'worker/OmniscientLatency'
         worker_dir.mkdir(parents=True)
         for source, destination in ((HERE / 'c4d_latency_worker.py', 'c4d_latency_worker.pyp'),
