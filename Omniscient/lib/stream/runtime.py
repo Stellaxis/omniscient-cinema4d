@@ -2825,7 +2825,7 @@ class StreamRuntime:
 
             if self._handle_scan_mesh_packet(data):
                 self.diagnostics.increment("control_messages_received")
-                if not self._should_pump_capture():
+                if (not self._should_pump_capture()) or self.actions.action_queue.has_items():
                     self._post_main_thread_event()
                 continue
 
@@ -2840,7 +2840,9 @@ class StreamRuntime:
                 else:
                     self.session.handle_control_message(text)
                 self.diagnostics.increment("control_messages_received")
-                if not self._should_pump_capture():
+                # Controls use the existing single-pending-event guard; do not
+                # wait for the capture clock's next ticket to drain them.
+                if (not self._should_pump_capture()) or self.actions.action_queue.has_items():
                     self._post_main_thread_event()
             except Exception:
                 self.diagnostics.record("warning", "control", "Failed to parse control UDP payload")
