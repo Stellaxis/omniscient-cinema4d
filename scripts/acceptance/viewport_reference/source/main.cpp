@@ -5,12 +5,50 @@
 #include "maxon/gfx_image_colorprofile.h"
 #include "maxon/gfx_image_pixelformats.h"
 #include <cstdint>
+#include <chrono>
+#include <mutex>
+#include <sstream>
 #include <cstdlib>
 #include <fstream>
 #include <string>
 #include <vector>
 using namespace cinema;
 namespace {
+std::mutex drawMutex;
+std::vector<std::string> drawEvents;
+class DrawProbe final : public SceneHookData {
+public:
+ static NodeData* Alloc() { return NewObjClear(DrawProbe); }
+ Bool Draw(BaseSceneHook* node, BaseDocument* doc, BaseDraw* bd, BaseDrawHelp* bh,
+           BaseThread* bt, SCENEHOOKDRAW flags) override {
+  if (flags == SCENEHOOKDRAW::DRAW_PASS) {
+   auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+     std::chrono::system_clock::now().time_since_epoch()).count();
+   std::ostringstream line;
+   line << "{\"epoch_ns\":" << ns << ",\"document\":" << reinterpret_cast<uintptr_t>(doc)
+        << ",\"view\":" << reinterpret_cast<uintptr_t>(bd) << "}\n";
+   std::lock_guard<std::mutex> guard(drawMutex);
+   drawEvents.push_back(line.str());
+  }
+  return SceneHookData::Draw(node, doc, bd, bh, bt, flags);
+ }
+};
+class ProbeWriter final : public MessageData {
+public:
+ Int32 GetTimer() override { return 100; }
+ Bool CoreMessage(Int32 id, const BaseContainer& bc) override {
+  const char* root = std::getenv("C4D_ACCEPTANCE_RUN_DIR");
+  if (root) {
+   std::vector<std::string> events;
+   { std::lock_guard<std::mutex> guard(drawMutex); events.swap(drawEvents); }
+   if (!events.empty()) {
+    std::ofstream output(std::string(root) + "/host-redraw.jsonl", std::ios::app);
+    for (const auto& event : events) output << event;
+   }
+  }
+  return true;
+ }
+};
 class Reference final : public CommandData {
 public:
  Bool Execute(BaseDocument* doc, GeDialog* parentManager) override {
@@ -47,7 +85,10 @@ public:
 };
 }
 cinema::Bool cinema::PluginStart() {
- return RegisterCommandPlugin(1098973, "Matrix independent viewport reference"_s,
+ return RegisterSceneHookPlugin(1098974, "Matrix independent draw probe"_s, PLUGINFLAG_HIDE,
+   DrawProbe::Alloc, EXECUTIONPRIORITY_GENERATOR, 1) &&
+  RegisterMessagePlugin(1098975, "Matrix independent draw log"_s, 0, NewObjClear(ProbeWriter)) &&
+  RegisterCommandPlugin(1098973, "Matrix independent viewport reference"_s,
    0, nullptr, "Test-only BaseDraw readback"_s, NewObjClear(Reference));
 }
 void cinema::PluginEnd() {}

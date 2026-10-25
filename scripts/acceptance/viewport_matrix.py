@@ -60,6 +60,35 @@ def register_worker():
     import c4d
     from c4d_worker import AcceptanceWorker, RUN_DIR, bootstrap
 
+    def mac_window_state():
+        """Read-only host visibility evidence; never activate or alter a window."""
+        if sys.platform != 'darwin':
+            return None
+        import ctypes
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        ptr = ctypes.c_void_p
+        objc.objc_getClass.argtypes, objc.objc_getClass.restype = [ctypes.c_char_p], ptr
+        objc.sel_registerName.argtypes, objc.sel_registerName.restype = [ctypes.c_char_p], ptr
+        sel = lambda name: objc.sel_registerName(name.encode())
+        obj = ctypes.CFUNCTYPE(ptr, ptr, ptr)(('objc_msgSend', objc))
+        number = ctypes.CFUNCTYPE(ctypes.c_uint64, ptr, ptr)(('objc_msgSend', objc))
+        flag = ctypes.CFUNCTYPE(ctypes.c_bool, ptr, ptr)(('objc_msgSend', objc))
+        item = ctypes.CFUNCTYPE(ptr, ptr, ptr, ctypes.c_uint64)(('objc_msgSend', objc))
+        string = ctypes.CFUNCTYPE(ctypes.c_char_p, ptr, ptr)(('objc_msgSend', objc))
+        app = obj(objc.objc_getClass(b'NSApplication'), sel('sharedApplication'))
+        windows = obj(app, sel('windows'))
+        rows = []
+        for i in range(number(windows, sel('count'))):
+            window = item(windows, sel('objectAtIndex:'), i)
+            title = string(obj(window, sel('title')), sel('UTF8String'))
+            screen = obj(window, sel('screen'))
+            screen_name = string(obj(screen, sel('localizedName')), sel('UTF8String'))
+            rows.append({'level': number(window, sel('level')), 'screen': (screen_name or b'').decode('utf8', errors='replace'), 'title': (title or b'').decode('utf8', errors='replace'),
+                         'visible': bool(flag(window, sel('isVisible'))),
+                         'miniaturized': bool(flag(window, sel('isMiniaturized'))),
+                         'occlusion_visible': bool(number(window, sel('occlusionState')) & 2)})
+        return {'application_active': bool(flag(app, sel('isActive'))), 'windows': rows}
+
     class MatrixWorker(AcceptanceWorker):
         def __init__(self):
             super().__init__()
@@ -185,6 +214,10 @@ def register_worker():
             try:
                 if action == 'matrix_setup':
                     self.runtime.stop_stream()
+                    if os.environ.get('C4D_MATRIX_ACTIVITY') == 'disabled':
+                        self.runtime._capture_activity.set_active(False)
+                        self.runtime._capture_activity = type('NoActivity', (), {
+                            'set_active': lambda self, requested: None})()
                     os.environ['OMNISCIENT_SESSION_ID'] = 'matrix-' + secrets.token_hex(8)
                     for doc in self.owned:
                         c4d.documents.KillDocument(doc)
@@ -277,7 +310,7 @@ def register_worker():
                 try:
                     commands = {str(p.GetID()): p.GetName() for p in
                                 c4d.plugins.FilterPluginList(c4d.PLUGINTYPE_COMMAND, True)
-                                if any(s in p.GetName().lower() for s in ('redshift', 'viewport', 'ipr'))}
+                                if any(s in p.GetName().lower() for s in ('redshift', 'view', 'ipr'))}
                     dump(RUN_DIR / 'viewport-commands.json', commands)
                 except Exception as error:
                     dump(RUN_DIR / 'viewport-commands.json', {'inventory_error': str(error)})
@@ -285,10 +318,14 @@ def register_worker():
             snapshot['session'].pop('last_helper_status', None)
             doc = c4d.documents.GetActiveDocument()
             capture = self.runtime.session.viewport_capture
+            try:
+                capture_document_ready = capture._capture_document == doc and capture._last_good_frame is not None
+            except ReferenceError:
+                capture_document_ready = False
             if doc is None and self.finished:
                 return {'sequence': self.sequence, 'observed_at': time.time(),
                         'command_id': self.command_id, 'error': '', 'finished': True}
-            return {'sequence': self.sequence, 'observed_at': time.time(), 'command_id': self.command_id,
+            return {'sequence': self.sequence, 'observed_at': time.time(), 'observed_mono': time.monotonic(), 'command_id': self.command_id,
                     'error': self.error, 'finished': self.finished, 'c4d_version': c4d.GetC4DVersion(),
                     'runtime_module_paths': self.runtime_module_paths,
                     'production_message_plugin_registered': self.production_message_plugin_registered,
@@ -300,6 +337,11 @@ def register_worker():
                     'counters': snapshot['counters'], 'session': snapshot['session'],
                     'capture_stats': capture.stats.to_dict(),
                     'capture_running': capture.is_running(),
+                    'capture_document_ready': capture_document_ready,
+                    'mac_window_state': mac_window_state(),
+                    'activity_active': getattr(self.runtime._capture_activity, 'active', False),
+                    'capture_identity': (capture._captured_pose or {}).get('identity'),
+                    'last_fresh_publish_mono': capture.last_fresh_publish_mono,
                     'native': capture._native_boundary.snapshot(),
                     'viewport_source': capture._last_color_source,
                     'helper_alive': self.runtime.helper_process.is_running(),
@@ -455,8 +497,9 @@ class Host:
         dump(self.output / 'ui-request.json', request)
         print('[UI] ' + json.dumps(request), flush=True)
         end = time.monotonic() + self.ui_timeout
+        observations = []
         while time.monotonic() < end:
-            self.state()
+            observations.append(self.state())
             path = self.output / 'ui-response.json'
             if path.exists():
                 response = json.loads(path.read_text())
@@ -464,6 +507,8 @@ class Host:
                     with (self.output / 'ui-journal.jsonl').open('a') as log:
                         log.write(json.dumps({'request': request, 'response': response}) + '\n')
                     if response.get('verified') and response.get('evidence'):
+                        dump(self.output / ('ui-observations-' + str(self.ui_id) + '.json'), observations)
+                        response['_observations'] = observations
                         return response
                     raise NotImplementedError('UI action not verified: ' + str(response))
             time.sleep(.1)
@@ -487,6 +532,9 @@ class Host:
 
 
 def verdict(metrics, row):
+    if metrics.get('window_state') and (metrics.get('window_state_verified') is False
+                                       or metrics.get('activity_state_verified') is False):
+        return 'OBSERVE'  # A different OS state cannot qualify the requested control.
     content = metrics.get('content', {})
     if (metrics.get('failure') or metrics.get('exception_storm')
             or metrics.get('rate_pass') is False
@@ -560,17 +608,34 @@ def run_row(host, row, args, exchange=None):
         end = time.monotonic() + 25
         while time.monotonic() < end:
             before = host.state()
-            if before.get('viewport_source') == 'native' and before['capture_stats']['frames_written'] > 5:
+            if (before.get('viewport_source') == 'native' and before.get('capture_document_ready')
+                    and before['capture_stats']['frames_written'] > 5):
                 break
             if receiver and receiver.poll() is not None:
                 raise NotImplementedError('Local WebRTC peer exited; inspect local-receiver.log')
             time.sleep(.1)
-        if before.get('viewport_source') != 'native':
-            raise NotImplementedError('Native color source not established: ' + str(before.get('viewport_source')))
+        if before.get('viewport_source') != 'native' or not before.get('capture_document_ready'):
+            raise NotImplementedError('Native color source for the active document not established: ' + str(before.get('viewport_source')))
         native = before.get('native', {})
         if not native.get('available') or len(native.get('loaded_bridge_images', [])) != 1:
             raise NotImplementedError('Exactly one available packaged native bridge is required')
+        baseline_seconds = float(os.environ.get('C4D_MATRIX_BASELINE_HOLD_S', '0'))
+        if baseline_seconds:
+            baseline_samples = host.hold(baseline_seconds)
+            dump(folder / 'baseline-samples.json', baseline_samples)
+            first_baseline, before = baseline_samples[0], baseline_samples[-1]
+            metrics['baseline_capture_fps'] = (
+                before['capture_stats']['frames_written'] - first_baseline['capture_stats']['frames_written']
+            ) / (before['observed_at'] - first_baseline['observed_at'])
         dump(folder / 'before.json', before)
+        if args.window_state:
+            host.ui('Measure window state: ' + args.window_state +
+                    '. Keep this state throughout the upcoming change and timed hold.', row)
+            metrics['window_state'] = args.window_state
+            metrics['activity'] = os.environ.get('C4D_MATRIX_ACTIVITY', 'enabled')
+        change_before = host.state()
+        phone_before = exchange.state()[0] if exchange else None
+        mutation_started = time.time()
         applied = host.send('matrix_apply', row=row)
         metrics['change_ack_s'] = applied['_ack_elapsed_s']
         if metrics['change_ack_s'] > 2:
@@ -585,6 +650,7 @@ def run_row(host, row, args, exchange=None):
             metrics['driver_traceback'] = result.get('traceback')
             return metrics
         response = host.ui(row['ui'], row) if row.get('ui') else {}
+        mutation_started = response.get('action_epoch_s', mutation_started)
         if response.get('skip_reason'):
             metrics['unsupported'] = response['skip_reason']
             return metrics
@@ -595,11 +661,17 @@ def run_row(host, row, args, exchange=None):
                 return metrics
         # Three-second recovery allowance, then a full >=10-second hold.
         recovery = host.hold(3)
-        phone_before = exchange.state()[0] if exchange else None
         samples = host.hold(args.hold)
         phone_after = exchange.state()[0] if exchange else None
         dump(folder / 'recovery.json', recovery)
         dump(folder / 'samples.json', samples)
+        if os.environ.get('C4D_MATRIX_GUI_GATE') == '1':
+            metrics['concurrent_maya_pids'] = subprocess.run(
+                ['pgrep', '-f', 'maya2026/Maya.app/Contents/MacOS/Maya'],
+                capture_output=True, text=True).stdout.split()
+            if metrics['concurrent_maya_pids']:
+                metrics['impossible'] = 'Maya GUI started after C4D admission; this hold cannot establish isolated qualification'
+                return metrics
         first, last = samples[0], samples[-1]
         if row.get('verify_ipr') and not last.get('redshift_viewport_ipr'):
             metrics['impossible'] = 'Redshift viewport IPR did not become active; inspect renderer availability'
@@ -612,11 +684,90 @@ def run_row(host, row, args, exchange=None):
                        heartbeat_max_age_s=max(time.time() - last['observed_at'], 0),
                        before_view=before['active_view'], after_view=last['active_view'],
                        before_document=before['document'], after_document=last['document'])
+        first_native, last_native = (s['native'].get('perf_counters', {}) for s in (first, last))
+        metrics['native_publish_fps'] = (last_native.get('cache_publish_updates', 0) -
+                                         first_native.get('cache_publish_updates', 0)) / elapsed
+        metrics['native_capture_fps'] = (last['capture_stats']['native_frames_captured'] -
+                                         first['capture_stats']['native_frames_captured']) / elapsed
+        if args.window_state:
+            metrics['fresh_publish_max_age_s'] = max(
+                s['observed_mono'] - s['last_fresh_publish_mono'] for s in samples)
+            metrics['fresh_cadence_pass'] = (metrics['native_publish_fps'] >= .9 * nominal
+                                              and metrics['fresh_publish_max_age_s'] <= 2)
+            if not metrics['fresh_cadence_pass']:
+                metrics['failure'] = 'Fresh native publication cadence/age failed; repeated shared-memory writes are recorded separately'
+            window_checks = []
+            for sample in recovery + samples:
+                windows = (sample.get('mac_window_state') or {}).get('windows', [])
+                main = next((w for w in windows if w['title'].endswith(' - Main')), None)
+                valid = bool(main) and (
+                    (main['occlusion_visible'] and not main['miniaturized']) if args.window_state == 'visible' else
+                    (main['visible'] and not main['occlusion_visible'] and not main['miniaturized']) if args.window_state == 'covered' else
+                    main['miniaturized'])
+                window_checks.append(bool(valid))
+            metrics['window_state_verified'] = all(window_checks)
+            metrics['activity_active_during_hold'] = all(s.get('activity_active') for s in samples)
+            requested_activity = os.environ.get('C4D_MATRIX_ACTIVITY', 'enabled') != 'disabled'
+            metrics['activity_state_verified'] = all(bool(s.get('activity_active')) == requested_activity for s in samples)
+            if not metrics['activity_state_verified']:
+                metrics['impossible'] = 'Observed scoped activity does not match the requested control'
+            if not metrics['window_state_verified']:
+                metrics['impossible'] = 'Native NSWindow observations did not verify the requested window state throughout recovery and hold'
+        identities = [s.get('capture_identity') for s in recovery + samples]
+        original = before.get('capture_identity')
+        if row.get('expected_binding') == 'stays_bound':
+            metrics['stays_bound'] = bool(original) and all(i and i[:2] == original[:2] for i in identities)
+            if not metrics['stays_bound']:
+                metrics['failure'] = 'Capture moved away from its usable bound view'
+        if row['id'] in ('C03', 'E06'):
+            # Computer Use may spend seconds obtaining its post-action screenshot.
+            # The UI wait already polls the worker: retain those observations so
+            # that screenshot latency cannot inflate measured rebind latency.
+            operation_samples = [s for s in response.get('_observations', [])
+                                 if s.get('observed_at', 0) >= mutation_started] + recovery + samples
+            metrics['session_alive'] = (before['pairing']['session_id'] == last['pairing']['session_id']
+                and all(s['capture_running'] and s['helper_alive'] for s in operation_samples))
+            if not metrics['session_alive']:
+                metrics['failure'] = 'Stream session stopped during view recovery'
+            final_identity = last.get('capture_identity')
+            rebound = [s['observed_at'] - mutation_started for s in operation_samples
+                       if final_identity and s.get('capture_identity') and
+                       s['capture_identity'][:2] == final_identity[:2]]
+            metrics['rebind_s'] = min(rebound, default=None)
+            metrics['rebound'] = bool(original and final_identity and original[:2] != final_identity[:2])
+            if not metrics['rebound'] or metrics['rebind_s'] is None or metrics['rebind_s'] > 3:
+                metrics['failure'] = 'Bound view did not recover within three seconds'
+        probe = host.output / 'host-redraw.jsonl'
+        if probe.exists():
+            events = [json.loads(line) for line in probe.read_text().splitlines()]
+            start, end = first['observed_at'], last['observed_at']
+            events = [e for e in events if start <= e['epoch_ns'] / 1e9 <= end]
+            times = sorted(e['epoch_ns'] / 1e9 for e in events)
+            metrics['host_redraw'] = {'draw_pass_count': len(events),
+                'draw_pass_fps': len(events) / elapsed,
+                'max_draw_gap_s': max((b - a for a, b in zip([start] + times, times + [end])), default=elapsed),
+                'source': 'independent SDK SceneHookData DRAW_PASS timestamps'}
+            dump(folder / 'host-redraw-events.json', events)
+            all_events = [json.loads(line) for line in probe.read_text().splitlines()]
+            recovery_times = sorted(e['epoch_ns'] / 1e9 for e in all_events
+                                    if mutation_started <= e['epoch_ns'] / 1e9 <= start)
+            recovery_elapsed = start - mutation_started
+            metrics['host_redraw_recovery'] = {'elapsed_s': recovery_elapsed,
+                'draw_pass_count': len(recovery_times),
+                'draw_pass_fps': len(recovery_times) / max(.001, recovery_elapsed),
+                'max_draw_gap_s': max((b - a for a, b in zip(
+                    [mutation_started] + recovery_times, recovery_times + [start])), default=recovery_elapsed)}
+            if args.window_state:
+                metrics['native_publish_recovery_fps'] = (
+                    first_native.get('cache_publish_updates', 0) -
+                    change_before['native'].get('perf_counters', {}).get('cache_publish_updates', 0)
+                ) / max(.001, recovery_elapsed)
         metrics['heartbeat_max_age_s'] = max(row.get('heartbeat_age_s', 0) for row in recovery + samples)
         if metrics['heartbeat_max_age_s'] > 2:
             metrics['failure'] = 'C4D main-thread heartbeat exceeded two seconds'
         result = host.send('matrix_snapshot', timeout=2, folder=row['id'],
-                           reference_index=response.get('reference_index', last['active_view']))
+                           reference_index=(before['active_view'] if row.get('expected_binding') == 'stays_bound'
+                                            else response.get('reference_index', last['active_view'])))
         metrics['snapshot_result'] = result.get('action_result')
         metrics['content'] = compare_images(folder)
         metrics['checks'] = {'cadence': metrics['rate_pass'],
@@ -677,6 +828,8 @@ def main():
     parser.add_argument('--core-modules-only', action='store_true', help='Optional startup diagnostic; may exclude preference plugins in some C4D builds')
     parser.add_argument('--ui-timeout', type=float, default=0, help='Wait for explicit Computer Use UI journal replies (seconds)')
     parser.add_argument('--visible-ui', action='store_true', help='Require GUI confirmation of an unobscured Main viewport before streaming')
+    parser.add_argument('--window-state', choices=('visible', 'covered', 'minimized'),
+                        help='Request a verified GUI window state before the timed mutation')
     parser.add_argument('--scenario', action='append', help='Select scenario ID, repeatable')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--fresh-processes', action='store_true', help='Use a fresh isolated C4D process for every host scenario')
@@ -727,6 +880,8 @@ def main():
                         command.extend([flag, str(value.resolve())])
                 if args.visible_ui:
                     command.append('--visible-ui')
+                if args.window_state:
+                    command.extend(['--window-state', args.window_state])
                 print('[fresh C4D] ' + row['id'] + ' ' + row['name'], flush=True)
                 child = subprocess.Popen(command)
                 child.wait()
@@ -755,7 +910,7 @@ def main():
     locked = False
     holder = 'c4d/viewport-matrix'
     devlock = Path.home() / '.device-locks/devlock'
-    transport = tempfile.TemporaryDirectory(prefix='c4d-matrix-')
+    transport = tempfile.TemporaryDirectory(prefix='m-')  # Unix socket paths must stay below SUN_LEN
     handles = []
     def interrupted(signum, frame):
         raise KeyboardInterrupt('Signal ' + str(signum))
@@ -784,6 +939,7 @@ def main():
         image.save(output / 'checker.png')
         token = secrets.token_hex(32)
         env = {key: value for key, value in os.environ.items() if not key.startswith(('OMNISCIENT_', 'C4D_ACCEPTANCE_', 'C4D_MATRIX_', 'g_'))}
+        env['C4D_MATRIX_ACTIVITY'] = os.environ.get('C4D_MATRIX_ACTIVITY', 'enabled')
         env.update(C4D_MATRIX_WORKER='1', C4D_ACCEPTANCE_RUN_DIR=str(output),
                    C4D_ACCEPTANCE_PLUGIN_ROOT=str(plugin), C4D_ACCEPTANCE_TOKEN=token,
                    OMNISCIENT_SESSION_ID='matrix-' + secrets.token_hex(8),
@@ -801,6 +957,27 @@ def main():
         if args.prepare_only:
             report['status'] = 'prepared_only'
             return 0
+        # This packet shares the desktop with a Maya qualification. Check in
+        # each fresh-process child, before acquiring the phone or starting C4D.
+        if os.environ.get('C4D_MATRIX_GUI_GATE') == '1':
+            deadline = time.monotonic() + 4 * 3600
+            while True:
+                maya = subprocess.run(['pgrep', '-f', 'maya2026/Maya.app/Contents/MacOS/Maya'],
+                                      capture_output=True, text=True).stdout.strip()
+                locks = subprocess.run([str(devlock), 'status'], capture_output=True, text=True).stdout
+                ready = not maya and 'iPhone 13 Pro: free' in locks
+                with (output / 'gui-gate.jsonl').open('a') as journal:
+                    journal.write(json.dumps({'at': time.time(), 'maya_pids': maya,
+                                              'locks': locks, 'ready': ready}) + '\n')
+                if ready:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('Maya GUI / iPhone 13 gate remained blocked for four hours')
+                for _ in range(4):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(30, remaining))
         if args.phone:
             # Acquire only after preparation; never query/install/launch another phone.
             locked = True  # Also release if acquisition is interrupted just after success.

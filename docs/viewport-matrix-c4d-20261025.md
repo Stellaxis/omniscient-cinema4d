@@ -1,6 +1,6 @@
 # Cinema 4D viewport matrix — 25 October 2026
 
-Qualification of `dev` `baff6fab180a49d2ceb351ce30d4323f216aec5a` using the exact consolidated ZIP, SHA-256 `5ccca9517463f048cb30ff8afb4e1638caaade715d0183b2d21370e4307fc3b7`. Product sources, versions, installed plug-ins and GitHub were not changed. Evidence is local under `output/viewport-matrix-20261025/`; output is excluded from the commit.
+Qualification of `dev` `baff6fab180a49d2ceb351ce30d4323f216aec5a` using the exact consolidated ZIP, SHA-256 `5ccca9517463f048cb30ff8afb4e1638caaade715d0183b2d21370e4307fc3b7`. Product sources, versions, installed plug-ins and GitHub were not changed during that original qualification. The later source fixes and reruns are recorded in “Fixes 2026-10-25” below. Evidence is local under `output/viewport-matrix-20261025/`; output is excluded from the commit.
 
 Environment: Cinema 4D 2026.4.0, build `2026_4_0_061d550da2a6_2875090037` (Python API version `2026400`), macOS 27.0 build `26A5378n`, Apple M4 Max / 40-core GPU, Metal. External Python: `/Users/raphael/miniforge3/bin/python3`. All harness and C4D processes run at nice 10. Harness preparation and pilots preceded timed qualification. Unrelated iOS builds were observed during part of the work and were left untouched; the requested initial device build had finished before qualification. This is functional qualification, with no latency measurements.
 
@@ -159,10 +159,85 @@ nice -n 10 "$PY" scripts/acceptance/viewport_matrix.py \
 
 ## Owner decisions, skips and remaining risks
 
-- B03, C01, C02 and C04 retain OBSERVE because source selection follows the active view, including a newly opened detached view. The owner should confirm whether that is the intended contract or whether a stream should pin its original view. All their measured capture/content checks pass.
+- The original B03, C01, C02 and C04 rows retained OBSERVE because source selection followed the active view. The owner has since chosen “stays on its view”; see “Fixes 2026-10-25” for the resulting contract and PASS/FAIL reruns.
 - E02 remains OBSERVE and unqualified: Computer Use failed the splitter drag with `windowNotFoundAtPosition((2675.5, -1230.0))`, including after refreshing the main-window binding. The divider change was not applied, so no post-change pixels or hold are fabricated. Evidence is `qualified-matrix/_runs/E02/ui-before.jpg` and `ui-driver-blocker.txt`. Next option: service E02’s UI request with a manual splitter drag, then rerun it.
 - F02 is SKIP: native viewport configuration exposes no separate Standard/software GPU backend here. The test log identifies Metal, and the Viewport configuration screenshot retains the available options. `HQ_VIEWPORT` is an effect-quality flag, not proof of a second backend. Maxon’s [C4D 2026 Viewport Hardware documentation](https://help.maxon.net/c4d/2026/en-us/Content/html/PREFSOPENGL-PREF_OPENGL_MAIN_GROUP.html) describes Metal as the macOS native framework. Integrated Redshift viewport rendering is tested separately in F03.
 - The owner should decide the support contract for a streaming editor obscured by C4D Home. The foreground-Home A12 and F03 outcomes and visible-main controls are both retained, rather than flattening them into an unconditional renderer claim.
 - The repeated-start slowdown is an additional observation outside the 43 independent matrix rows. Its preparation/window visibility and session lifecycle need a focused follow-up before assigning a root cause or relating it to the five known recovery/retry unit failures.
 - The method qualifies this static lit/textured fixture, C4D 2026.4, macOS/GPU and phone receiver only. Larger or animated scenes, other displays/colour profiles, other GPUs, Windows/Intel, physical AR/LiDAR, interrupted Wi-Fi and extended soak remain untested. Renderer warmup and foreground-window state matter. The RGB metric has been checked against a real wrong-view negative, but near-identical views in other scenes need their own evidence.
 - No product code, installed C4D plug-in or normal preference setting was edited for the matrix; all test changes and the SDK build were isolated. The brief unintended default-preferences app launch is disclosed above. No global configuration needed backup/restoration. Output artifacts are intentionally excluded from the commit. No version bump, push or GitHub Actions were performed.
+
+## Fixes 2026-10-25
+
+Work is confined to `codex/c4d-viewport-fixes`, created from `codex/c4d-viewport-matrix` `08ecbd1` in `/Users/raphael/Dev/omni-worktrees/omniscient-cinema4d/c4d-viewport-fixes`. The package remains 1.1.0. No push, version bump, or changes to master, dev, or other worktrees. Heavy work and owned C4D processes run at nice 10. Every GUI launch checks that Maya GUI is absent and the iPhone 13 lock is free, polling every two minutes for up to four hours. Gate journals retain the waits; completed holds also check for a concurrent Maya process.
+
+### Binding and document recovery
+
+The contract is now **stays on its view**. Activating another usable panel leaves the stream on its original view. Native selection validates the saved identity against the current document's live BaseDraw list, requiring an editor window and usable frame, without dereferencing the saved pointer. If that view becomes unusable, selection prefers the active usable view of the active document, then the first usable view in document order. A different active document selects its usable editor view. Capture transitions clear the binding. Draw gates and cache producers use the same selector; a binding change discards old cached pixels. Cache-invalidating selection runs before taking the cache mutex.
+
+Python capture catches `ReferenceError` from comparing a document wrapper invalidated by `KillDocument`, invalidates the frame generation and native document identity, and continues in the active document without stopping the session. Added tests compile and exercise the production C++ selector for activation, layout removal, closed panel fallback and document replacement, and exercise continued Python capture after a deleted wrapper.
+
+The final-package host subset is **11 PASS / 1 FAIL under the original strict cadence criterion**. C03 and E06 meet the requested three-second rebind and live-session requirements with correct pixels. E06 retains a cadence failure. B03/C01/C02/C04 now have PASS/FAIL expectations, with no owner-choice exemption. C01 leaves Front active during the hold; returning to Perspective cannot hide unwanted following.
+
+| ID | Before | After | Frames/s | RGB MAE | Evidence / result |
+|---|---|---|---:|---:|---|
+| C03 | FAIL: stale panel | PASS | 29.983 | 0.00113 | [metrics](../output/viewport-fixes-20261025/final-functional/C03/metrics.json); rebind 1.960 s; session alive |
+| E06 | FAIL: zero frames | FAIL | 10.469 | 0.00113 | [metrics](../output/viewport-fixes-20261025/final-functional/E06/metrics.json); rebind 0.904 s; session alive |
+| B03 | OBSERVE: follows active | PASS | 29.973 | 0.00150 | [metrics](../output/viewport-fixes-20261025/final-functional/B03/metrics.json); stays bound |
+| C01 | OBSERVE: follows active | PASS | 30.045 | 0.00150 | [metrics](../output/viewport-fixes-20261025/final-functional/C01/metrics.json); stays bound |
+| C02 | OBSERVE: follows active | PASS | 30.001 | 0.00113 | [metrics](../output/viewport-fixes-20261025/final-functional/C02/metrics.json); stays bound |
+| C04 | OBSERVE: follows active | PASS | 29.994 | 0.00150 | [metrics](../output/viewport-fixes-20261025/final-functional/C04/metrics.json); stays bound |
+| A01 | PASS | PASS | 30.002 | 0.00113 | [metrics](../output/viewport-fixes-20261025/final-functional/A01/metrics.json) |
+| B02 | PASS | PASS | 29.996 | 0.00150 | [metrics](../output/viewport-fixes-20261025/final-functional/B02/metrics.json) |
+| D03 | PASS | PASS | 30.070 | 0.00099 | [metrics](../output/viewport-fixes-20261025/final-functional/D03/metrics.json) |
+| E04 | PASS | PASS | 29.997 | 0.00113 | [metrics](../output/viewport-fixes-20261025/final-functional/E04/metrics.json) |
+| E05 | PASS | PASS | 30.014 | 0.00125 | [metrics](../output/viewport-fixes-20261025/final-functional/E05/metrics.json) |
+| E01 | PASS | PASS | 30.007 | 0.00111 | [metrics](../output/viewport-fixes-20261025/final-functional/E01/metrics.json) |
+
+A separate E06 confirmation measured **22.621 fps before close / 11.996 fps after**, rebind **2.536 s**, correct pixels and the same live session. The final host run measured **10.469 fps** after close, with independent C4D draw callbacks and native publications at the same rate. The exposed Main window and active process assertion do not establish the cause of this reduced cadence. The frozen session is repaired; nominal-rate desktop qualification remains unresolved. See [baseline confirmation](../output/viewport-fixes-20261025/E06-confirmation/E06/metrics.json) and [final recovery/samples](../output/viewport-fixes-20261025/final-functional/E06).
+
+Preparation errors are excluded: an initial overlong Unix socket path (now shortened inside the worktree); B03 F2/F5 layout changes that made the old view unusable; and initial coordinate failures. Corrected GUI actions verify Top/Front active indices while the original Perspective view remains usable. C03 keeps the closed panel's active index 4 during its hold while the capture identity moves to surviving Main view 0, so activation cannot hide a failed fallback. Earlier packages/runs remain as supporting evidence; the table above uses the final native binary.
+
+### A12 / F03 attribution
+
+The test-only SDK module records independent `SceneHookData::Draw(DRAW_PASS)` timestamps. It does not call the product bridge. The harness separately records native acquisition/publication counts, shared-memory writes, heartbeat ages, NSWindow visibility/minimization, and actual process activity state. Recovery and steady holds are separate. These callbacks observe C4D's redraws, including draws requested by the product; they are not a host-only natural-redraw control.
+
+The product **already contained** a streaming-scoped `NSProcessInfo` activity using user-initiated and latency-critical options. It is unchanged. Assertion-off controls replace it only in the isolated test worker; actual state is checked throughout the hold. An early attempted off pilot failed to forward its environment flag and observed an active token; that pilot is excluded.
+
+| Visible Main | Assertion | Result | C4D redraw/s | Native capture/s | Native publish/s | Max heartbeat age (s) | Max recovery draw gap (s) |
+|---|---|---|---:|---:|---:|---:|---:|
+| [A12](../output/viewport-fixes-20261025/windows-final/enabled-visible/A12/metrics.json) | on | FAIL | 29.958 | 29.958 | 29.958 | 2.832 | 2.662 |
+| [F03](../output/viewport-fixes-20261025/windows-final/enabled-visible/F03/metrics.json) | on | FAIL | 29.511 | 29.511 | 29.227 | 0.648 | 0.622 |
+| [A12](../output/viewport-fixes-20261025/windows-final/disabled-visible/A12/metrics.json) | off | FAIL | 28.906 | 28.906 | 28.811 | 2.288 | 2.302 |
+| [F03](../output/viewport-fixes-20261025/windows-final/disabled-visible/F03/metrics.json) | off | PASS | 29.017 | 28.541 | 27.875 | 0.422 | 0.332 |
+
+See [stall counter analysis](../output/viewport-fixes-20261025/windows-final/enabled-visible/A12/stall-attribution.json). A12 reproduces with an exposed, non-minimized Main window both with and without the assertion. In the assertion-on stall, consecutive worker observations span **2.847 s**, including **2654 ms summed inside six native synchronous C4D DrawViews calls** and **138 ms of viewport readback/conversion**. Independent recovery callbacks fall to **4.831/s**, then return to **29.958/s** during the hold. This locates the observed stall primarily in the host draw operation; it does not prove an obscuration/App Nap limit or exclude an interaction with product-driven draws. The existing activity does not remove the gap.
+
+F03 with the assertion on produces **29.511 C4D redraws/s** and **29.227 native publications/s**, but both the capture and independent uncached SDK reference are **over 99.98% black** (MAE **0.00010**). With the assertion off, another fresh run renders the fixture correctly, with MAE **0.00061** and **27.875 native publications/s**. These single controls show variable IPR initialization; they do not prove the assertion causes the black image. There is no demonstrated steady publication drop while C4D continues to produce correct reference content. No new mitigation is justified by these measurements.
+
+**Three-state attribution remains blocked.** Full-size owned Finder and Zen cover windows were moved to the same DELL display, raised and zoomed, but C4D's native Main `occlusionState` remained visible. Minimize-button and Window > Minimize actions likewise left native `isMiniaturized=false` throughout the sampled holds. The covered runs timed out during UI preparation; minimized runs with the wrong native state are unqualified regardless of their raw content/heartbeat verdict. Evidence: [window suite](../output/viewport-fixes-20261025/windows-final), per-run `ui-journal.jsonl`, `ui-minimized-menu.json`, `c4d-state.json`, `recovery.json` and `samples.json`. The harness now assigns OBSERVE when the requested OS/activity state is not verified.
+
+A further isolated pause/resume control confirms the automation blocker: both [minimize](../output/viewport-fixes-20261025/pause-minimized) and [cover with smaller Main](../output/viewport-fixes-20261025/pause-covered) record **zero frame writes and zero product DrawViews calls during the paused observation intervals**, yet Main remains natively visible and non-minimized. Resumed three-second intervals record 86/89 frame writes and 87/86 product draws respectively. The cover was independently selected in Zen's Window menu on DELL, with a 2560×1440 cover and a 1920×1050 Main target. The requested OS state still was not verified. This does not support the theory that continuous product capture immediately undid an otherwise successful minimize/cover action.
+
+**Verdict:** the visible failures cannot be explained solely as macOS throttling of an obscured C4D window. A12 blocks in the host draw operation; F03 sometimes exposes a black host SDK source. Definitive host/platform-versus-product attribution requires verified covered/minimized controls and a host-only redraw/IPR control. Next best option, if the paused control also cannot establish the OS state, is a manual foreground minimize/cover operation servicing the same harness UI request, then the assertion-on/off three-state rerun. No platform limitation is declared and no speculative product change is added.
+
+### iPhone 13
+
+Final package tests use only iPhone 13 Pro UDID `00008110-000E55311E84801E`, under devlock. The existing pinned debug receiver (3.1.16 build 247) was validated and installed without signing changes. No iPhone 15 operation was performed. Both cases retain the same live signaling session across their respective close operations, with correct final pixels.
+
+| Case | Result | Rebind (s) | Frames/s | Received / decoded / presented delta | Max progress gap (s) |
+|---|---|---:|---:|---|---:|
+| [C03](../output/viewport-fixes-20261025/phone-C03-timing/C03/metrics.json) | PASS | 0.153 | 30.003 | 859 / 859 / 858 | 1.199 |
+| [E06](../output/viewport-fixes-20261025/phone-final/E06/metrics.json) | PASS | 1.320 | 29.996 | 370 / 369 / 365 | 1.402 |
+
+The first final-package C03 run retained correct pixels, 29.989 fps and advancing phone counters, but recorded a **4.729 s upper bound** because rebind sampling started after the UI screenshot. That raw FAIL is retained in `phone-final/C03`. The harness now saves worker observations while waiting for the UI reply and includes them in rebind/session checks; the repeated final-package C03 sees the new source at **0.153 s**, before the screenshot finishes. See `phone-C03-timing/ui-observations-3.json`. The earlier first-package connected subset also passed both cases (C03 1.548 s / E06 0.654 s); it is supporting evidence, not substituted for the final-package results above.
+
+Every completed phone run reports `device_lock_released=true` and no cleanup errors. The repeat respected a new Maya GUI/phone-lock wait before its launch.
+
+### Tests and package
+
+Final requested full pytest: **463 passed / 5 failed / 1 skipped in 60.60 s**, versus baseline **461 / 5 / 1**. The exact same five pre-existing failures remain: M1 reset-health `stream_generation`; M3 preconnect-ready-false and session-instance-change callbacks rejecting `timeout_s`; recovery-parity local-start-ack retry budget; and review-regressions connected-channels/broken-media retry. No recovery/retry test or runtime recovery logic was changed. Both new tests pass. Earlier focused view-binding/post-draw/latency parity selection passes **62/62**; the final full run also includes the final mutex-order correction. [Full log](../output/viewport-fixes-20261025/pytest-final.log), [focused log](../output/viewport-fixes-20261025/focused-final.log).
+
+The native bridge was rebuilt with the installed C4D 2026.1 SDK and Xcode, using a private SDK copy under output. The independent reference/draw probe was built separately. The audited ZIP overlays only `viewport_capture.py` and the rebuilt native bridge onto the prior consolidated package, updates manifest hashes/provenance, and preserves helper bytes and version. Mach-O signature, arm64 architecture, dependency and archive audits pass. Final ZIP SHA-256: `931531dad66e58c8a2affee020c0dd9d1ec11b48fbb4d9ba9bb45b401eb3fe9e`. [Package metadata](../output/viewport-fixes-20261025/package-final/build.json), [package build log](../output/viewport-fixes-20261025/package-final-build.log), [native build log](../output/viewport-fixes-20261025/native-final-build.log). Output artifacts are not committed.
+
+Final cleanup confirms **no Cinema 4D main, bundle helper/XPC, owned stream helper, local peer or test-controller process remains**. The disposable Zen and Finder cover windows were closed. The iPhone 13 lock is free. Dev remains `baff6fa`, master remains `d3f3137`, and the matrix base remains `08ecbd1`. [Cleanup evidence](../output/viewport-fixes-20261025/cleanup-final.json). Remaining blockers are nominal-rate desktop E06 qualification and complete A12/F03 three-state attribution; this is not an all-green matrix. The next attribution step is the manual foreground OS-state control described above, followed by host-only redraw/IPR and assertion-on/off measurements. No output artifacts are committed.

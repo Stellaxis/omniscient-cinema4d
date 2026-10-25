@@ -130,8 +130,8 @@
     "id": "B03",
     "name": "Four views, original streamed view inactive",
     "ui": "Activate Top view, leaving Perspective visible",
-    "choice": true,
-    "prepare_command": 13627
+    "prepare_command": 13627,
+    "expected_binding": "stays_bound"
   },
   {
     "id": "B04",
@@ -170,19 +170,19 @@
   {
     "id": "C01",
     "name": "Switch active view between panels",
-    "ui": "Activate Top, then Front, then Perspective across the visible panels",
-    "choice": true,
+    "ui": "Activate Top, then Front across the visible panels; leave Front active for the hold while the stream stays on original Perspective",
     "prepare_commands": [
       13627
-    ]
+    ],
+    "expected_binding": "stays_bound"
   },
   {
     "id": "C02",
-    "name": "Open new view panel and stream its view",
+    "name": "Open and activate new view panel; stream stays bound",
     "command": 12544,
     "command_contains": "New View Panel",
-    "choice": true,
-    "ui": "Activate the newly opened view panel so streaming can follow it; keep this panel open for the hold"
+    "ui": "Activate the newly opened view panel; keep it open and verify the original view stays streamed",
+    "expected_binding": "stays_bound"
   },
   {
     "id": "C03",
@@ -190,17 +190,16 @@
     "prepare_command": 12544,
     "prepare_ui": "Activate newly opened view panel",
     "ui": "Close the newly opened active view panel while streaming",
-    "choice": true,
     "phone": true
   },
   {
     "id": "C04",
     "name": "Observe pinned view versus active view",
     "ui": "Activate Top view, leaving original Perspective visible",
-    "choice": true,
     "prepare_commands": [
       13627
-    ]
+    ],
+    "expected_binding": "stays_bound"
   },
   {
     "id": "D01",
@@ -268,7 +267,8 @@
     "id": "E06",
     "name": "Close active document",
     "prepare_document": "second",
-    "document": "close"
+    "document": "close",
+    "phone": true
   },
   {
     "id": "E07",

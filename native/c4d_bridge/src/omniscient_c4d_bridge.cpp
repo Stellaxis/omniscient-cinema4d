@@ -371,76 +371,43 @@ void LogCaptureContextMissingOnce(Int32 rc)
 	}
 }
 
+// These are identities only: never dereference a previously bound pointer. The
+// current document's live view list must validate it before every host access.
+std::atomic<BaseDocument*> g_boundDocument{nullptr};
+std::atomic<BaseDraw*> g_boundView{nullptr};
+
 BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32 captureFlags = 0u)
 {
-	if (doc == nullptr)
-		return nullptr;
-
-	auto pickIfUsable = [](BaseDraw* candidate) -> BaseDraw*
-	{
-		if (candidate == nullptr)
-			return nullptr;
-		if (candidate->IsUvViewport())
-			return nullptr;
-		return candidate;
-	};
-
-	auto scoreCandidate = [](BaseDraw* candidate) -> Float
-	{
-		if (candidate == nullptr)
-			return -1.0;
-		if (candidate->GetEditorWindow() == nullptr)
-			return -1.0;
-
-		Float cl = 0.0;
-		Float ct = 0.0;
-		Float cr = 0.0;
-		Float cb = 0.0;
-		Float windowScale = 1.0;
-		const Int32 frameOk = candidate->GetFrameScreen(&cl, &ct, &cr, &cb, &windowScale);
-		if (frameOk == 0)
-			return -1.0;
-
-		const Float width = cr - cl;
-		const Float height = cb - ct;
-		if (width <= 1.0 || height <= 1.0)
-			return -1.0;
-		return width * height;
-	};
-
-	BaseDraw* activeBaseDraw = pickIfUsable(doc->GetActiveBaseDraw());
-	if ((captureFlags & OMNISCIENT_NATIVE_CAPTURE_FLAG_ACTIVE_BASEDRAW_ONLY) != 0u)
-		return activeBaseDraw;
-	Float bestScore = scoreCandidate(activeBaseDraw);
-	BaseDraw* bestBaseDraw = activeBaseDraw;
-
-	const Int32 drawCount = doc->GetBaseDrawCount();
-	for (Int32 idx = 0; idx < drawCount; ++idx)
-	{
-		BaseDraw* candidate = pickIfUsable(doc->GetBaseDraw(idx));
-		if (candidate == nullptr)
-			continue;
-
-		const Float candidateScore = scoreCandidate(candidate);
-		if (candidateScore > bestScore)
-		{
-			bestScore = candidateScore;
-			bestBaseDraw = candidate;
-		}
-		else if (bestBaseDraw == nullptr)
-		{
-			bestBaseDraw = candidate;
-		}
-	}
-
-	if (bestBaseDraw != nullptr)
-		return bestBaseDraw;
-
-	BaseDraw* renderBaseDraw = pickIfUsable(doc->GetRenderBaseDraw());
-	if (renderBaseDraw != nullptr)
-		return renderBaseDraw;
-
-	return nullptr;
+    (void)captureFlags;
+    if (!doc) return nullptr;
+    auto usable = [](BaseDraw* view) -> bool {
+        if (!view || view->IsUvViewport() || !view->GetEditorWindow()) return false;
+        Float l = 0, t = 0, r = 0, b = 0, scale = 1;
+        return view->GetFrameScreen(&l, &t, &r, &b, &scale) && r - l > 1 && b - t > 1;
+    };
+    BaseDraw* active = doc->GetActiveBaseDraw();
+    BaseDraw* first = nullptr;
+    BaseDraw* preferred = nullptr;
+    BaseDraw* bound = nullptr;
+    for (Int32 i = 0; i < doc->GetBaseDrawCount(); ++i)
+    {
+        BaseDraw* view = doc->GetBaseDraw(i);
+        if (!usable(view)) continue;
+        if (!first) first = view;
+        if (view == active) preferred = view;
+        if (doc == g_boundDocument && view == g_boundView) bound = view;
+    }
+    BaseDraw* selected = g_captureEnabled.load() && bound ? bound : (preferred ? preferred : first);
+    if (g_captureEnabled.load() && (doc != g_boundDocument || selected != g_boundView))
+    {
+        g_boundDocument = doc;
+        g_boundView = selected;
+        // A removed panel's cached image must never be returned for its fallback.
+        std::lock_guard<std::mutex> guard(g_captureCacheMutex);
+        g_captureCacheRgba.clear();
+        g_captureCachePose = CapturePose{};
+    }
+    return selected;
 }
 
 Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
@@ -859,16 +826,19 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 
     if (g_postDrawEnabled.load() &&
         (g_captureRequestFlags.load() & OMNISCIENT_NATIVE_CAPTURE_FLAG_ACTIVE_BASEDRAW_ONLY) &&
-        doc->GetActiveBaseDraw() != bd)
+        ResolveActiveBaseDraw(doc, g_captureRequestFlags.load()) != bd)
         return false;
 
     if (g_postDrawEnabled.load() && drawSerial != 0 && g_cachePostDrawSerial.load() == drawSerial)
     {
+        // Rebinding invalidates the cache: resolve before taking its mutex.
+        BaseDraw* expectedView = doc == GetActiveDocument() ?
+            ResolveActiveBaseDraw(doc, g_captureRequestFlags.load()) : nullptr;
         TimedCacheMutexLock cache(g_captureCacheMutex);
         const Int32 width = g_captureRequestWidth.load(), height = g_captureRequestHeight.load();
         const UInt32 flags = g_captureRequestFlags.load();
         // A serial marker cannot serve another view, size or capture mode.
-        if (doc == GetActiveDocument() && bd == ResolveActiveBaseDraw(doc, flags) &&
+        if (doc == GetActiveDocument() && bd == expectedView &&
             g_captureCacheDrawSerial == drawSerial &&
             g_captureCachePose.identity[0] == reinterpret_cast<uintptr_t>(doc) &&
             g_captureCachePose.identity[1] == reinterpret_cast<uintptr_t>(bd) &&
@@ -919,7 +889,7 @@ Bool UpdateSceneHookCacheFromDraw(BaseDocument* doc, BaseDraw* bd, uint64_t draw
 	const UInt32 captureFlags = g_captureRequestFlags.load();
 	if ((captureFlags & OMNISCIENT_NATIVE_CAPTURE_FLAG_ACTIVE_BASEDRAW_ONLY) != 0u)
 	{
-		BaseDraw* activeBaseDraw = doc->GetActiveBaseDraw();
+		BaseDraw* activeBaseDraw = ResolveActiveBaseDraw(doc, captureFlags);
 		if (activeBaseDraw != nullptr && activeBaseDraw != bd)
 			return false;
 	}
@@ -1528,6 +1498,8 @@ int32_t OmniscientNative_SetCaptureEnabled(int32_t enabled)
 	const bool requested = enabled != 0;
 	if (g_captureEnabled.exchange(requested) == requested)
 		return OMNISCIENT_NATIVE_CAPTURE_OK;
+	g_boundDocument = nullptr;
+	g_boundView = nullptr;
 	g_captureRequestTickMs.store(0);
 	g_scenehookLastCacheAttemptTickMs.store(0);
 	OmniscientNative_ResetCaptureCache();
