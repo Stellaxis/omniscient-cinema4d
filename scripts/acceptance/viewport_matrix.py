@@ -35,6 +35,13 @@ def stop_owned(process):
     """Reuse acceptance cleanup on POSIX; retain a portable host fallback."""
     if process is None or process.poll() is not None:
         return
+    if hasattr(process, 'process'):  # LaunchServices child; never signal its inherited process group.
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill(); process.wait(timeout=5)
+        return
     if os.name != 'nt':
         from device_support import stop_owned as acceptance_stop
         try:
@@ -60,34 +67,7 @@ def register_worker():
     import c4d
     from c4d_worker import AcceptanceWorker, RUN_DIR, bootstrap
 
-    def mac_window_state():
-        """Read-only host visibility evidence; never activate or alter a window."""
-        if sys.platform != 'darwin':
-            return None
-        import ctypes
-        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
-        ptr = ctypes.c_void_p
-        objc.objc_getClass.argtypes, objc.objc_getClass.restype = [ctypes.c_char_p], ptr
-        objc.sel_registerName.argtypes, objc.sel_registerName.restype = [ctypes.c_char_p], ptr
-        sel = lambda name: objc.sel_registerName(name.encode())
-        obj = ctypes.CFUNCTYPE(ptr, ptr, ptr)(('objc_msgSend', objc))
-        number = ctypes.CFUNCTYPE(ctypes.c_uint64, ptr, ptr)(('objc_msgSend', objc))
-        flag = ctypes.CFUNCTYPE(ctypes.c_bool, ptr, ptr)(('objc_msgSend', objc))
-        item = ctypes.CFUNCTYPE(ptr, ptr, ptr, ctypes.c_uint64)(('objc_msgSend', objc))
-        string = ctypes.CFUNCTYPE(ctypes.c_char_p, ptr, ptr)(('objc_msgSend', objc))
-        app = obj(objc.objc_getClass(b'NSApplication'), sel('sharedApplication'))
-        windows = obj(app, sel('windows'))
-        rows = []
-        for i in range(number(windows, sel('count'))):
-            window = item(windows, sel('objectAtIndex:'), i)
-            title = string(obj(window, sel('title')), sel('UTF8String'))
-            screen = obj(window, sel('screen'))
-            screen_name = string(obj(screen, sel('localizedName')), sel('UTF8String'))
-            rows.append({'level': number(window, sel('level')), 'screen': (screen_name or b'').decode('utf8', errors='replace'), 'title': (title or b'').decode('utf8', errors='replace'),
-                         'visible': bool(flag(window, sel('isVisible'))),
-                         'miniaturized': bool(flag(window, sel('isMiniaturized'))),
-                         'occlusion_visible': bool(number(window, sel('occlusionState')) & 2)})
-        return {'application_active': bool(flag(app, sel('isActive'))), 'windows': rows}
+    from gui_etiquette import native_windows as mac_window_state
 
     class MatrixWorker(AcceptanceWorker):
         def __init__(self):
@@ -283,6 +263,8 @@ def register_worker():
                             self.action_result['reference_unavailable'] = 'SDK reference command failed'
                     else:
                         self.action_result['reference_unavailable'] = 'Independent SDK reference module not installed'
+                elif action == 'matrix_window':
+                    self.action_result = mac_window_state(command['placement'])
                 elif action == 'matrix_quit':
                     for doc in self.owned:
                         c4d.documents.KillDocument(doc)
@@ -339,6 +321,7 @@ def register_worker():
                     'capture_running': capture.is_running(),
                     'capture_document_ready': capture_document_ready,
                     'mac_window_state': mac_window_state(),
+                    'home_on_startup': c4d.GetWorldContainerInstance().GetBool(465001650),
                     'activity_active': getattr(self.runtime._capture_activity, 'active', False),
                     'capture_identity': (capture._captured_pose or {}).get('identity'),
                     'last_fresh_publish_mono': capture.last_fresh_publish_mono,
@@ -460,10 +443,11 @@ def build_reference(args, output):
 
 
 class Host:
-    def __init__(self, output, process, token, ui_timeout):
+    def __init__(self, output, process, token, ui_timeout, etiquette=None):
         self.output, self.process, self.token = output, process, token
         self.command_id = self.ui_id = 0
         self.ui_timeout = ui_timeout
+        self.etiquette = etiquette
 
     def state(self):
         if self.process.poll() is not None:
@@ -477,6 +461,8 @@ class Host:
         return state
 
     def send(self, action, timeout=10, **fields):
+        if self.etiquette:
+            self.etiquette.checkpoint()
         begin = time.monotonic()
         self.command_id += 1
         dump(self.output / 'c4d-command.json', {'id': self.command_id, 'token': self.token,
@@ -491,6 +477,8 @@ class Host:
         raise TimeoutError('No main-thread acknowledgement: ' + action)
 
     def ui(self, instructions, row):
+        if self.etiquette:
+            self.etiquette.require_interactive(instructions, row)
         self.ui_id += 1
         request = {'id': self.ui_id, 'scenario': row['id'], 'instructions': instructions,
                    'protocol': 'Use real GUI; save fresh UI evidence, then write ui-response.json with matching id, verified:true, evidence:path; optional reference_index'}
@@ -520,21 +508,29 @@ class Host:
         while time.monotonic() - begin < seconds or not rows:
             state = self.state()
             age = time.time() - state.get('observed_at', 0)
-            rows.append({'elapsed': time.monotonic() - begin, 'heartbeat_age_s': age, **state})
+            visibility = self.etiquette.observe(state.get('mac_window_state')) if self.etiquette else None
+            rows.append({'elapsed': time.monotonic() - begin, 'heartbeat_age_s': age, **state,
+                         'os_visibility': visibility})
             # Preserve a full hold after a short stall so failed cases still
             # retain pixels and all checks. A >2s gap remains a FAIL.
             if age > 15:
                 dump(self.output / 'stalled-hold.json', rows)
                 raise TimeoutError('C4D main-thread heartbeat older than fifteen seconds')
             time.sleep(.1)
-        rows.append({'elapsed': time.monotonic() - begin, **self.state()})
+        state = self.state()
+        rows.append({'elapsed': time.monotonic() - begin, **state,
+                     'os_visibility': self.etiquette.observe(state.get('mac_window_state')) if self.etiquette else None})
         return rows
 
 
 def verdict(metrics, row):
+    from gui_etiquette import map_verdict
+    courtesy = map_verdict(metrics, None)
+    if courtesy:
+        return courtesy
     if metrics.get('window_state') and (metrics.get('window_state_verified') is False
                                        or metrics.get('activity_state_verified') is False):
-        return 'OBSERVE'  # A different OS state cannot qualify the requested control.
+        return 'INVALID'  # A different OS state cannot qualify the requested control.
     content = metrics.get('content', {})
     if (metrics.get('failure') or metrics.get('exception_storm')
             or metrics.get('rate_pass') is False
@@ -550,6 +546,7 @@ def verdict(metrics, row):
 
 
 def run_row(host, row, args, exchange=None):
+    from gui_etiquette import Deferred
     folder = host.output / row['id']
     folder.mkdir()
     metrics = {'scenario': row, 'hold_s_required': args.hold, 'recovery_budget_s': 3,
@@ -560,6 +557,8 @@ def run_row(host, row, args, exchange=None):
     try:
         needs_ui = row['id'].startswith('C') or any(
             key in row for key in ('ui', 'prepare_ui', 'availability'))
+        if host.etiquette and needs_ui:
+            host.etiquette.require_interactive('Scenario requires GUI input', row)
         if needs_ui and not args.ui_timeout:
             raise NotImplementedError('Real GUI operation requires --ui-timeout and a Computer Use driver')
         continuing_phone = exchange is not None and getattr(host, 'phone_connected', False)
@@ -571,8 +570,8 @@ def run_row(host, row, args, exchange=None):
                 'params': {'BASEDRAW_DATA_PROJECTION': 0}})
             if baseline.get('action_result'):
                 raise NotImplementedError('Could not establish independent single-view baseline: ' + str(baseline['action_result']))
-        if args.visible_ui:
-            host.ui('Dismiss Cinema 4D Home if open and verify the Main scene viewport is visible before starting this scenario', row)
+        if host.etiquette:
+            host.etiquette.checkpoint()
         # The UI journal makes layout restoration explicit and reviewable.
         prep = {key.removeprefix('prepare_'): value for key, value in row.items()
                 if key in ('prepare_params', 'prepare_camera', 'prepare_document', 'prepare_command', 'prepare_commands')}
@@ -629,8 +628,12 @@ def run_row(host, row, args, exchange=None):
             ) / (before['observed_at'] - first_baseline['observed_at'])
         dump(folder / 'before.json', before)
         if args.window_state:
-            host.ui('Measure window state: ' + args.window_state +
-                    '. Keep this state throughout the upcoming change and timed hold.', row)
+            if host.etiquette:
+                metrics['window_placement'] = host.etiquette.set_window_state(args.window_state)
+                metrics['visibility_before_mutation'] = host.etiquette.observe()
+            else:
+                host.ui('Measure window state: ' + args.window_state +
+                        '. Keep this state throughout the upcoming change and timed hold.', row)
             metrics['window_state'] = args.window_state
             metrics['activity'] = os.environ.get('C4D_MATRIX_ACTIVITY', 'enabled')
         change_before = host.state()
@@ -665,13 +668,11 @@ def run_row(host, row, args, exchange=None):
         phone_after = exchange.state()[0] if exchange else None
         dump(folder / 'recovery.json', recovery)
         dump(folder / 'samples.json', samples)
-        if os.environ.get('C4D_MATRIX_GUI_GATE') == '1':
-            metrics['concurrent_maya_pids'] = subprocess.run(
-                ['pgrep', '-f', 'maya2026/Maya.app/Contents/MacOS/Maya'],
-                capture_output=True, text=True).stdout.split()
-            if metrics['concurrent_maya_pids']:
-                metrics['impossible'] = 'Maya GUI started after C4D admission; this hold cannot establish isolated qualification'
-                return metrics
+        if sys.platform == 'darwin':
+            from gui_etiquette import gui_processes
+            metrics['concurrent_dcc_pids'] = [p['pid'] for p in gui_processes() if p['pid'] != host.process.pid]
+            if metrics['concurrent_dcc_pids']:
+                metrics['invalid_reason'] = 'Another DCC GUI started after admission; rerun with the lane free'
         first, last = samples[0], samples[-1]
         if row.get('verify_ipr') and not last.get('redshift_viewport_ipr'):
             metrics['impossible'] = 'Redshift viewport IPR did not become active; inspect renderer availability'
@@ -698,12 +699,12 @@ def run_row(host, row, args, exchange=None):
                 metrics['failure'] = 'Fresh native publication cadence/age failed; repeated shared-memory writes are recorded separately'
             window_checks = []
             for sample in recovery + samples:
-                windows = (sample.get('mac_window_state') or {}).get('windows', [])
-                main = next((w for w in windows if w['title'].endswith(' - Main')), None)
-                valid = bool(main) and (
-                    (main['occlusion_visible'] and not main['miniaturized']) if args.window_state == 'visible' else
-                    (main['visible'] and not main['occlusion_visible'] and not main['miniaturized']) if args.window_state == 'covered' else
-                    main['miniaturized'])
+                observed = sample.get('os_visibility') or {}
+                valid = observed.get('verified') and (
+                    observed.get('visible') if args.window_state == 'visible' else
+                    observed.get('onscreen') and observed.get('unoccluded_fraction', 1) <= 1e-6
+                    if args.window_state == 'covered' else
+                    not observed.get('onscreen') and observed.get('minimized'))
                 window_checks.append(bool(valid))
             metrics['window_state_verified'] = all(window_checks)
             metrics['activity_active_during_hold'] = all(s.get('activity_active') for s in samples)
@@ -712,7 +713,7 @@ def run_row(host, row, args, exchange=None):
             if not metrics['activity_state_verified']:
                 metrics['impossible'] = 'Observed scoped activity does not match the requested control'
             if not metrics['window_state_verified']:
-                metrics['impossible'] = 'Native NSWindow observations did not verify the requested window state throughout recovery and hold'
+                metrics['impossible'] = 'CGWindow/Accessibility observations did not verify the requested window state throughout recovery and hold'
         identities = [s.get('capture_identity') for s in recovery + samples]
         original = before.get('capture_identity')
         if row.get('expected_binding') == 'stays_bound':
@@ -793,6 +794,8 @@ def run_row(host, row, args, exchange=None):
                 metrics['failure'] = 'Phone receive/decode/presentation progress stopped during the hold'
             if not all(value > 0 for value in deltas.values()):
                 metrics['failure'] = 'Phone receive/decode/presentation counters did not all advance'
+    except Deferred as error:
+        metrics['deferred'] = str(error)
     except NotImplementedError as error:
         metrics['impossible'] = str(error)
     except (TimeoutError, C4DExited) as error:
@@ -811,15 +814,32 @@ def run_row(host, row, args, exchange=None):
         metrics['exception_storm'] = metrics['traceback_count'] >= 3 and 'Omniscient' in excerpt
         metrics.setdefault('checks', {})['exceptions'] = (not metrics['exception_storm']
             if 'hold_elapsed_s' in metrics else None)
+        if host.etiquette:
+            observations = [s['os_visibility'] for s in locals().get('recovery', []) + locals().get('samples', []) if s.get('os_visibility')]
+            observed_peers = {pid for o in observations for pid in o.get('other_dcc_pids', [])}
+            if observed_peers:
+                metrics['concurrent_dcc_pids'] = sorted(observed_peers | set(metrics.get('concurrent_dcc_pids', [])))
+                metrics['invalid_reason'] = 'Another DCC GUI overlapped the timed samples; rerun with the lane free'
+            metrics['visibility'] = observations
+            metrics['display'] = host.etiquette.display
+            if observations:
+                metrics['visibility_verified'] = all(o.get('verified') for o in observations)
+                metrics['visible'] = all(o.get('visible') for o in observations)
+            metrics['rerun_required'] = bool(observations) and not metrics.get('visible')
+        measured = {k:v for k,v in metrics.items() if k not in ('visible','visibility_verified','window_state_verified','activity_state_verified','invalid_reason')}
+        metrics['measured_verdict'] = verdict(measured, row)
         metrics['verdict'] = verdict(metrics, row)
+        metrics['rerun_required'] = metrics['verdict'] == 'INVALID'
         dump(folder / 'metrics.json', metrics)
     return metrics
 
 
 def main():
+    from gui_etiquette import Session, launch_background, place_window, seed_c4d, wait_for_lane, validate_interactive_window
     from archive_support import extract_package
     from run_phone_acceptance import udp_port
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--interactive-window', type=validate_interactive_window, help='Permit GUI input in local HH:MM-HH:MM window; otherwise HIDIdleTime must be >=300s')
     parser.add_argument('--package', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--c4d', type=Path, default=Path('/Applications/Maxon Cinema 4D 2026/Cinema 4D.app/Contents/MacOS/Cinema 4D'))
@@ -827,7 +847,7 @@ def main():
     parser.add_argument('--startup-timeout', type=float, default=120)
     parser.add_argument('--core-modules-only', action='store_true', help='Optional startup diagnostic; may exclude preference plugins in some C4D builds')
     parser.add_argument('--ui-timeout', type=float, default=0, help='Wait for explicit Computer Use UI journal replies (seconds)')
-    parser.add_argument('--visible-ui', action='store_true', help='Require GUI confirmation of an unobscured Main viewport before streaming')
+    parser.add_argument('--visible-ui', action='store_true', help='Compatibility flag; OS visibility is always recorded')
     parser.add_argument('--window-state', choices=('visible', 'covered', 'minimized'),
                         help='Request a verified GUI window state before the timed mutation')
     parser.add_argument('--scenario', action='append', help='Select scenario ID, repeatable')
@@ -845,8 +865,6 @@ def main():
         parser.error('--hold must be >=10 seconds')
     if args.phone and not args.ios_app:
         parser.error('--phone requires --ios-app')
-    if args.visible_ui and args.ui_timeout <= 0:
-        parser.error('--visible-ui requires --ui-timeout and a real GUI driver')
     if args.fresh_processes and (args.phone or args.prepare_only or args.build_reference):
         parser.error('--fresh-processes is for host scenarios with a prebuilt reference module')
     output = args.output_dir.resolve()
@@ -878,6 +896,8 @@ def main():
                 for flag, value in (('--local-receiver', args.local_receiver), ('--reference-module', args.reference_module)):
                     if value:
                         command.extend([flag, str(value.resolve())])
+                if args.interactive_window:
+                    command.extend(['--interactive-window', args.interactive_window])
                 if args.visible_ui:
                     command.append('--visible-ui')
                 if args.window_state:
@@ -897,7 +917,7 @@ def main():
                 child.wait(timeout=45)
         finally:
             report['counts'] = {v: sum(r['verdict'] == v for r in report['scenarios'])
-                                for v in ('PASS', 'FAIL', 'OBSERVE', 'SKIP')}
+                                for v in ('PASS', 'FAIL', 'OBSERVE', 'SKIP', 'INVALID', 'DEFERRED')}
             dump(output / 'summary.json', report)
         return 0 if report['status'] == 'completed' and all(r['verdict'] == 'PASS' for r in report['scenarios']) else 1
     report = {'status': 'preparing', 'scenarios': [], 'started_at': time.time(),
@@ -905,8 +925,9 @@ def main():
               'package_sha256': hashlib.sha256(args.package.read_bytes()).hexdigest(),
               'packet_package_matches': hashlib.sha256(args.package.read_bytes()).hexdigest() == PACKAGE_SHA,
               'harness_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+              'gui_etiquette_sha256': hashlib.sha256((HERE/'gui_etiquette.py').read_bytes()).hexdigest(),
               'phone': 'not requested', 'checks_are_functional': True}
-    process = phone_process = server = host = exchange = None
+    process = phone_process = server = host = exchange = etiquette = None
     locked = False
     holder = 'c4d/viewport-matrix'
     devlock = Path.home() / '.device-locks/devlock'
@@ -926,7 +947,7 @@ def main():
             shutil.copytree(reference.resolve(), output / 'prefs/plugins/viewport_reference')
         worker = output / 'worker/MatrixWorker'
         worker.mkdir(parents=True)
-        for filename in ('c4d_worker.py', 'viewport_matrix.py', 'viewport_matrix_scenarios.json'):
+        for filename in ('c4d_worker.py', 'viewport_matrix.py', 'viewport_matrix_scenarios.json', 'gui_etiquette.py'):
             shutil.copyfile(HERE / filename, worker / filename)
         (worker / 'matrix.pyp').write_text("import sys, runpy\nfrom pathlib import Path\nsys.path.insert(0,str(Path(__file__).parent))\nrunpy.run_path(str(Path(__file__).with_name('viewport_matrix.py')),run_name='__main__')\n")
         from PIL import Image, ImageDraw
@@ -953,31 +974,19 @@ def main():
                    'g_additionalModulePath=' + str(output / 'worker')]
         if args.core_modules_only:
             command.append('g_modulePath=' + str(args.c4d.resolve().parents[3] / 'corelibs'))
+        command.append('g_showSplashScreen=false')
         report['launch_command'] = command
         if args.prepare_only:
             report['status'] = 'prepared_only'
             return 0
-        # This packet shares the desktop with a Maya qualification. Check in
-        # each fresh-process child, before acquiring the phone or starting C4D.
-        if os.environ.get('C4D_MATRIX_GUI_GATE') == '1':
-            deadline = time.monotonic() + 4 * 3600
-            while True:
-                maya = subprocess.run(['pgrep', '-f', 'maya2026/Maya.app/Contents/MacOS/Maya'],
-                                      capture_output=True, text=True).stdout.strip()
-                locks = subprocess.run([str(devlock), 'status'], capture_output=True, text=True).stdout
-                ready = not maya and 'iPhone 13 Pro: free' in locks
-                with (output / 'gui-gate.jsonl').open('a') as journal:
-                    journal.write(json.dumps({'at': time.time(), 'maya_pids': maya,
-                                              'locks': locks, 'ready': ready}) + '\n')
-                if ready:
-                    break
-                if time.monotonic() >= deadline:
-                    raise RuntimeError('Maya GUI / iPhone 13 gate remained blocked for four hours')
-                for _ in range(4):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    time.sleep(min(30, remaining))
+        if sys.platform == 'darwin':
+            wait_for_lane(output)
+            etiquette = Session(output, args.c4d.resolve(), args.interactive_window)
+            etiquette.checkpoint()
+            report['seeded_preferences'] = seed_c4d(output/'prefs', args.c4d.resolve(), output)
+            wait_for_lane(output)  # Recheck after headless preparation, immediately before GUI work.
+            etiquette.start()
+            report['display'] = etiquette.display
         if args.phone:
             # Acquire only after preparation; never query/install/launch another phone.
             locked = True  # Also release if acquisition is interrupted just after success.
@@ -1007,13 +1016,29 @@ def main():
                 '--environment-variables', device_env, BUNDLE], stdout=phone_log, stderr=subprocess.STDOUT, start_new_session=True)
             report['phone'] = 'requested; one diagnostic process for A-E subset'
         log = (output / 'c4d.log').open('w'); handles.append(log)
-        process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        if etiquette:
+            etiquette.checkpoint()
+            process = launch_background(args.c4d.resolve(), command[1:], env, output/'c4d.log')
+            etiquette.process = process
+            dump(output/'gui-owned.json', {'pid':process.pid})
+            report['launch_method'] = 'LaunchServices open -g -n; explicit env/stdout/stderr; executable PID inventory'
+        else:
+            process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         report['owned_pid'] = process.pid
-        host = Host(output, process, token, args.ui_timeout)
+        host = Host(output, process, token, args.ui_timeout, etiquette)
+        if etiquette:
+            etiquette.native_window = lambda placement: host.send('matrix_window', placement=placement)['action_result']
+            etiquette.native_state = lambda: host.state().get('mac_window_state')
         end = time.monotonic() + args.startup_timeout
         while time.monotonic() < end:
             state = host.state()
             if state.get('sequence'):
+                if etiquette:
+                    etiquette.checkpoint()
+                    report['placement'] = etiquette.place_main()
+                    report['startup_visibility'] = etiquette.observe(state.get('mac_window_state'))
+                    report['startup_windows'] = (state.get('mac_window_state') or {}).get('windows', [])
+                    report['home_on_startup'] = state.get('home_on_startup')
                 report['c4d_version'] = state['c4d_version']
                 break
             time.sleep(.2)
@@ -1022,6 +1047,15 @@ def main():
         for row in rows:
             print('[matrix] ' + row['id'] + ' ' + row['name'], flush=True)
             result = run_row(host, row, args, exchange)
+            if result['verdict'] == 'INVALID' and not args.window_state and etiquette and not result.get('concurrent_dcc_pids'):
+                # One bounded retry; retain the invalid attempt and never call it FAIL.
+                target = output/(row['id']+'-invalid-attempt')
+                (output/row['id']).rename(target)
+                if etiquette.observe().get('visible'):
+                    result = run_row(host, row, args, exchange)
+                    result['invalid_attempt'] = str(target)
+                else:
+                    shutil.copytree(target, output/row['id'])
             report['scenarios'].append(result)
             dump(output / 'summary.json', report)
             if process.poll() is not None:
@@ -1050,6 +1084,11 @@ def main():
                 stop_owned(owned)
             except Exception as error:
                 report.setdefault('cleanup_errors', []).append(str(error))
+        if etiquette:
+            try:
+                report['gui_cleanup'] = etiquette.cleanup()
+            except Exception as error:
+                report.setdefault('cleanup_errors', []).append(str(error))
         if server:
             try:
                 server.shutdown(); server.server_close()
@@ -1076,11 +1115,11 @@ def main():
                 (folder / 'log-excerpt.txt').write_text(reason + '\n')
                 report['scenarios'].append(result)
         report['counts'] = {v: sum(r['verdict'] == v for r in report['scenarios'])
-                            for v in ('PASS', 'FAIL', 'OBSERVE', 'SKIP')}
+                            for v in ('PASS', 'FAIL', 'OBSERVE', 'SKIP', 'INVALID', 'DEFERRED')}
         dump(output / 'summary.json', report)
         print(json.dumps({'status': report['status'], 'counts': report['counts'],
                           'blocker': report.get('blocker'), 'output': str(output)}), flush=True)
-    return 0 if report['status'] == 'prepared_only' or (report['status'] == 'completed' and not report['counts']['FAIL'] and not report['counts']['SKIP'] and not report['counts']['OBSERVE']) else 1
+    return 0 if report['status'] == 'prepared_only' or (report['status'] == 'completed' and not report['counts']['FAIL'] and not report['counts']['SKIP'] and not report['counts']['OBSERVE'] and not report['counts']['INVALID'] and not report['counts']['DEFERRED']) else 1
 
 
 if __name__ == '__main__':
