@@ -1,0 +1,168 @@
+# Cinema 4D viewport matrix — 25 October 2026
+
+Qualification of `dev` `baff6fab180a49d2ceb351ce30d4323f216aec5a` using the exact consolidated ZIP, SHA-256 `5ccca9517463f048cb30ff8afb4e1638caaade715d0183b2d21370e4307fc3b7`. Product sources, versions, installed plug-ins and GitHub were not changed. Evidence is local under `output/viewport-matrix-20261025/`; output is excluded from the commit.
+
+Environment: Cinema 4D 2026.4.0, build `2026_4_0_061d550da2a6_2875090037` (Python API version `2026400`), macOS 27.0 build `26A5378n`, Apple M4 Max / 40-core GPU, Metal. External Python: `/Users/raphael/miniforge3/bin/python3`. All harness and C4D processes run at nice 10. Harness preparation and pilots preceded timed qualification. Unrelated iOS builds were observed during part of the work and were left untouched; the requested initial device build had finished before qualification. This is functional qualification, with no latency measurements.
+
+## Method
+
+The harness reuses `archive_support`, `c4d_worker`, `device_support` and the diagnostic receiver exchange in `run_phone_acceptance`. It audits the archive and installs it under each owned process's isolated `g_prefspath` in the ordinary `plugins/Omniscient` directory. Only the test worker has an additional module search root. Production runtime/actions must load from that installed package and exactly one product native bridge must be available. The worker observes the production message handler; it does not drain product actions or drive capture from its timer.
+
+Each host scenario gets a fresh C4D process, preference directory, scene and signaling session. The disposable scene has three textured cubes, a partially transparent material, a floor, a shadow-casting light and a scene camera. The baseline uses a single Perspective view. The ordinary isolated startup can leave Cinema 4D Home in front of the editor; subsequent `--visible-ui` controls explicitly close Home before streaming. This UI state materially affects A12 and F03, and is retained as a condition of their failures. The preconditions are applied before streaming; the tested change is applied while streaming. The existing Blender `scripts/fake_webrtc_receiver.py` supplies a real local aiortc WebRTC peer, including production signaling and player-ready messages. No ready flag or product function is replaced to manufacture host capture. This peer is not evidence of phone reception.
+
+The post-change recovery allowance is three seconds, followed by a 10.5-second hold. The frame-production check uses actual `ViewportCapture.stats.frames_written` deltas and C4D observation timestamps, requiring at least 90% of configured nominal capture rate (27 frames/s at nominal 30). The main-thread heartbeat may not be older than two seconds; mutation acknowledgements and reference snapshot requests are checked against two seconds. Three or more Python tracebacks in a scenario's console excerpt, with an Omniscient path, constitute an attributable exception storm. Native thread-affinity warnings are retained separately and are not Python exceptions.
+
+Content uses exact cached pre-encode product RGBA, compared with a separate test-only C++ plug-in calling `BaseDraw::GetViewportImage` directly for the intended view. The reference plug-in is never compiled into or substituted for the product bridge. It is built from a private SDK copy under output; the shared SDK is untouched. The product image is bottom-up; independent SDK image rows are top-down. The reference receives the product's documented center crop, then area resampling to the capture size. RGB normalized mean absolute error (MAE) on 160×90 area-reduced images must be ≤0.02. There is no alignment search, colour fitting or orientation search. More than 99% black pixels fail the lit-fixture check even when the SDK reference is also black; that matching black reference identifies an unresolved host/source result. Nearly constant output against a structured reference also fails the blank check. Captured PNG, full reference PNG, fitted reference PNG, metrics, hold samples and console excerpt are retained per executed scenario.
+
+Real GUI operations that have no public C4D API use the harness's `ui-request.json` / `ui-response.json` protocol and Computer Use. Each reply includes a matching request ID, explicit verification and saved fresh UI evidence. The protocol is portable; it does not emulate viewport selection with unsupported SDK bits. Without that driver, these rows are OBSERVE instead of passing. View layout command IDs were enumerated in the running 2026.4 editor: Single View 13620; two side-by-side views 13622; four views 13627; View 1 13635; Toggle Active View 13640; New View Panel 12544. C4D's Python `CallCommand` returns `None` even when the command executes, so resulting view state is the evidence. Real UI shortcuts F1/F2/F4 select Perspective/Top/Front and F5 restores four views; the in-process active-view index verifies the result.
+
+The initial MAE limit of 0.06 accepted a visibly stale closed-panel frame (MAE 0.02918). Visual review rejected that false positive. The final limit is 0.02, validated against matching native/reference frames and that known wrong-view negative. Every retained executed image pair was re-evaluated using the final helper. Original `metrics.json` files remain unchanged; `analysis-v2.json`, `image-reanalysis.json` and `calibration-v2.json` retain the revision and checks. Only C03 changed verdict during reanalysis. The small test scene limits the discriminative power of this metric for nearly identical views in arbitrary scenes.
+
+## Reproduction commands
+
+Run from this branch's worktree. Use fresh output paths for every attempt.
+
+```sh
+PY=/Users/raphael/miniforge3/bin/python3
+PACKAGE=/Users/raphael/Dev/Omniscient/cinema4d-worktree-outputs-20261025/c4d-dev/output/dev-consolidation-20261025/package/Omniscient_c4d_v1.1.0-macos-arm64-stream.zip
+RECEIVER=/Users/raphael/Dev/Omniscient/omniscient-blender-private/scripts/fake_webrtc_receiver.py
+
+nice -n 10 "$PY" scripts/acceptance/viewport_matrix.py \
+  --package "$PACKAGE" --output-dir output/viewport-reference-build \
+  --prepare-only --build-reference \
+  --developer-dir /Applications/Xcode.app/Contents/Developer
+
+REFERENCE=output/viewport-reference-build/build/bin/Release/plugins/viewport_reference
+nice -n 10 "$PY" scripts/acceptance/viewport_matrix.py \
+  --package "$PACKAGE" --output-dir output/viewport-matrix-rerun \
+  --fresh-processes --ui-timeout 180 \
+  --local-receiver "$RECEIVER" --reference-module "$REFERENCE"
+```
+
+Add `--scenario A12` (repeatable) for a targeted reproduction. In fresh-process mode the current UI journal is under the path in `current-scenario.json`; the aggregate copies each completed scenario's evidence into its own ID directory. Without `--fresh-processes`, selected host scenarios reuse C4D; that mode reproduces the separate repeated-start finding below. Add `--visible-ui` with a GUI driver to require an unobscured Main viewport before each scenario; omit it to reproduce the retained Home-foreground conditions. The built reference module requires a compatible Cinema 4D SDK; aiortc/Pillow/numpy are external harness dependencies. The native reference source supports SDK platforms; its supplied build helper is macOS/Xcode-specific. No Windows qualification was attempted.
+
+## Startup and harness preparation evidence
+
+The first isolated launch stopped at License Manager with “Unable to contact MaxonApp Service”, followed by “Invalid License”. The installed Maxon App also initially reported that its service was unavailable. Opening the installed Maxon App was followed by the local service becoming available; no repair, credential entry or licensing preference change was performed by the harness. A fresh isolated retry reached the editor. Screenshots and logs remain in `preparation/` and `preparation2/`.
+
+A Computer Use app refresh after the first failed process had exited briefly launched an untitled default-preferences C4D instance. It was immediately quit without test edits. All scenes, plug-ins, tested settings and layouts used for qualification were subsequently confined to owned isolated processes. No user scene was loaded or edited.
+
+The initial `corelibs`-only pilot excluded the preference-installed product plug-in in this C4D build. Normal module discovery resolved it. Other pilots retained and corrected driver errors involving `CallCommand` return values, native image orientation and the requirement for a real receiver before the production capture clock runs. Pilot failures are not product qualifications. `qualified-matrix/` is the independent-process qualification attempt.
+
+The exact ZIP passed all nine existing helper/broker smoke checks; `helper-smoke/summary.json` also confirms helper and broker cleanup. Image-analysis selfchecks exercise matching pixels, black output and verdict precedence. These checks do not substitute for GUI or phone qualification.
+
+## Results
+
+Conservative outcomes retain a failure observed for a scenario even when a later visibility control passes. The foreground Home window condition is explicit below. These are functional qualification results, not a claim that every failure is caused by the plug-in.
+
+**43 scenarios: 33 PASS / 4 FAIL / 5 OBSERVE / 1 SKIP.**
+
+All measured holds are at least ten seconds. No crash or attributable Python exception storm was observed during these qualification holds. A12 fails the strict heartbeat proxy; C03 and E06 fail content/continuity; F03 fails nominal production and the lit-fixture black check during the retained startup condition.
+
+| ID | Scenario | Verdict | Frames/s | RGB MAE | Evidence | Note |
+|---|---|---|---:|---:|---|---|
+| A01 | Gouraud shading | PASS | 30.01 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A01/analysis-v2.json) |  |
+| A02 | Gouraud shading (lines) | PASS | 30.00 | 0.00116 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A02/analysis-v2.json) |  |
+| A03 | Quick shading | PASS | 29.91 | 0.00110 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A03/analysis-v2.json) |  |
+| A04 | Constant shading | PASS | 30.00 | 0.00126 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A04/analysis-v2.json) |  |
+| A05 | Hidden line | PASS | 30.00 | 0.00054 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A05/analysis-v2.json) |  |
+| A06 | Lines | PASS | 30.00 | 0.00097 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A06/analysis-v2.json) |  |
+| A07 | Wireframe style | PASS | 29.98 | 0.00097 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A07/analysis-v2.json) |  |
+| A08 | Isoparms style | PASS | 29.99 | 0.00097 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A08/analysis-v2.json) |  |
+| A09 | Box style | PASS | 30.01 | 0.00096 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A09/analysis-v2.json) |  |
+| A10 | Textures off | PASS | 30.00 | 0.00080 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A10/analysis-v2.json) |  |
+| A11 | Textures on | PASS | 29.99 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A11/analysis-v2.json) |  |
+| A12 | Enhanced viewport + SSAO + shadows + transparency | FAIL | 30.00 | 0.00084 | [metrics](../output/viewport-matrix-20261025/confirmations/A12/analysis-v2.json) | Home foreground: heartbeat gap; visible control passes |
+| A13 | Viewport post effects | PASS | 30.00 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A13/analysis-v2.json) |  |
+| A14 | Viewport depth of field | PASS | 30.00 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A14/analysis-v2.json) |  |
+| A15 | HUD and grid off | PASS | 30.02 | 0.00056 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A15/analysis-v2.json) |  |
+| A16 | HUD and grid on | PASS | 29.90 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/A16/analysis-v2.json) |  |
+| B01 | Single view | PASS | 30.00 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B01/analysis-v2.json) |  |
+| B02 | Four views, streamed view active | PASS | 30.00 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B02/analysis-v2.json) |  |
+| B03 | Four views, original streamed view inactive | OBSERVE | 30.01 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B03/analysis-v2.json) | Follows active Top view |
+| B04 | Two views | PASS | 30.00 | 0.00149 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B04/analysis-v2.json) |  |
+| B05 | Switch arrangements while streaming | PASS | 29.99 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B05/analysis-v2.json) |  |
+| B06 | Maximize view | PASS | 29.99 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B06/analysis-v2.json) |  |
+| B07 | Restore view | PASS | 30.00 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/B07/analysis-v2.json) |  |
+| C01 | Switch active view between panels | OBSERVE | 29.94 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/C01/analysis-v2.json) | Follows active panel |
+| C02 | Open new view panel and stream its view | OBSERVE | 30.00 | 0.00278 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/C02/analysis-v2.json) | Follows active detached panel |
+| C03 | Close streamed view panel | FAIL | 29.99 | 0.02918 | [metrics](../output/viewport-matrix-20261025/visible-confirmations/C03/analysis-v2.json) | Stale closed-panel pixels; also fails on phone |
+| C04 | Observe pinned view versus active view | OBSERVE | 30.00 | 0.00150 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/C04/analysis-v2.json) | Follows Top rather than original Perspective |
+| D01 | Editor camera | PASS | 30.06 | 0.00168 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D01/analysis-v2.json) |  |
+| D02 | Scene camera | PASS | 29.99 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D02/analysis-v2.json) |  |
+| D03 | Orthographic top | PASS | 29.99 | 0.00099 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D03/analysis-v2.json) |  |
+| D04 | Orthographic front | PASS | 30.02 | 0.00127 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D04/analysis-v2.json) |  |
+| D05 | Safe frames and film offset | PASS | 30.00 | 0.00108 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D05/analysis-v2.json) |  |
+| D06 | Render resolution aspect change | PASS | 30.00 | 0.00119 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/D06/analysis-v2.json) |  |
+| E01 | Main window resize | PASS | 29.99 | 0.00111 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E01/analysis-v2.json) |  |
+| E02 | View splitter resize | OBSERVE | — | — | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E02/analysis-v2.json) | Splitter drag blocked by Computer Use coordinate mapping |
+| E03 | Open second document | PASS | 30.00 | 0.00083 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E03/analysis-v2.json) |  |
+| E04 | Switch documents | PASS | 30.00 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E04/analysis-v2.json) |  |
+| E05 | New document | PASS | 29.99 | 0.00087 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E05/analysis-v2.json) |  |
+| E06 | Close active document | FAIL | 0.00 | 0.10818 | [metrics](../output/viewport-matrix-20261025/visible-confirmations/E06/analysis-v2.json) | No new frames after closing active document |
+| E07 | Reopen test scene | PASS | 30.00 | 0.00090 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/E07/analysis-v2.json) |  |
+| F01 | Hardware viewport renderer | PASS | 30.00 | 0.00113 | [metrics](../output/viewport-matrix-20261025/qualified-matrix/F01/analysis-v2.json) |  |
+| F02 | Standard viewport renderer | SKIP | — | — | [metrics](../output/viewport-matrix-20261025/qualified-matrix/F02/analysis-v2.json) | No separate Standard/software native backend exposed |
+| F03 | Redshift Viewport Rendering | FAIL | 26.38 | 0.00002 | [metrics](../output/viewport-matrix-20261025/ipr-timed/F03/analysis-v2.json) | Home-foreground IPR startup; visibility control below |
+
+With Home dismissed before streaming, the four control results are recorded separately:
+
+| ID | Visible-main verdict | Frames/s | MAE | Max heartbeat age (s) |
+|---|---|---:|---:|---:|
+| A12 | PASS | 30.01 | 0.00157 | 0.632 |
+| C03 | FAIL | 29.99 | 0.02918 | 0.105 |
+| E06 | FAIL | 0.00 | 0.10818 | 0.110 |
+| F03 | PASS | 30.01 | 0.00040 | 0.439 |
+
+The controlled runs are in `visible-confirmations/`. Passing controls do not erase the earlier observed condition. These controls ran later, so visibility and host/cache warmup were not experimentally separated. C02’s activation path opened two detached panels; its held source was index 8. The corrected single-panel C03 starts on index 4 and validates closure separately.
+
+## Additional lifecycle finding
+
+Repeated host stream starts in one C4D process produced only about 9.6–10.9 frames/s after a first stream near 30, despite nominal 30, matching content, no exception storm and responsive C4D. Fresh signaling IDs did not remove it: `isolation-check/A02` and `A03` reproduce it. Fresh C4D processes for the same Gouraud-lines and quick-shading changes returned to about 30 frames/s. Therefore the low rates in the reused-process attempts are not attributed to those display modes.
+
+Reproduce with the command above, omit `--fresh-processes`, and select `--scenario A01 --scenario A02 --scenario A03`. Each row stops streaming, creates its independent scene and starts a new signaling session before applying its shading change. Suspected locations are `Omniscient/lib/stream/runtime.py` (`stop_stream`, `_stop_threads_locked`, `_run_capture_clock`, event coalescing and session recovery) and native capture enable/cache reset lifecycle in `native/c4d_bridge/src/omniscient_c4d_bridge.cpp`. This is a suspicion, not a root-cause claim. The packet's five known unit failures concern recovery/retry state, so this finding may be related; those unit tests were not changed or rerun. No product fix was attempted.
+
+## Failure reproductions and suspected code
+
+Use the common package/local-peer/reference command above with a fresh output directory and the indicated `--scenario`. These are candidate code locations, not established root causes; no product fix was made.
+
+- **A12 — short main-thread observation stall with Home foreground.** Run `--scenario A12` without `--visible-ui`, leaving the isolated startup Home window open. Start streaming, enable HQ/SSAO/shadows/transparency and textures, and retain the recovery plus hold. The repeat has a 2.124-second heartbeat age, while the mutation acknowledgement is 0.111 seconds. It recovers inside the three-second frame allowance and then produces 30.001 frames/s with MAE 0.00084. With the Main viewport exposed it passes, and the phone run also passes. This is a strict main-thread-heartbeat failure under the foreground-Home condition, rather than a sustained stream stop. Suspected boundary: `native/c4d_bridge/src/omniscient_c4d_bridge.cpp` (`CaptureViewportImageRGBA`, post-draw/readback gating) and `Omniscient/lib/stream/runtime.py` capture/main-thread event scheduling. Host effect setup and UI visibility may contribute; no exception establishes attribution. Evidence: `qualified-matrix/A12`, `confirmations/A12`, `visible-confirmations/A12`.
+
+- **C03 — closed view remains the cached source.** Run `--scenario C03 --ui-timeout 180`; open/activate the prepared new view, start streaming, and close that view through its native close button. Compare against the remaining Main view without activating a different viewport until after the hold. About 30 frames/s continue to be written, but the image retains the closed panel’s large HUD, border and framing. MAE is 0.02918 against the remaining view, above the final 0.02 limit. Across the repeat hold there are zero fresh cache publications and 318 `post_draw_skip_view_changed` increments. This also reproduces with Home closed beforehand and on the phone (MAE 0.03624); advancing receive counters do not establish correct content. Suspected locations: native `ResolveActiveBaseDraw` / post-draw view-change gate and `Omniscient/lib/stream/viewport_capture.py::_native_repeat_or_obsolete`, whose cache identity handling distinguishes documents while allowing repeated acquisition reuse. Evidence: `confirmations/C03/contact.png`, `confirmations/C03/samples.json`, `visible-confirmations/C03`, `phone-subset/C03`.
+
+- **E06 — active-document close leaves a running but frozen session.** Run `--scenario E06`. The harness opens a second disposable fixture, starts streaming from it, then closes it with `KillDocument` and makes the original fixture active. After the three-second allowance, the full hold produces zero new frames and keeps the old document image (MAE 0.10818). C4D remains responsive, the helper/peer remain connected, and no recovery starts. The repeat records 126 capture attempts but no native capture/counter progress. This reproduces with the Main viewport exposed. Suspected locations: `Omniscient/lib/stream/viewport_capture.py::_capture_frame` document-reference comparison/cache invalidation and native document-generation/cache rearming; also `runtime.py` capture/recovery health detection because it reports a healthy running session. No exception storm or diagnostic error identifies the exact cause. Evidence: `qualified-matrix/E06`, `confirmations/E06`, `visible-confirmations/E06`.
+
+- **F03 — integrated Redshift IPR startup with Home foreground.** Run `--scenario F03` without `--visible-ui`. Verified command 1040239 (`Start IPR`) is toggled while streaming, with no GUI-verification delay before the three-second allowance and hold. Production is 26.378 frames/s, below 27. The captured and independent SDK images both remain over 99.98% black at the snapshot; they match numerically, but the lit-fixture black check also fails. The matching black host reference prevents an encoder-specific attribution. A later settled IPR preview renders the textured scene normally. The visible-main timed control also passes at 30.01 frames/s with correct rendered content; the retained failure therefore has an explicit startup/window-state condition. Suspected boundary: host Redshift viewport initialization/visibility plus native `CaptureViewportImageRGBA` / post-draw publication and `runtime.py::_run_capture_clock`. The black host reference prevents attributing missing scene content solely to the plug-in. Evidence: `ipr-timed/F03`, `confirmations/F03`, `visible-confirmations/F03`.
+
+## iPhone 13 end-to-end subset
+
+One C4D signaling session and one diagnostic receiver process covered A12, B02, C03, D03 and E04 under `devlock`. Pairing completed unattended. The receiver is debug bundle `com.stellaxis.omniscient.ios.debug`, version 3.1.16 build 247, executable SHA-256 `1ca458628f31bc02a2ae625ecae7a68bddfb0ff5c3377c572c936d3da20423c5` (the same pinned receiver used by the Maya matrix). Existing signing was validated without changes. The iPhone 15 was not used.
+
+**5/5 receive/decode/presentation continuity checks pass; combined host checks are 4 PASS / 1 FAIL (C03).** The phone’s monotonic observations show progress throughout every hold, with no progress gap exceeding the three-second continuity guard. This is a functional continuity check, not a latency benchmark.
+
+| Case | Received / decoded / presented frame delta | Receiving | Combined host result |
+|---|---|---|---|
+| A12 | 311 / 311 / 313 | PASS | PASS |
+| B02 | 319 / 319 / 319 | PASS | PASS |
+| C03 | 319 / 319 / 319 | PASS | FAIL |
+| D03 | 314 / 314 / 315 | PASS | PASS |
+| E04 | 315 / 315 / 316 | PASS | PASS |
+
+The stale-content failure after view closure remains present on the phone path despite continuing frame counters. `phone-subset/phone-observations.jsonl`, per-row metrics and `phone-continuity-validation.json` retain the evidence. C4D and the diagnostic receiver driver were stopped, the lock was released, and cleanup reports no errors.
+
+```sh
+nice -n 10 "$PY" scripts/acceptance/viewport_matrix.py \
+  --package "$PACKAGE" --output-dir output/viewport-phone-rerun \
+  --phone --ui-timeout 180 --reference-module "$REFERENCE" \
+  --ios-app '/Users/raphael/Dev/Omniscient/omniscient-maya/output/receiver/maya-ar-scan-physical-03/Omniscient.app'
+```
+
+## Owner decisions, skips and remaining risks
+
+- B03, C01, C02 and C04 retain OBSERVE because source selection follows the active view, including a newly opened detached view. The owner should confirm whether that is the intended contract or whether a stream should pin its original view. All their measured capture/content checks pass.
+- E02 remains OBSERVE and unqualified: Computer Use failed the splitter drag with `windowNotFoundAtPosition((2675.5, -1230.0))`, including after refreshing the main-window binding. The divider change was not applied, so no post-change pixels or hold are fabricated. Evidence is `qualified-matrix/_runs/E02/ui-before.jpg` and `ui-driver-blocker.txt`. Next option: service E02’s UI request with a manual splitter drag, then rerun it.
+- F02 is SKIP: native viewport configuration exposes no separate Standard/software GPU backend here. The test log identifies Metal, and the Viewport configuration screenshot retains the available options. `HQ_VIEWPORT` is an effect-quality flag, not proof of a second backend. Maxon’s [C4D 2026 Viewport Hardware documentation](https://help.maxon.net/c4d/2026/en-us/Content/html/PREFSOPENGL-PREF_OPENGL_MAIN_GROUP.html) describes Metal as the macOS native framework. Integrated Redshift viewport rendering is tested separately in F03.
+- The owner should decide the support contract for a streaming editor obscured by C4D Home. The foreground-Home A12 and F03 outcomes and visible-main controls are both retained, rather than flattening them into an unconditional renderer claim.
+- The repeated-start slowdown is an additional observation outside the 43 independent matrix rows. Its preparation/window visibility and session lifecycle need a focused follow-up before assigning a root cause or relating it to the five known recovery/retry unit failures.
+- The method qualifies this static lit/textured fixture, C4D 2026.4, macOS/GPU and phone receiver only. Larger or animated scenes, other displays/colour profiles, other GPUs, Windows/Intel, physical AR/LiDAR, interrupted Wi-Fi and extended soak remain untested. Renderer warmup and foreground-window state matter. The RGB metric has been checked against a real wrong-view negative, but near-identical views in other scenes need their own evidence.
+- No product code, installed C4D plug-in or normal preference setting was edited for the matrix; all test changes and the SDK build were isolated. The brief unintended default-preferences app launch is disclosed above. No global configuration needed backup/restoration. Output artifacts are intentionally excluded from the commit. No version bump, push or GitHub Actions were performed.

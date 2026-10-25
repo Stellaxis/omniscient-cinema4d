@@ -1,0 +1,6 @@
+Platform=Win64;OSX;Linux
+Type=DLL
+APIS=cinema.framework;core.framework;math.framework;image.framework
+C4D=true
+stylecheck.level=3
+ModuleId=com.stellaxis.acceptance.viewport_reference

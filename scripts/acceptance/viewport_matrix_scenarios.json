@@ -1,0 +1,303 @@
+[
+  {
+    "id": "A01",
+    "name": "Gouraud shading",
+    "surface": "GOURAUD"
+  },
+  {
+    "id": "A02",
+    "name": "Gouraud shading (lines)",
+    "surface": "GOURAUD_WIRE"
+  },
+  {
+    "id": "A03",
+    "name": "Quick shading",
+    "surface": "QUICK"
+  },
+  {
+    "id": "A04",
+    "name": "Constant shading",
+    "surface": "FLAT"
+  },
+  {
+    "id": "A05",
+    "name": "Hidden line",
+    "surface": "HIDDENLINE"
+  },
+  {
+    "id": "A06",
+    "name": "Lines",
+    "surface": "NOSHADING"
+  },
+  {
+    "id": "A07",
+    "name": "Wireframe style",
+    "surface": "NOSHADING",
+    "wire": "WIREFRAME"
+  },
+  {
+    "id": "A08",
+    "name": "Isoparms style",
+    "surface": "NOSHADING",
+    "wire": "ISOPARMS"
+  },
+  {
+    "id": "A09",
+    "name": "Box style",
+    "surface": "NOSHADING",
+    "wire": "BOX"
+  },
+  {
+    "id": "A10",
+    "name": "Textures off",
+    "params": {
+      "BASEDRAW_DATA_TEXTURES": false
+    }
+  },
+  {
+    "id": "A11",
+    "name": "Textures on",
+    "prepare_params": {
+      "BASEDRAW_DATA_TEXTURES": false
+    },
+    "params": {
+      "BASEDRAW_DATA_TEXTURES": true
+    }
+  },
+  {
+    "id": "A12",
+    "name": "Enhanced viewport + SSAO + shadows + transparency",
+    "phone": true,
+    "params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": true,
+      "BASEDRAW_DATA_HQ_SSAO": true,
+      "BASEDRAW_DATA_HQ_SHADOWS": true,
+      "BASEDRAW_DATA_HQ_TRANSPARENCY": true,
+      "BASEDRAW_DATA_TEXTURES": true
+    }
+  },
+  {
+    "id": "A13",
+    "name": "Viewport post effects",
+    "params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": true,
+      "BASEDRAW_DATA_HQ_POST_EFFECTS": true
+    }
+  },
+  {
+    "id": "A14",
+    "name": "Viewport depth of field",
+    "params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": true,
+      "BASEDRAW_DATA_HQ_POST_EFFECTS": true,
+      "BASEDRAW_DATA_HQ_DEPTHOFFIELD": true
+    }
+  },
+  {
+    "id": "A15",
+    "name": "HUD and grid off",
+    "params": {
+      "BASEDRAW_DISPLAYFILTER_HUD": false,
+      "BASEDRAW_DISPLAYFILTER_GRID": false
+    }
+  },
+  {
+    "id": "A16",
+    "name": "HUD and grid on",
+    "prepare_params": {
+      "BASEDRAW_DISPLAYFILTER_HUD": false,
+      "BASEDRAW_DISPLAYFILTER_GRID": false
+    },
+    "params": {
+      "BASEDRAW_DISPLAYFILTER_HUD": true,
+      "BASEDRAW_DISPLAYFILTER_GRID": true
+    }
+  },
+  {
+    "id": "B01",
+    "name": "Single view",
+    "command": 13620,
+    "command_contains": "Single View"
+  },
+  {
+    "id": "B02",
+    "name": "Four views, streamed view active",
+    "phone": true,
+    "command": 13627,
+    "command_contains": "4 Views"
+  },
+  {
+    "id": "B03",
+    "name": "Four views, original streamed view inactive",
+    "ui": "Activate Top view, leaving Perspective visible",
+    "choice": true,
+    "prepare_command": 13627
+  },
+  {
+    "id": "B04",
+    "name": "Two views",
+    "command": 13622,
+    "command_contains": "2 Views Side-by-Side"
+  },
+  {
+    "id": "B05",
+    "name": "Switch arrangements while streaming",
+    "commands": [
+      13627,
+      13622,
+      13627
+    ]
+  },
+  {
+    "id": "B06",
+    "name": "Maximize view",
+    "command": 13640,
+    "command_contains": "Toggle Active View",
+    "prepare_commands": [
+      13627
+    ]
+  },
+  {
+    "id": "B07",
+    "name": "Restore view",
+    "command": 13640,
+    "command_contains": "Toggle Active View",
+    "prepare_commands": [
+      13627,
+      13640
+    ]
+  },
+  {
+    "id": "C01",
+    "name": "Switch active view between panels",
+    "ui": "Activate Top, then Front, then Perspective across the visible panels",
+    "choice": true,
+    "prepare_commands": [
+      13627
+    ]
+  },
+  {
+    "id": "C02",
+    "name": "Open new view panel and stream its view",
+    "command": 12544,
+    "command_contains": "New View Panel",
+    "choice": true,
+    "ui": "Activate the newly opened view panel so streaming can follow it; keep this panel open for the hold"
+  },
+  {
+    "id": "C03",
+    "name": "Close streamed view panel",
+    "prepare_command": 12544,
+    "prepare_ui": "Activate newly opened view panel",
+    "ui": "Close the newly opened active view panel while streaming",
+    "choice": true,
+    "phone": true
+  },
+  {
+    "id": "C04",
+    "name": "Observe pinned view versus active view",
+    "ui": "Activate Top view, leaving original Perspective visible",
+    "choice": true,
+    "prepare_commands": [
+      13627
+    ]
+  },
+  {
+    "id": "D01",
+    "name": "Editor camera",
+    "camera": "editor"
+  },
+  {
+    "id": "D02",
+    "name": "Scene camera",
+    "prepare_camera": "editor",
+    "camera": "scene"
+  },
+  {
+    "id": "D03",
+    "name": "Orthographic top",
+    "projection": "TOP",
+    "phone": true
+  },
+  {
+    "id": "D04",
+    "name": "Orthographic front",
+    "projection": "FRONT"
+  },
+  {
+    "id": "D05",
+    "name": "Safe frames and film offset",
+    "camera": "safe"
+  },
+  {
+    "id": "D06",
+    "name": "Render resolution aspect change",
+    "document": "aspect"
+  },
+  {
+    "id": "E01",
+    "name": "Main window resize",
+    "ui": "Resize the C4D main window substantially in both dimensions"
+  },
+  {
+    "id": "E02",
+    "name": "View splitter resize",
+    "ui": "Drag the central view splitter to change panel proportions",
+    "prepare_commands": [
+      13627
+    ]
+  },
+  {
+    "id": "E03",
+    "name": "Open second document",
+    "document": "open_second"
+  },
+  {
+    "id": "E04",
+    "name": "Switch documents",
+    "prepare_document": "second",
+    "document": "switch",
+    "phone": true
+  },
+  {
+    "id": "E05",
+    "name": "New document",
+    "document": "new"
+  },
+  {
+    "id": "E06",
+    "name": "Close active document",
+    "prepare_document": "second",
+    "document": "close"
+  },
+  {
+    "id": "E07",
+    "name": "Reopen test scene",
+    "document": "reopen"
+  },
+  {
+    "id": "F01",
+    "name": "Hardware viewport renderer",
+    "params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": true
+    },
+    "prepare_params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": false
+    }
+  },
+  {
+    "id": "F02",
+    "name": "Standard viewport renderer",
+    "params": {
+      "BASEDRAW_DATA_HQ_VIEWPORT": false
+    },
+    "availability": "Verify in the Viewport Options UI that this changes an available renderer, not just effect quality; otherwise mark SKIP with UI evidence"
+  },
+  {
+    "id": "F03",
+    "name": "Redshift Viewport Rendering",
+    "command": 1040239,
+    "command_contains": "Start IPR",
+    "verify_ipr": true
+  }
+]
