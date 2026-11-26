@@ -24,6 +24,7 @@ from .helper_process import DEFAULT_SHM_PATH
 from .native_boundary import (
     NATIVE_CAPTURE_BLACK_FRAME,
     NATIVE_CAPTURE_ENOSYS,
+    NATIVE_CAPTURE_FLAG_FINAL_BGRA,
     NATIVE_CAPTURE_NOT_READY,
     NATIVE_CAPTURE_DRAW_REQUIRED,
     NativeCaptureBoundary,
@@ -245,6 +246,8 @@ class ViewportCapture:
         self._native_capture_disabled = False
         # Prefer active editor draw selection by default without forcing a fresh render pass.
         self._native_capture_flags = _env_int("OMNISCIENT_C4D_NATIVE_CAPTURE_FLAGS", 2, minimum=0)
+        self._final_bgra_enabled = _env_true("OMNISCIENT_C4D_FINAL_BGRA", "1")
+        self._last_native_capture_bgra = False
         self._capture_due_redraw = None
         self._capture_due_draw_delegated = False
         self._capture_due_capture_called = False
@@ -937,6 +940,7 @@ class ViewportCapture:
         self._last_frame_reused = False
 
         rgba_bottom_up: bytes
+        use_final_bgra = bool(self._last_color_source == "native" and self._last_native_capture_bgra)
         if self._looks_black_rgb(
             rgba_top_down,
             width=width,
@@ -947,7 +951,7 @@ class ViewportCapture:
             self._black_frame_streak += 1
             self._maybe_enable_native_on_black()
             if not self._reject_black_frames:
-                rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+                rgba_bottom_up = rgba_top_down if use_final_bgra else self._flip_vertical_rgba(rgba_top_down, width, height)
                 if self._black_frame_streak == 1 or (self._black_frame_streak % 60) == 0:
                     logger.info(
                         "Viewport capture produced black frame and passed it through (%dx%d).",
@@ -979,7 +983,7 @@ class ViewportCapture:
                     self._black_frame_streak,
                 )
             self._black_frame_streak = 0
-            rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+            rgba_bottom_up = rgba_top_down if use_final_bgra else self._flip_vertical_rgba(rgba_top_down, width, height)
             self._last_good_rgba = rgba_bottom_up
             self._last_good_width = width
             self._last_good_height = height
@@ -1048,6 +1052,8 @@ class ViewportCapture:
         metadata["colorFrameReused"] = bool(self._last_frame_reused)
         metadata["colorFrameIdentical"] = bool(identical_frame)
         metadata["colorFrameIdenticalStreak"] = int(self._identical_frame_streak)
+        if use_final_bgra:
+            metadata["pixelLayout"] = {"version": 1, "format": "bgra8", "orientation": "top_down"}
         if depth_source:
             metadata["depthSource"] = depth_source
 
@@ -1162,7 +1168,8 @@ class ViewportCapture:
                 self._record_error("Native cached-only capture produced black frame")
                 return None
 
-        rgba_bottom_up = self._flip_vertical_rgba(rgba_top_down, width, height)
+        use_final_bgra = bool(self._last_native_capture_bgra)
+        rgba_bottom_up = rgba_top_down if use_final_bgra else self._flip_vertical_rgba(rgba_top_down, width, height)
         self._last_good_rgba = rgba_bottom_up
         self._last_good_width = width
         self._last_good_height = height
@@ -1192,6 +1199,8 @@ class ViewportCapture:
             "colorFrameIdenticalStreak": int(self._identical_frame_streak),
             "colorCaptureMode": "native_cached_only",
         }
+        if use_final_bgra:
+            metadata["pixelLayout"] = {"version": 1, "format": "bgra8", "orientation": "top_down"}
         self._attach_presentation(metadata, None)
         self._attach_rendered_control(metadata)
         return self._cache_acquired_frame(ViewportFrame(
@@ -1777,7 +1786,12 @@ class ViewportCapture:
                 self._force_main_view_redraw()
 
         self._stats.native_frames_attempted += 1
+        supports_bgra_fn = getattr(self._native_boundary, "supports_final_bgra", None)
+        use_bgra = bool(self._final_bgra_enabled and callable(supports_bgra_fn) and supports_bgra_fn())
         flags = int(self._native_capture_flags)
+        if use_bgra:
+            flags |= NATIVE_CAPTURE_FLAG_FINAL_BGRA
+        self._last_native_capture_bgra = use_bgra
         last_rc: Optional[int] = None
         last_err = ""
         rgba = self._call_native_capture(width, height, flags)
@@ -1802,7 +1816,7 @@ class ViewportCapture:
             if should_retry:
                 self._native_last_black_retry_ts = now
                 if self._force_main_view_redraw():
-                    rgba = self._call_native_capture(width, height, int(self._native_capture_flags))
+                    rgba = self._call_native_capture(width, height, flags)
                     if rgba is not None:
                         last_rc = None
                         last_err = ""

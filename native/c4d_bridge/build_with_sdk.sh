@@ -36,15 +36,22 @@ cat > "${CUSTOM_PATHS_FILE}" <<EOF
 MODULE ${MODULE_DIR}
 EOF
 
+BUILD_ARCH="${C4D_BUILD_ARCH:-arm64}"
+EXTRA_CXX_FLAGS="${C4D_EXTRA_CXX_FLAGS:--Wno-invalid-specialization}"
+
 cmake -S "${SDK_ROOT}" \
   -B "${BUILD_DIR}" \
   -G Xcode \
   -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)" \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" \
-  -DCMAKE_OSX_ARCHITECTURES="${C4D_BUILD_ARCH:-arm64}" \
+  -DCMAKE_OSX_ARCHITECTURES="${BUILD_ARCH}" \
+  -DCMAKE_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
   -DMAXON_SDK_CUSTOM_PATHS_FILE="${CUSTOM_PATHS_FILE}"
 
-cmake --build "${BUILD_DIR}" --config Release --target "${TARGET_NAME}"
+cmake --build "${BUILD_DIR}" --config Release --target "${TARGET_NAME}" -- \
+  ARCHS="${BUILD_ARCH}" \
+  ONLY_ACTIVE_ARCH=NO \
+  OTHER_CPLUSPLUSFLAGS="\$(inherited) ${EXTRA_CXX_FLAGS}"
 
 if [[ ! -f "${OUTPUT_XLIB}" ]]; then
   echo "Build succeeded but output not found: ${OUTPUT_XLIB}" >&2

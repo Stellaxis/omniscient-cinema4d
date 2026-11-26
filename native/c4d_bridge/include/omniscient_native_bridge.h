@@ -12,6 +12,7 @@
 
 // Reserved for future options (e.g. depth capture).
 #define OMNISCIENT_NATIVE_CAPTURE_FLAG_NONE 0u
+#define OMNISCIENT_NATIVE_CAPTURE_FLAG_FINAL_BGRA 0x04u
 
 // Return codes.
 #define OMNISCIENT_NATIVE_CAPTURE_OK 0
@@ -64,6 +65,7 @@ extern "C" {
 
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetAbiVersion(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetApiVersion(void);
+OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_SupportsFinalBgra(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_GetLifecycleState(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_IsReady(void);
 OMNISCIENT_NATIVE_EXPORT int32_t OmniscientNative_CaptureViewportRGBA(

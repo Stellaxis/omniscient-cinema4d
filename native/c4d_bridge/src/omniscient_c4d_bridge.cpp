@@ -40,6 +40,7 @@ constexpr Int32 OMNISCIENT_NATIVE_BOUNDARY_PLUGIN_ID = 1063036;
 constexpr Int32 OMNISCIENT_NATIVE_BOUNDARY_SCENEHOOK_ID = 1063037;
 constexpr UInt32 OMNISCIENT_NATIVE_CAPTURE_FLAG_RENDER_WITHOUT_POST = (1u << 0);
 constexpr UInt32 OMNISCIENT_NATIVE_CAPTURE_FLAG_ACTIVE_BASEDRAW_ONLY = (1u << 1);
+constexpr UInt32 OMNISCIENT_NATIVE_CAPTURE_FLAG_FINAL_BGRA_BIT = (1u << 2);
 // Native capture must only run when loaded by the C4D plugin lifecycle.
 // ctypes/dlopen-only loads keep this false and return NOT_READY safely.
 std::atomic<bool> g_isReady{false};
@@ -411,7 +412,8 @@ BaseDraw* ResolveActiveBaseDraw(BaseDocument* doc, UInt32 captureFlags = 0u)
 }
 
 Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
-    Int32 targetHeight, uint8_t* dstRgba, Int32 dstStrideBytes, Bool* outHasColor)
+    Int32 targetHeight, uint8_t* dstRgba, Int32 dstStrideBytes, Bool* outHasColor,
+    Bool outputBgra = false)
 {
 	const Int srcWidth = viewportImage.GetWidth();
 	const Int srcHeight = viewportImage.GetHeight();
@@ -424,7 +426,7 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 	const Int32 copyStride = targetWidth * 4;
 	const Int32 paddingBytes = dstStrideBytes - copyStride;
 
-	const maxon::PixelFormat rgba8Format = maxon::PixelFormats::RGBA::U8();
+	const maxon::PixelFormat rgba8Format = outputBgra ? maxon::PixelFormats::BGRA::U8() : maxon::PixelFormats::RGBA::U8();
 	const auto getPixelResult = viewportImage.GetPixelHandler(
 		rgba8Format,
 		rgba8Format.GetChannelOffsets(),
@@ -572,8 +574,9 @@ Bool CaptureViewportImageRGBA(
 			std::chrono::system_clock::now().time_since_epoch()).count());
 	}
 
+    const Bool outputBgra = (captureFlags & OMNISCIENT_NATIVE_CAPTURE_FLAG_FINAL_BGRA_BIT) != 0u;
     const Bool converted = ConvertViewportImageRGBA(viewportImage, targetWidth, targetHeight,
-        dstRgba, dstStrideBytes, outHasColor);
+        dstRgba, dstStrideBytes, outHasColor, outputBgra);
     // The second ImageRef was acquired immediately after the first, before any
     // conversion/resample, to isolate a one-time SDK/GPU wait.
     if (secondImage != nullptr && converted)
@@ -582,7 +585,7 @@ Bool CaptureViewportImageRGBA(
         Bool secondColor = false;
         const uint64_t secondConversionStart = MonotonicNanoseconds();
         const Bool secondConverted = ConvertViewportImageRGBA(secondImage, targetWidth, targetHeight,
-            second.data(), dstStrideBytes, &secondColor);
+            second.data(), dstStrideBytes, &secondColor, outputBgra);
         const uint64_t secondConversionNs = MonotonicNanoseconds() - secondConversionStart;
         g_readPerf[8].fetch_add(secondConversionNs);
         g_readPerf[19].store(secondConversionNs);
@@ -1331,6 +1334,11 @@ int32_t OmniscientNative_GetAbiVersion(void)
 int32_t OmniscientNative_GetApiVersion(void)
 {
 	return API_VERSION;
+}
+
+int32_t OmniscientNative_SupportsFinalBgra(void)
+{
+	return 1;
 }
 
 int32_t OmniscientNative_GetLifecycleState(void)
