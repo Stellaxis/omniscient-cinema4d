@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 _TRUE_STRINGS = {"1", "true", "yes", "on"}
 
 NATIVE_ABI_VERSION = 1
+NATIVE_CAPTURE_FLAG_FINAL_BGRA = 0x04
 NATIVE_CAPTURE_OK = 0
 NATIVE_CAPTURE_FAILED = -1
 NATIVE_CAPTURE_NO_DOCUMENT = -2
@@ -150,7 +151,24 @@ def _symbol_image_path(function: Any) -> Optional[str]:
 
 
 def _loaded_bridge_image_paths() -> List[str]:
-    """Inventory C4D-loaded macOS bridges using dyld metadata only."""
+    """Inventory C4D-loaded native bridges using dyld (macOS) or Win32 module lookup."""
+    if sys.platform == "win32":
+        try:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_module = kernel.GetModuleHandleW
+            get_module.argtypes = [ctypes.c_wchar_p]
+            get_module.restype = ctypes.c_void_p
+            module = get_module("omniscient_c4d_bridge.xdl64")
+            if not module:
+                return []
+            get_name = kernel.GetModuleFileNameW
+            get_name.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+            get_name.restype = ctypes.c_uint32
+            name = ctypes.create_unicode_buffer(32768)
+            count = get_name(module, name, len(name))
+            return [os.path.realpath(name.value)] if 0 < count < len(name) else []
+        except Exception:
+            return []
     if sys.platform != "darwin":
         return []
     process = ctypes.CDLL(None)
@@ -259,6 +277,7 @@ class NativeCaptureBoundary:
         self.last_capture_source = "unknown"
         self.last_capture_render_epoch_ns = 0
         self._capture_presentation_fn = self._reset_capture_cache_fn = None
+        self._supports_final_bgra_fn = None
         self.last_capture_acquisition = None
         self.last_capture_document_identity = 0
         self._pose_telemetry_enabled = False
@@ -311,6 +330,15 @@ class NativeCaptureBoundary:
 
     def is_enabled(self) -> bool:
         return bool(self._enabled)
+
+    def supports_final_bgra(self) -> bool:
+        fn = self._supports_final_bgra_fn
+        if not callable(fn):
+            return False
+        try:
+            return int(fn()) == 1
+        except Exception:
+            return False
 
     def is_available(self) -> bool:
         with self._lock:
@@ -736,6 +764,7 @@ class NativeCaptureBoundary:
     def _bind_symbols(self, library: Any, *, expected_path: str = "") -> bool:
         abi_fn = getattr(library, "OmniscientNative_GetAbiVersion", None)
         api_version_fn = getattr(library, "OmniscientNative_GetApiVersion", None)
+        supports_final_bgra_fn = getattr(library, "OmniscientNative_SupportsFinalBgra", None)
         ready_fn = getattr(library, "OmniscientNative_IsReady", None)
         capture_fn = getattr(library, "OmniscientNative_CaptureViewportRGBA", None)
         lifecycle_fn = getattr(library, "OmniscientNative_GetLifecycleState", None)
@@ -768,6 +797,7 @@ class NativeCaptureBoundary:
             expected_owner = os.path.normcase(os.path.realpath(expected_path))
             for name, function in (
                 ("GetAbiVersion", abi_fn), ("GetApiVersion", api_version_fn),
+                ("SupportsFinalBgra", supports_final_bgra_fn),
                 ("IsReady", ready_fn), ("CaptureViewportRGBA", capture_fn),
                 ("GetLifecycleState", lifecycle_fn), ("GetPerfCounter", perf_counter_fn),
                 ("ResetPerfCounters", reset_perf_counters_fn),
@@ -798,6 +828,9 @@ class NativeCaptureBoundary:
             if callable(api_version_fn):
                 api_version_fn.argtypes = []
                 api_version_fn.restype = ctypes.c_int32
+            if callable(supports_final_bgra_fn):
+                supports_final_bgra_fn.argtypes = []
+                supports_final_bgra_fn.restype = ctypes.c_int32
             ready_fn.argtypes = []
             ready_fn.restype = ctypes.c_int32
             if callable(lifecycle_fn):
@@ -884,6 +917,7 @@ class NativeCaptureBoundary:
 
         self._abi_fn = abi_fn
         self._api_version_fn = api_version_fn if callable(api_version_fn) else None
+        self._supports_final_bgra_fn = supports_final_bgra_fn if callable(supports_final_bgra_fn) else None
         self._ready_fn = ready_fn
         self._capture_fn = capture_fn
         self._arm_capture_due_fn = arm_capture_due_fn if callable(arm_capture_due_fn) else None
@@ -1278,6 +1312,27 @@ class NativeCaptureBoundary:
         return True
 
     def _try_bind_symbols_from_loaded_module(self, path: str) -> bool:
+        if sys.platform == "win32":
+            try:
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                get_module = kernel.GetModuleHandleW
+                get_module.argtypes = [ctypes.c_wchar_p]
+                get_module.restype = ctypes.c_void_p
+                handle = get_module(path) or get_module(os.path.basename(path))
+                if not handle:
+                    return False
+                loaded_library = ctypes.CDLL(path, handle=handle)
+            except Exception:
+                return False
+            if not self._bind_symbols(loaded_library, expected_path=path):
+                return False
+            self._library = loaded_library
+            self._loaded_path = path
+            self._bound_from_process_image = False
+            self._bound_from_loaded_module = True
+            self._last_error = None
+            logger.info("Native boundary symbols rebound from loaded Windows module handle.")
+            return True
         rtld_noload = int(getattr(os, "RTLD_NOLOAD", 0))
         if rtld_noload == 0:
             return False

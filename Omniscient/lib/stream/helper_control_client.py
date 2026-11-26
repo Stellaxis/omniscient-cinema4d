@@ -1,10 +1,12 @@
-"""Unix domain socket control client for the helper process."""
+"""Control client for the helper process (Unix domain socket on POSIX, TCP loopback on Windows)."""
 
 from __future__ import annotations
 
+import errno
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,6 +16,9 @@ from .models import StreamConfig
 
 
 DEFAULT_SOCKET_PATH = "/tmp/omniscient_helper.sock"
+DEFAULT_CONTROL_TRANSPORT = "tcp" if sys.platform.startswith("win") else "unix"
+DEFAULT_CONTROL_HOST = "127.0.0.1"
+DEFAULT_CONTROL_PORT = 18791
 
 
 @dataclass
@@ -38,8 +43,28 @@ class ControlResponse:
 class HelperControlClient:
     """Sends length-prefixed JSON commands to `omniscient-helper`."""
 
-    def __init__(self, socket_path: str = DEFAULT_SOCKET_PATH, connect_timeout_s: float = 5.0):
+    def __init__(
+        self,
+        socket_path: str = DEFAULT_SOCKET_PATH,
+        connect_timeout_s: float = 5.0,
+        *,
+        control_transport: Optional[str] = None,
+        control_host: str = DEFAULT_CONTROL_HOST,
+        control_port: int = DEFAULT_CONTROL_PORT,
+    ):
         self.socket_path = socket_path
+        transport = str(control_transport or "").strip().lower()
+        if transport not in ("unix", "tcp"):
+            transport = "tcp" if sys.platform.startswith("win") else "unix"
+        elif sys.platform.startswith("win") and transport == "unix":
+            transport = "tcp"
+        self.control_transport = transport
+        self.control_host = str(control_host or DEFAULT_CONTROL_HOST).strip() or DEFAULT_CONTROL_HOST
+        try:
+            port_val = int(control_port)
+        except (TypeError, ValueError):
+            port_val = DEFAULT_CONTROL_PORT
+        self.control_port = port_val if port_val > 0 else DEFAULT_CONTROL_PORT
         self.connect_timeout_s = float(connect_timeout_s)
         self._socket: Optional[socket.socket] = None
         self._lock = threading.RLock()
@@ -61,9 +86,16 @@ class HelperControlClient:
             while time.monotonic() <= deadline:
                 sock = None
                 try:
-                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    sock.settimeout(0.25)
-                    sock.connect(self.socket_path)
+                    if self.control_transport == "tcp":
+                        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        sock.settimeout(0.25)
+                        sock.connect((self.control_host, int(self.control_port)))
+                    else:
+                        if sys.platform.startswith("win") or not hasattr(socket, "AF_UNIX"):
+                            raise OSError(errno.EAFNOSUPPORT, "Unix sockets are not supported on Windows")
+                        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        sock.settimeout(0.25)
+                        sock.connect(self.socket_path)
                     self._socket = sock
                     return True
                 except OSError as exc:

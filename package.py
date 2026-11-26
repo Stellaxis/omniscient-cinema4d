@@ -20,8 +20,19 @@ from scripts.acceptance.archive_support import audit_archive
 
 ROOT = Path(__file__).resolve().parent
 PLATFORM = 'macos-arm64'
+SUPPORTED_PLATFORMS = ('macos-arm64', 'windows-x86_64')
 NATIVE_PATH = 'native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge.xlib'
 FORBIDDEN = {'__pycache__', '.DS_Store', '.git', 'AGENTS.md', '.codex', '.agents'}
+
+
+def native_relpath_for_platform(target_platform: str) -> str:
+    ext = '.xdl64' if target_platform.startswith('windows') else '.xlib'
+    return f'native_plugin/omniscient_c4d_bridge/omniscient_c4d_bridge{ext}'
+
+
+def helper_relpath_for_platform(target_platform: str) -> str:
+    name = 'omniscient-helper.exe' if target_platform.startswith('windows') else 'omniscient-helper'
+    return f'runtime/{target_platform}/bin/{name}'
 
 
 def run(args, *, cwd=None, env=None, log=None):
@@ -152,7 +163,8 @@ def shared_helper_artifact(blender_root, archive_path, helper_commit):
 
 
 def helper_build(helper_root, work, developer_dir, *, offline=False,
-                 blender_root=None, shared_package=None, rebuild=False, verify_head=False):
+                 blender_root=None, shared_package=None, rebuild=False, verify_head=False,
+                 helper_bin=None):
     identity = git_identity(helper_root, require_clean=True)
     if verify_head:
         remote_head = run(['git', '-C', helper_root, 'ls-remote', 'origin', 'HEAD']).split()[0]
@@ -174,6 +186,12 @@ def helper_build(helper_root, work, developer_dir, *, offline=False,
     cargo_source = (source / 'Cargo.toml').read_text()
     helper_version = re.search(r'^version\s*=\s*"([^"]+)"', cargo_source, re.M)
     identity.update({'version': helper_version[1], 'cargo_lock_sha256': sha256(source / 'Cargo.lock')})
+    if helper_bin is not None:
+        helper_bin = Path(helper_bin).resolve()
+        if not helper_bin.is_file():
+            raise RuntimeError(f'Explicit helper binary not found: {helper_bin}')
+        identity.update({'build_method': 'explicit_helper_binary', 'sha256': sha256(helper_bin)})
+        return helper_bin, source / 'scripts/signaling_server.py', identity
     if not rebuild:
         data, shared = shared_helper_artifact(blender_root or ROOT.parent / 'omniscient-blender-private',
                                             shared_package, identity['commit'])
@@ -200,9 +218,13 @@ def helper_build(helper_root, work, developer_dir, *, offline=False,
 
 def package(*, helper_root, output_dir, helper_developer_dir, native_developer_dir,
             native_build_dir=None, offline=False, blender_root=None, shared_helper_package=None,
-            rebuild_helper=False, verify_helper_head=False, candidate_build=None):
-    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
-        raise RuntimeError('This release candidate targets macOS arm64; build on Apple Silicon')
+            rebuild_helper=False, verify_helper_head=False, candidate_build=None,
+            target_platform=PLATFORM, prebuilt_native=False, helper_bin=None):
+    is_macos = target_platform == 'macos-arm64'
+    if is_macos and (platform.system() != 'Darwin' or platform.machine() != 'arm64'):
+        raise RuntimeError('macos-arm64 packages must be built on Apple Silicon')
+    if target_platform.startswith('windows') and not prebuilt_native and platform.system() != 'Windows':
+        raise RuntimeError('windows-x86_64 native builds require Windows (or pass --prebuilt-native)')
     output_dir.mkdir(parents=True, exist_ok=True)
     (ROOT / 'output').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='c4d-package-', dir=output_dir) as temporary:
@@ -224,26 +246,37 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
             shutil.copyfile(path, dest)
         helper, broker, helper_identity = helper_build(helper_root, work, helper_developer_dir, offline=offline,
             blender_root=blender_root, shared_package=shared_helper_package, rebuild=rebuild_helper,
-            verify_head=verify_helper_head)
-        helper_dest = stage / f'runtime/{PLATFORM}/bin/omniscient-helper'
-        if rebuild_helper:
+            verify_head=verify_helper_head, helper_bin=helper_bin)
+        helper_dest = stage / helper_relpath_for_platform(target_platform)
+        if is_macos and rebuild_helper:
             thin_and_sign(helper, helper_dest)
         else:
             # Re-signing an already signed arm64 artifact changes its identity.
             helper_dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(helper, helper_dest)
-            helper_dest.chmod(0o755)
-            if sha256(helper_dest) != helper_identity['sha256']:
+            if is_macos:
+                helper_dest.chmod(0o755)
+            if not rebuild_helper and 'sha256' in helper_identity and sha256(helper_dest) != helper_identity['sha256']:
                 raise RuntimeError('Shared helper identity changed during packaging')
         shutil.copyfile(broker, stage / 'runtime/signaling_server.py')
-        native_env = {**os.environ, 'DEVELOPER_DIR': native_developer_dir,
-                      'MACOSX_DEPLOYMENT_TARGET': '13.0', 'C4D_BUILD_ARCH': 'arm64'}
-        if native_build_dir:
-            native_env['C4D_BUILD_DIR'] = str(native_build_dir)
-        run([ROOT / 'native/c4d_bridge/build_with_sdk.sh'], env=native_env, log=output_dir / 'native-build.log')
+        if not prebuilt_native:
+            if is_macos:
+                native_env = {**os.environ, 'DEVELOPER_DIR': native_developer_dir,
+                              'MACOSX_DEPLOYMENT_TARGET': '13.0', 'C4D_BUILD_ARCH': 'arm64'}
+                if native_build_dir:
+                    native_env['C4D_BUILD_DIR'] = str(native_build_dir)
+                run([ROOT / 'native/c4d_bridge/build_with_sdk.sh'], env=native_env, log=output_dir / 'native-build.log')
+            else:
+                run(['powershell', '-ExecutionPolicy', 'Bypass', '-File',
+                     str(ROOT / 'native/c4d_bridge/build_with_sdk_windows.ps1')],
+                    log=output_dir / 'native-build.log')
         native_root = ROOT / 'Omniscient/native_plugin/omniscient_c4d_bridge'
-        native_dest = stage / NATIVE_PATH
-        thin_and_sign(native_root / native_dest.name, native_dest)
+        native_dest = stage / native_relpath_for_platform(target_platform)
+        if is_macos:
+            thin_and_sign(native_root / native_dest.name, native_dest)
+        else:
+            native_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(native_root / native_dest.name, native_dest)
         shutil.copytree(native_root / 'res', native_dest.parent / 'res')
         shutil.copyfile(ROOT / 'LICENSE', stage / 'LICENSE')
         acceptance = stage / 'acceptance'
@@ -257,24 +290,25 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
             shutil.copyfile(ROOT / 'scripts/performance' / name, performance / name)
         # Host runner is optional at install time and never registered as a plugin.
         manifest = {
-            'format': 1, 'platform': PLATFORM, 'protocol_version': 1, 'plugin_version': version(),
+            'format': 1, 'platform': target_platform, 'protocol_version': 1, 'plugin_version': version(),
             'c4d_source': git_identity(ROOT), 'helper_source': helper_identity,
             'native_abi': 1, 'native_host_api_family': '2026', 'native_depth': False,
             'native_source_sha256': source_digest([p for p in (ROOT / 'native/c4d_bridge').rglob('*')
-                if p.is_file() and p.suffix in ('.cpp', '.h', '.sh') and not any(s.startswith('_sdk_build') for s in p.parts)]),
+                if p.is_file() and p.suffix in ('.cpp', '.h', '.sh', '.ps1') and not any(s.startswith('_sdk_build') for s in p.parts)]),
             'artifacts': {}, 'files': {},
         }
         if candidate_build is not None:
             manifest['candidate_build'] = candidate_build
         for component, path in (('helper', helper_dest), ('native_bridge', native_dest)):
+            extra = audit_macho(path, native=component == 'native_bridge') if is_macos else {}
             manifest['artifacts'][component] = {'path': path.relative_to(stage).as_posix(),
-                'sha256': sha256(path), **audit_macho(path, native=component == 'native_bridge')}
+                'sha256': sha256(path), **extra}
         manifest['artifacts']['signaling'] = {'path': 'runtime/signaling_server.py', 'sha256': sha256(stage / 'runtime/signaling_server.py')}
         for path in sorted(stage.rglob('*')):
             if path.is_file():
                 manifest['files'][path.relative_to(stage).as_posix()] = sha256(path)
         (stage / 'runtime/manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-        archive_path = output_dir / f'Omniscient_c4d_v{version()}-{PLATFORM}-stream.zip'
+        archive_path = output_dir / f'Omniscient_c4d_v{version()}-{target_platform}-stream.zip'
         with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(stage.rglob('*')):
                 if path.is_file():
@@ -283,7 +317,8 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
                     mode = 0o755 if os.access(path, os.X_OK) else 0o644
                     info.external_attr = (stat.S_IFREG | mode) << 16
                     archive.writestr(info, path.read_bytes())
-        audit_archive(archive_path)
+        if is_macos:
+            audit_archive(archive_path)
         metadata = {'archive': archive_path.name, 'sha256': sha256(archive_path), 'manifest': manifest}
         (archive_path.with_suffix('.json')).write_text(json.dumps(metadata, indent=2) + '\n')
         print(f'Package: {archive_path}\nSHA-256: {metadata["sha256"]}')
@@ -292,16 +327,18 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--platform', choices=[PLATFORM], default=PLATFORM)
+    parser.add_argument('--platform', choices=SUPPORTED_PLATFORMS, default=PLATFORM)
     parser.add_argument('--helper-root', type=Path, default=ROOT.parent / 'omniscient-helper')
     parser.add_argument('--blender-root', type=Path, default=ROOT.parent / 'omniscient-blender-private')
     parser.add_argument('--shared-helper-package', type=Path, help='Current Blender release ZIP supplying the shared helper')
+    parser.add_argument('--helper-bin', type=Path, help='Explicit prebuilt helper binary (e.g. local helper 0.2.3 release)')
+    parser.add_argument('--prebuilt-native', action='store_true', help='Reuse already-staged native bridge instead of invoking SDK build')
     parser.add_argument('--verify-helper-head', action='store_true', help='Require helper HEAD to match its remote default HEAD')
     parser.add_argument('--rebuild-helper', action='store_true', help='Independent development build; forfeits shared artifact identity')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'output')
-    parser.add_argument('--helper-developer-dir', default='/Applications/Xcode 26.6.app/Contents/Developer')
-    parser.add_argument('--native-developer-dir', default='/Applications/Xcode 16.4.app/Contents/Developer')
-    parser.add_argument('--native-build-dir', type=Path, default=ROOT / 'native/c4d_bridge/_sdk_build_release16')
+    parser.add_argument('--helper-developer-dir', default='/Applications/Xcode.app/Contents/Developer')
+    parser.add_argument('--native-developer-dir', default='/Applications/Xcode.app/Contents/Developer')
+    parser.add_argument('--native-build-dir', type=Path, default=ROOT / 'native/c4d_bridge/_sdk_build_dev2026')
     parser.add_argument('--candidate-build', type=int)
     parser.add_argument('--audit', type=Path)
     parser.add_argument('--offline', action='store_true', help='Require every locked Cargo dependency to be cached')
@@ -316,7 +353,8 @@ def main():
                     native_build_dir=args.native_build_dir, offline=args.offline,
                     blender_root=args.blender_root.resolve(), shared_helper_package=args.shared_helper_package,
                     rebuild_helper=args.rebuild_helper, verify_helper_head=args.verify_helper_head or not args.offline,
-                    candidate_build=args.candidate_build)
+                    candidate_build=args.candidate_build, target_platform=args.platform,
+                    prebuilt_native=args.prebuilt_native, helper_bin=args.helper_bin)
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         parser.exit(1, f'Package failed: {error}\n')
 

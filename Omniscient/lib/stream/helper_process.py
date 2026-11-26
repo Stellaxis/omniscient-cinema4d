@@ -1,17 +1,46 @@
-"""Helper sidecar process lifecycle management."""
+"""Helper sidecar process lifecycle management (macOS, Linux, and Windows)."""
 
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Dict, List, Optional
 
+from .shared_memory import default_shm_path
 
-DEFAULT_SHM_PATH = "/tmp/omniscient_viewport.shm"
+
+DEFAULT_SHM_PATH = default_shm_path()
 DEFAULT_SOCKET_PATH = "/tmp/omniscient_helper.sock"
+DEFAULT_CONTROL_TRANSPORT = "tcp" if sys.platform.startswith("win") else "unix"
+DEFAULT_CONTROL_HOST = "127.0.0.1"
+DEFAULT_CONTROL_PORT = 18791
+
+
+def find_free_loopback_port(preferred_port: int = DEFAULT_CONTROL_PORT, host: str = DEFAULT_CONTROL_HOST) -> int:
+    """Return `preferred_port` if bindable on loopback, otherwise an available port."""
+    for port in (int(preferred_port), 0):
+        if port < 0:
+            continue
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            return int(sock.getsockname()[1])
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return int(preferred_port)
 
 
 @dataclass
@@ -19,8 +48,11 @@ class HelperProcessConfig:
     """Launch configuration for `omniscient-helper`."""
 
     executable_path: str = "omniscient-helper"
-    shared_memory_path: str = DEFAULT_SHM_PATH
+    shared_memory_path: str = field(default_factory=default_shm_path)
     socket_path: str = DEFAULT_SOCKET_PATH
+    control_transport: str = DEFAULT_CONTROL_TRANSPORT
+    control_host: str = DEFAULT_CONTROL_HOST
+    control_port: int = DEFAULT_CONTROL_PORT
     log_level: str = "info"
     tcp_port: int = 8765
     use_webrtc: bool = True
@@ -30,11 +62,20 @@ class HelperProcessConfig:
     env_overrides: Dict[str, str] = field(default_factory=dict)
     cwd: Optional[str] = None
 
+    def effective_control_transport(self) -> str:
+        transport = str(self.control_transport or "").strip().lower()
+        if transport not in ("unix", "tcp"):
+            return "tcp" if sys.platform.startswith("win") else "unix"
+        if sys.platform.startswith("win") and transport == "unix":
+            return "tcp"
+        return transport
+
     def _is_launch_script(self) -> bool:
         base = os.path.basename(self.executable_path).lower()
         return base in ("launch.sh", "launch")
 
     def _build_helper_args(self) -> List[str]:
+        transport = self.effective_control_transport()
         args = [
             "--shm",
             self.shared_memory_path,
@@ -45,6 +86,15 @@ class HelperProcessConfig:
             "--tcp-port",
             str(self.tcp_port),
         ]
+        if transport == "tcp":
+            args.extend([
+                "--control-transport",
+                "tcp",
+                "--control-host",
+                str(self.control_host or DEFAULT_CONTROL_HOST),
+                "--control-port",
+                str(int(self.control_port)),
+            ])
         if self.use_webrtc:
             args.append("--webrtc")
         if self.signaling_url:
@@ -58,6 +108,15 @@ class HelperProcessConfig:
         args: List[str] = []
         if self.tcp_port != 8765:
             args.extend(["--tcp-port", str(self.tcp_port)])
+        if self.effective_control_transport() == "tcp":
+            args.extend([
+                "--control-transport",
+                "tcp",
+                "--control-host",
+                str(self.control_host or DEFAULT_CONTROL_HOST),
+                "--control-port",
+                str(int(self.control_port)),
+            ])
         if self.use_webrtc:
             args.append("--webrtc")
         if self.signaling_url:
@@ -107,6 +166,8 @@ class HelperProcess:
         self._proc: Optional[subprocess.Popen] = None
         self._log_handle = None
         self._lock = Lock()
+        self.last_start_error: Optional[str] = None
+        self.last_start_winerror: Optional[int] = None
 
     @property
     def pid(self) -> Optional[int]:
@@ -125,6 +186,8 @@ class HelperProcess:
             if self.is_running():
                 return True
 
+            self.last_start_error = None
+            self.last_start_winerror = None
             env = os.environ.copy()
             env.update(self.config.env_overrides)
 
@@ -148,17 +211,22 @@ class HelperProcess:
                     stderr_target = self._log_handle
                 except OSError:
                     self._log_handle = None
+            popen_kwargs: Dict[str, object] = {
+                "cwd": self.config.cwd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": stdout_target,
+                "stderr": stderr_target,
+            }
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if creationflags:
+                popen_kwargs["creationflags"] = creationflags
             try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    cwd=self.config.cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_target,
-                    stderr=stderr_target,
-                )
-            except OSError:
+                self._proc = subprocess.Popen(cmd, **popen_kwargs)
+            except OSError as exc:
                 self._proc = None
+                self.last_start_error = str(exc)
+                self.last_start_winerror = getattr(exc, "winerror", None)
                 if self._log_handle is not None:
                     try:
                         self._log_handle.close()
@@ -169,13 +237,34 @@ class HelperProcess:
 
             return True
 
+    def _tcp_control_ready(self) -> bool:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.1)
+            sock.connect((self.config.control_host, int(self.config.control_port)))
+            return True
+        except OSError:
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
     def wait_until_ready(self, timeout_s: float = 5.0, poll_interval_s: float = 0.05) -> bool:
         deadline = time.monotonic() + max(timeout_s, 0.0)
+        use_tcp = self.config.effective_control_transport() == "tcp"
         while time.monotonic() <= deadline:
             if not self.is_running():
                 return False
-            if os.path.exists(self.config.socket_path):
-                return True
+            if use_tcp:
+                if self._tcp_control_ready():
+                    return True
+            else:
+                if os.path.exists(self.config.socket_path):
+                    return True
             time.sleep(poll_interval_s)
         return False
 
@@ -206,6 +295,12 @@ class HelperProcess:
             while time.monotonic() <= deadline:
                 if proc.poll() is not None:
                     self._proc = None
+                    if self._log_handle is not None:
+                        try:
+                            self._log_handle.close()
+                        except Exception:
+                            pass
+                        self._log_handle = None
                     return True
                 time.sleep(0.05)
 

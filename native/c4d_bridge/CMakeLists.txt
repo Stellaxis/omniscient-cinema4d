@@ -52,6 +52,12 @@ target_compile_definitions(omniscient_c4d_bridge PRIVATE MAXON_TARGET_RELEASE)
 
 if(APPLE)
   target_link_options(omniscient_c4d_bridge PRIVATE "-undefined" "dynamic_lookup")
+  set_target_properties(omniscient_c4d_bridge PROPERTIES SUFFIX ".xlib")
+elseif(WIN32)
+  target_compile_definitions(omniscient_c4d_bridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  set_target_properties(omniscient_c4d_bridge PROPERTIES SUFFIX ".xdl64")
+else()
+  set_target_properties(omniscient_c4d_bridge PROPERTIES SUFFIX ".xso64")
 endif()
 
 set_target_properties(omniscient_c4d_bridge PROPERTIES
