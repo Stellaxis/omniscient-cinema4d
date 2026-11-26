@@ -104,6 +104,7 @@ def test_connected_channels_with_broken_media_cannot_renew_retry_budget(runtime)
     with patch('stream.runtime.threading.Thread', return_value=thread):
         for attempt in range(5):
             now = 100 + attempt * 100
+            runtime._ready_state = SimpleNamespace(ready=True)
             runtime.session.viewport_capture.last_fresh_publish_mono = now
             status = progress_status(pipeline=attempt + 1)
             status['control_connected'] = True

@@ -1,4 +1,5 @@
 """Candidate42 control storm, identity, and recovery parity without a DCC."""
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from stream.runtime import StreamRuntime
 import test_stream_ar_controls as ar
 import test_stream_m5 as recording
 
-BENCH = Path('/Users/raphael/Documents/GitHub/Omniscient/omniscient-maya')
+BENCH = Path(os.environ.get('OMNISCIENT_TEST_MAYA_ROOT') or (Path(__file__).resolve().parents[2] / 'omniscient-maya'))
 
 
 def stamped(kind, event, **payload):

@@ -549,7 +549,7 @@ class ReadyAndGoodbyeSessionInstanceTests(unittest.TestCase):
             runtime._ready_state = type("Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "old"}}})()
             runtime._last_peer_session_instance = "old"
 
-            runtime.signaling.ready_state = lambda _u, _s: type(
+            runtime.signaling.ready_state = lambda _u, _s, **_kwargs: type(
                 "Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "new"}}}
             )()
             runtime._request_session_recovery = (
@@ -579,7 +579,7 @@ class ReadyAndGoodbyeSessionInstanceTests(unittest.TestCase):
             runtime._ready_state = type("Ready", (), {"ready": True, "raw": {"peer": {"sessionInstanceId": "old"}}})()
             runtime._last_peer_session_instance = "old"
 
-            runtime.signaling.ready_state = lambda _u, _s: type("Ready", (), {"ready": False, "raw": {}})()
+            runtime.signaling.ready_state = lambda _u, _s, **_kwargs: type("Ready", (), {"ready": False, "raw": {}})()
             runtime._request_session_recovery = (
                 lambda reason, immediate=False: calls.append((reason, immediate)) or True
             )
@@ -587,10 +587,11 @@ class ReadyAndGoodbyeSessionInstanceTests(unittest.TestCase):
             import stream.runtime as runtime_module
 
             original_monotonic = runtime_module.time.monotonic
-            monotonic_values = iter((10.0, 12.2))
-            runtime_module.time.monotonic = lambda: next(monotonic_values)
+            clock = [10.0]
+            runtime_module.time.monotonic = lambda: clock[0]
             try:
                 runtime._poll_ready_state()
+                clock[0] = 12.2
                 runtime._poll_ready_state()
             finally:
                 runtime_module.time.monotonic = original_monotonic

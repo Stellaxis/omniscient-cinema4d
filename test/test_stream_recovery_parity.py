@@ -45,6 +45,7 @@ def test_local_start_ack_does_not_reset_three_retry_budget(runtime):
     with patch('stream.runtime.threading.Thread', return_value=thread):
         now = 100.0
         for delay in (2, 4, 8):
+            runtime._ready_state = SimpleNamespace(ready=True)
             with patch('stream.runtime.time.monotonic', return_value=now):
                 assert not runtime._request_session_recovery('helper_connect_failed')
             with patch('stream.runtime.time.monotonic', return_value=now + delay - .01):
@@ -55,6 +56,7 @@ def test_local_start_ack_does_not_reset_three_retry_budget(runtime):
                 assert runtime._request_session_recovery('helper_connect_failed')
                 runtime._recovery_worker('helper_connect_failed')
             now += delay + .1
+        runtime._ready_state = SimpleNamespace(ready=True)
         with patch('stream.runtime.time.monotonic', return_value=now):
             assert not runtime._request_session_recovery('helper_connect_failed')
         runtime._last_control_udp_rx_ts = now + 100

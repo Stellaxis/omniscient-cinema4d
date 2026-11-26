@@ -242,6 +242,7 @@ class RuntimeReceiverMitigationTests(unittest.TestCase):
         def __init__(self, success=True):
             self.calls = 0
             self.success = success
+            self.stream_generation = 0
 
         def request_keyframe(self, timeout_s=1.0):
             del timeout_s
