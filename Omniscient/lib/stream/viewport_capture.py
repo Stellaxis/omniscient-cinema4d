@@ -843,8 +843,16 @@ class ViewportCapture:
         except Exception:
             doc = None
 
-        if self._capture_document is not None and doc != self._capture_document:
+        # C4D invalidates a Python document wrapper on KillDocument. Comparing
+        # that wrapper can itself raise ReferenceError, preventing every later
+        # capture from reaching the native bridge while the session stays alive.
+        try:
+            document_changed = self._capture_document is not None and doc != self._capture_document
+        except ReferenceError:
+            document_changed = True
+        if document_changed:
             self._invalidate_frame_cache()
+            self._native_document_identity = None
         self._capture_document = doc
         if doc is None:
             return None
