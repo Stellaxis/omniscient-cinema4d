@@ -395,6 +395,107 @@ class C4DCameraTakesManager:
                 child = child.GetNext()
         return None
 
+    def _camera_override_desc_ids(self, c4d_module: Any) -> List[Any]:
+        """Return the C4D DescIDs for camera transform & lens Take overrides."""
+        if c4d_module is None or not hasattr(c4d_module, "DescID") or not hasattr(c4d_module, "DescLevel"):
+            return []
+        desc_ids: List[Any] = []
+        dtype_vec = getattr(c4d_module, "DTYPE_VECTOR", None)
+        dtype_real = getattr(c4d_module, "DTYPE_REAL", None)
+        pos_id = getattr(c4d_module, "ID_BASEOBJECT_POSITION", None)
+        rot_id = getattr(c4d_module, "ID_BASEOBJECT_ROTATION", None)
+        if dtype_vec is not None and dtype_real is not None:
+            for vec_id in (pos_id, rot_id):
+                if vec_id is None:
+                    continue
+                vec_lvl = c4d_module.DescLevel(vec_id, dtype_vec, 0)
+                desc_ids.append(c4d_module.DescID(vec_lvl))
+                for comp in range(3):
+                    desc_ids.append(
+                        c4d_module.DescID(vec_lvl, c4d_module.DescLevel(1000 + comp, dtype_real, 0))
+                    )
+        if dtype_real is not None:
+            for lens_attr in ("CAMERAOBJECT_FOV", "CAMERA_FOCUS"):
+                lens_id = getattr(c4d_module, lens_attr, None)
+                if lens_id is not None:
+                    desc_ids.append(c4d_module.DescID(c4d_module.DescLevel(lens_id, dtype_real, 0)))
+        return desc_ids
+
+    def _ensure_take_camera_overrides(
+        self,
+        doc: Any,
+        take: Any,
+        cam: Any,
+        c4d_module: Any,
+        *,
+        delete_anim: bool,
+        snapshot_full_node: bool = False,
+    ) -> int:
+        """Create explicit Take System parameter/track overrides so takes stay isolated from Main/Original."""
+        if doc is None or take is None or cam is None:
+            return 0
+        get_take_data = getattr(doc, "GetTakeData", None)
+        if not callable(get_take_data):
+            return 0
+        take_data = get_take_data()
+        if take_data is None:
+            return 0
+
+        if snapshot_full_node:
+            override_node = getattr(take, "OverrideNode", None)
+            if callable(override_node):
+                try:
+                    override = override_node(take_data, cam, bool(delete_anim))
+                    if override is not None:
+                        return 1
+                except Exception:
+                    pass
+
+        find_or_add = getattr(take, "FindOrAddOverrideParam", None)
+        if not callable(find_or_add):
+            return 0
+
+        created = 0
+        for desc_id in self._camera_override_desc_ids(c4d_module):
+            try:
+                current_val = cam[desc_id]
+            except Exception:
+                current_val = None
+            try:
+                override = find_or_add(take_data, cam, desc_id, current_val, deleteAnim=bool(delete_anim))
+            except TypeError:
+                try:
+                    override = find_or_add(take_data, cam, desc_id, current_val)
+                except Exception:
+                    override = None
+            except Exception:
+                override = None
+            if override is not None:
+                created += 1
+                update_scene = getattr(override, "UpdateSceneNode", None)
+                if callable(update_scene):
+                    try:
+                        update_scene(take_data, desc_id)
+                    except Exception:
+                        pass
+        return created
+
+    def sync_take_overrides(self, doc: Any, cam: Any, c4d_module: Any, take_id: Optional[str] = None) -> int:
+        """Sync active take's BaseOverride scene node parameters after recording/reprocessing."""
+        if doc is None or cam is None:
+            return 0
+        meta = self._read_metadata(cam, c4d_module)
+        tid = take_id or meta.get("active_take_id") or ""
+        target = next((t for t in meta.get("takes", []) if t.get("id") == tid), None)
+        if target is None:
+            return 0
+        native_take = self._find_native_take(doc, target["native_take_name"])
+        if native_take is None:
+            return 0
+        return self._ensure_take_camera_overrides(
+            doc, native_take, cam, c4d_module, delete_anim=False, snapshot_full_node=False
+        )
+
     def _ensure_native_take(self, doc: Any, name: str, *, activate: bool = True) -> Optional[Any]:
         get_take_data = getattr(doc, "GetTakeData", None)
         if not callable(get_take_data):
@@ -434,7 +535,10 @@ class C4DCameraTakesManager:
         if target_id:
             for item in takes:
                 if item.get("id") == target_id and not item.get("is_original"):
-                    self._ensure_native_take(doc, item["native_take_name"], activate=True)
+                    native_take = self._ensure_native_take(doc, item["native_take_name"], activate=True)
+                    self._ensure_take_camera_overrides(
+                        doc, native_take, cam, c4d_module, delete_anim=False
+                    )
                     meta["active_take_id"] = item["id"]
                     self._write_metadata(cam, c4d_module, meta)
                     self._active_take_id = item["id"]
@@ -453,7 +557,10 @@ class C4DCameraTakesManager:
 
         if need_original:
             orig_name = "{0}.Original".format(cam_name)
-            self._ensure_native_take(doc, orig_name, activate=False)
+            orig_take = self._ensure_native_take(doc, orig_name, activate=False)
+            self._ensure_take_camera_overrides(
+                doc, orig_take, cam, c4d_module, delete_anim=False, snapshot_full_node=True
+            )
             takes.append({
                 "id": "original-" + uuid.uuid4().hex[:8],
                 "name": "Original",
@@ -472,6 +579,10 @@ class C4DCameraTakesManager:
             })
 
         native_name = action_name(cam_name, next_ordinal)
+        new_take = self._ensure_native_take(doc, native_name, activate=False)
+        self._ensure_take_camera_overrides(
+            doc, new_take, cam, c4d_module, delete_anim=True
+        )
         self._ensure_native_take(doc, native_name, activate=True)
         take_entry = {
             "id": "take-" + uuid.uuid4().hex[:8],
@@ -711,8 +822,12 @@ class C4DCameraTakesManager:
             c4d_rows.append((float(frame), c4d_pos, c4d_hpb, float(lens_val)))
 
         if callable(write_keys_callback):
-            self._ensure_native_take(doc, target["native_take_name"], activate=True)
+            native_take = self._ensure_native_take(doc, target["native_take_name"], activate=True)
+            self._ensure_take_camera_overrides(
+                doc, native_take, cam, c4d_module, delete_anim=not focal_only
+            )
             write_keys_callback(doc, cam, c4d_rows, focal_only=focal_only)
+            self.sync_take_overrides(doc, cam, c4d_module, take_id=take_id)
 
         target["smoothing"] = eff_smoothing
         target["focal_mode"] = eff_focal_mode

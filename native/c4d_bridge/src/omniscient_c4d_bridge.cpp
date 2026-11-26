@@ -24,6 +24,7 @@
 #include <vector>
 
 #ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #endif
 
@@ -456,8 +457,9 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 			{
 				for (Int32 x = 0; x < targetWidth; ++x)
 				{
-					const Int32 base = x * 4;
-					if (dstRow[base + 0] != 0 || dstRow[base + 1] != 0 || dstRow[base + 2] != 0)
+					uint32_t px = 0;
+					std::memcpy(&px, dstRow + (static_cast<size_t>(x) * 4u), sizeof(px));
+					if ((px & 0x00FFFFFFu) != 0u)
 					{
 						hasColor = true;
 						break;
@@ -493,6 +495,77 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 		if (cropH > srcHeight32) cropH = srcHeight32;
 		cropY = (srcHeight32 - cropH) / 2;
 	}
+
+#ifdef __APPLE__
+	// Fast SIMD/AMX path on macOS: materialize only the cropped ROI columns
+	// into a reusable thread-local scratch buffer and scale via Apple vImage.
+	// vImageScale_ARGB8888 is channel-order agnostic (works identically for
+	// both RGBA8 and BGRA8) and ~10-20x faster than scalar CPU resampling.
+	if (cropW > 0 && cropH > 0)
+	{
+		thread_local std::vector<uint8_t> cropScratch;
+		const size_t cropRowBytes = static_cast<size_t>(cropW) * 4u;
+		const size_t cropTotalBytes = cropRowBytes * static_cast<size_t>(cropH);
+		if (cropScratch.size() < cropTotalBytes)
+			cropScratch.resize(cropTotalBytes);
+
+		Bool fetchedAll = true;
+		for (Int32 y = 0; y < cropH; ++y)
+		{
+			uint8_t* rowDst = cropScratch.data() + (static_cast<size_t>(y) * cropRowBytes);
+			maxon::PixelMutableBuffer rowBuffer(rowDst, rgba8Format.GetBitsPerPixel());
+			if (getPixel.GetPixel(
+					maxon::ImagePos(static_cast<Int>(cropX), static_cast<Int>(cropY + y), static_cast<Int>(cropW)),
+					rowBuffer,
+					maxon::GETPIXELFLAGS::NONE) == maxon::FAILED)
+			{
+				fetchedAll = false;
+				break;
+			}
+		}
+		if (fetchedAll)
+		{
+			vImage_Buffer srcVBuf{};
+			srcVBuf.data = cropScratch.data();
+			srcVBuf.height = static_cast<vImagePixelCount>(cropH);
+			srcVBuf.width = static_cast<vImagePixelCount>(cropW);
+			srcVBuf.rowBytes = cropRowBytes;
+
+			vImage_Buffer dstVBuf{};
+			dstVBuf.data = dstRgba;
+			dstVBuf.height = static_cast<vImagePixelCount>(targetHeight);
+			dstVBuf.width = static_cast<vImagePixelCount>(targetWidth);
+			dstVBuf.rowBytes = static_cast<size_t>(dstStrideBytes);
+
+			if (vImageScale_ARGB8888(&srcVBuf, &dstVBuf, nullptr, kvImageNoFlags) == kvImageNoError)
+			{
+				Bool hasColor = false;
+				for (Int32 y = 0; y < targetHeight; ++y)
+				{
+					uint8_t* dstRow = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(dstStrideBytes));
+					if (!hasColor)
+					{
+						for (Int32 x = 0; x < targetWidth; ++x)
+						{
+							uint32_t px = 0;
+							std::memcpy(&px, dstRow + (static_cast<size_t>(x) * 4u), sizeof(px));
+							if ((px & 0x00FFFFFFu) != 0u)
+							{
+								hasColor = true;
+								break;
+							}
+						}
+					}
+					if (paddingBytes > 0)
+						std::memset(dstRow + copyStride, 0, static_cast<size_t>(paddingBytes));
+				}
+				if (outHasColor != nullptr)
+					*outHasColor = hasColor;
+				return true;
+			}
+		}
+	}
+#endif
 
 	// Filtering keeps thin viewport lines visible as their pixel phase changes.
 	// Read bulk SDK rows, then use a separable area/linear filter with bounded
@@ -711,20 +784,27 @@ void UpdateCachedCaptureFrame(
 	if (width <= 0 || height <= 0 || strideBytes < (width * 4) || srcRgba == nullptr)
 		return;
 	const size_t expectedSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-	std::vector<uint8_t> rgba(expectedSize, 0u);
 	const Int32 copyStride = width * 4;
-	for (Int32 y = 0; y < height; ++y)
-	{
-		const uint8_t* src = srcRgba + (static_cast<size_t>(y) * static_cast<size_t>(strideBytes));
-		uint8_t* dst = rgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(copyStride));
-		std::memcpy(dst, src, static_cast<size_t>(copyStride));
-	}
 	TimedCacheMutexLock guard(g_captureCacheMutex);
+	if (g_captureCacheRgba.size() != expectedSize)
+		g_captureCacheRgba.resize(expectedSize);
+	if (strideBytes == copyStride)
+	{
+		std::memcpy(g_captureCacheRgba.data(), srcRgba, expectedSize);
+	}
+	else
+	{
+		for (Int32 y = 0; y < height; ++y)
+		{
+			const uint8_t* src = srcRgba + (static_cast<size_t>(y) * static_cast<size_t>(strideBytes));
+			uint8_t* dst = g_captureCacheRgba.data() + (static_cast<size_t>(y) * static_cast<size_t>(copyStride));
+			std::memcpy(dst, src, static_cast<size_t>(copyStride));
+		}
+	}
 	g_captureCacheWidth = width;
 	g_captureCacheHeight = height;
 	g_captureCacheFlags = flags;
 	g_captureCacheDrawSerial = drawSerial;
-	g_captureCacheRgba.swap(rgba);
 	g_captureCachePose = g_copiedPose;
 	g_perfCachePublishUpdates.fetch_add(1u);
 	g_perfCachePublishBytes.fetch_add(static_cast<uint64_t>(expectedSize));
@@ -1138,7 +1218,11 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
         GetActiveDocument() != doc)
         return reject(omniscient::PostDrawSkip::draw_changed);
     // Never expose candidate pixels until the post-read generation validation.
-    std::vector<uint8_t> candidate(static_cast<size_t>(stride) * height);
+    // Reuse a thread-local buffer to avoid 3.6 MB per-frame heap alloc + zero-fill.
+    thread_local std::vector<uint8_t> candidate;
+    const size_t candidateBytes = static_cast<size_t>(stride) * static_cast<size_t>(height);
+    if (candidate.size() < candidateBytes)
+        candidate.resize(candidateBytes);
     Bool hasColor = false;
     const uint64_t captureStartEpochNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1169,7 +1253,7 @@ Bool TryPostDrawPublish(Int32 width, Int32 height, Int32 stride, uint8_t* dst,
     if (g_copiedPose.identity[1] != gate.view) return reject(omniscient::PostDrawSkip::view_changed);
     g_captureSource = 4;
     UpdateCachedCaptureFrame(width, height, stride, candidate.data(), flags, gate.drawSerial);
-    std::memcpy(dst, candidate.data(), candidate.size());
+    std::memcpy(dst, candidate.data(), candidateBytes);
     g_cachePostDrawSerial.store(gate.drawSerial);
     g_drawCapturedRequestSerial.store(requestSerial);
     g_scenehookCacheReuseCount.store(0);

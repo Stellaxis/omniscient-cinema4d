@@ -4,6 +4,7 @@ import sys
 import atexit
 import time
 import logging
+import urllib.parse
 import webbrowser
 
 # Add lib folder to the system path
@@ -16,6 +17,7 @@ import omniscient_importer
 from OmniscientSceneControl import OmniscientSceneControl
 from OmniscientMessage import OmniscientMessage
 from stream import qr_qrcodegen
+from stream.pairing import has_usable_lan_ip
 from stream.runtime import get_stream_runtime
 from stream.models import SessionPhase
 
@@ -35,7 +37,15 @@ class StreamQRUserArea(c4d.gui.GeUserArea):
     def __init__(self):
         super().__init__()
         self._pairing_url = ""
+        self._placeholder_text = "Scan the QR code in the Omniscient iOS app"
         self._matrix = None
+
+    def set_placeholder_text(self, text):
+        label = str(text or "Scan the QR code in the Omniscient iOS app")
+        if label != self._placeholder_text:
+            self._placeholder_text = label
+            if self._matrix is None:
+                self.Redraw()
 
     def set_pairing_url(self, pairing_url):
         url = str(pairing_url or "").strip()
@@ -70,7 +80,7 @@ class StreamQRUserArea(c4d.gui.GeUserArea):
 
         if self._matrix is None:
             self.DrawSetPen(c4d.Vector(0.45, 0.45, 0.45))
-            self.DrawText("Scan the QR code in the Omniscient iOS app", 8, height // 2 - 6)
+            self.DrawText(self._placeholder_text, 8, height // 2 - 6)
             return
 
         border = 4
@@ -222,6 +232,9 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
     ID_EDIT_FOCAL_MM = 3038
     ID_BTN_APPLY_FOCAL = 3039
     ID_HELP_TEXT = 3040
+    ID_EDIT_TAKE_NAME = 3041
+    ID_BTN_RENAME_TAKE = 3042
+    ID_BTN_EXPORT_DIAG = 3043
 
     def __init__(self):
         super().__init__()
@@ -230,9 +243,12 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         self._last_pairing_url = ""
         self._qr_svg_path = ""
         self._qr_hidden = False
+        self._framing_hidden = True
         self._connected = False
         self._take_ids = []
+        self._take_entries = []
         self._last_takes_signature = None
+        self._last_diag_export_msg = ""
         self._debug = os.environ.get("OMNISCIENT_C4D_STREAM_DEBUG", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
@@ -297,6 +313,10 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
                 self.AddButton(self.ID_BTN_DELETE_TAKE, c4d.BFH_FIT, name="Delete")
             self.GroupEnd()
             if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 1, ""):
+                self.AddEditText(self.ID_EDIT_TAKE_NAME, c4d.BFH_SCALEFIT)
+                self.AddButton(self.ID_BTN_RENAME_TAKE, c4d.BFH_FIT, name="Rename")
+            self.GroupEnd()
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 1, ""):
                 self.AddEditSlider(self.ID_SLIDER_SMOOTHING, c4d.BFH_SCALEFIT)
                 self.AddButton(self.ID_BTN_APPLY_SMOOTH, c4d.BFH_FIT, name="Re-smooth")
             self.GroupEnd()
@@ -304,6 +324,10 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
                 self.AddEditNumberArrows(self.ID_EDIT_FOCAL_MM, c4d.BFH_SCALEFIT)
                 self.AddButton(self.ID_BTN_APPLY_FOCAL, c4d.BFH_FIT, name="Set Focal (mm)")
             self.GroupEnd()
+        self.GroupEnd()
+
+        if self.GroupBegin(0, c4d.BFH_SCALEFIT, 1, 1, ""):
+            self.AddButton(self.ID_BTN_EXPORT_DIAG, c4d.BFH_SCALEFIT, name="Export Diagnostics")
         self.GroupEnd()
 
         if self._debug:
@@ -319,6 +343,8 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
     def InitValues(self):
         self.SetTimer(500)
         self.HideElement(self.ID_INLINE_BUTTONS, True)
+        self._framing_hidden = not self._debug
+        self.HideElement(self.ID_FRAMING_GROUP, self._framing_hidden)
         self.SetFloat(self.ID_SLIDER_SMOOTHING, 0.35, min=0.0, max=1.0, step=0.05)
         self.SetFloat(self.ID_EDIT_FOCAL_MM, 35.0, min=1.0, max=1000.0, step=1.0)
         self._qr_hidden = False
@@ -419,6 +445,28 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
                 c4d.EventAdd()
             self.refresh_from_runtime()
             return True
+        if id == self.ID_BTN_RENAME_TAKE:
+            take_id = self._selected_take_id()
+            new_name = str(self.GetString(self.ID_EDIT_TAKE_NAME) or "").strip()
+            doc = c4d.documents.GetActiveDocument()
+            cam = runtime.actions._live_control_scene_camera(doc)
+            if take_id and new_name and doc is not None and cam is not None:
+                runtime.actions.takes.rename_take(doc, cam, c4d, take_id, new_name)
+                c4d.EventAdd()
+            self.refresh_from_runtime()
+            return True
+        if id == self.ID_BTN_EXPORT_DIAG:
+            try:
+                bundle_path = runtime.export_support_bundle()
+                self._last_diag_export_msg = "Diagnostics saved: {0}".format(bundle_path)
+                try:
+                    c4d.CopyStringToClipboard(bundle_path)
+                except Exception:
+                    pass
+            except Exception as exc:
+                self._last_diag_export_msg = "Diagnostics export failed: {0}".format(exc)
+            self.refresh_from_runtime()
+            return True
         if id == self.ID_BTN_APPLY_SMOOTH:
             take_id = self._selected_take_id()
             if take_id:
@@ -504,9 +552,21 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
             self.SetString(self.ID_PAIRING, pairing_url)
         self._qr_svg_path = qr_svg_path
 
-        if pairing_url != self._last_pairing_url:
-            self._last_pairing_url = pairing_url
-            self._qr_area.set_pairing_url(pairing_url)
+        # Hold back the QR code if local signaling is still bound to loopback
+        # (offline / Wi-Fi joining); show "Waiting for LAN…" until a LAN IP exists.
+        sig_host = (urllib.parse.urlparse(signaling_url).hostname or "").strip().lower()
+        loopback_only = sig_host in ("127.0.0.1", "localhost", "::1") and not has_usable_lan_ip(sig_host)
+        effective_qr_url = "" if loopback_only else pairing_url
+        if loopback_only:
+            self._qr_area.set_placeholder_text("Waiting for LAN connection\u2026")
+            if helper_running and not streaming and not paused and phase != "error":
+                self.SetString(self.ID_STATUS, "Waiting for LAN\u2026")
+        else:
+            self._qr_area.set_placeholder_text("Scan the QR code in the Omniscient iOS app")
+
+        if effective_qr_url != self._last_pairing_url:
+            self._last_pairing_url = effective_qr_url
+            self._qr_area.set_pairing_url(effective_qr_url)
 
         # Track connection state for DestroyWindow behaviour.
         self._connected = webrtc_connected
@@ -519,6 +579,14 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
             self.HideElement(self.ID_QR_GROUP, show_controls)
             self.HideElement(self.ID_INLINE_BUTTONS, not show_controls)
             needs_layout = True
+
+        # Contextual AR Framing visibility: only show during active AR (or debug mode).
+        show_framing = bool(self._debug or (streaming and runtime.actions.is_ar_active()))
+        if (not show_framing) != self._framing_hidden:
+            self._framing_hidden = not show_framing
+            self.HideElement(self.ID_FRAMING_GROUP, self._framing_hidden)
+            needs_layout = True
+
         if needs_layout:
             self.LayoutChanged(self.ID_GROUP_MAIN)
 
@@ -535,6 +603,7 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         doc = c4d.documents.GetActiveDocument()
         cam = runtime.actions._live_control_scene_camera(doc) if doc is not None else None
         takes = runtime.actions.takes.list_takes(cam, c4d) if cam is not None else []
+        self._take_entries = takes
         sig = tuple((t.get("id"), t.get("name")) for t in takes)
         if sig != self._last_takes_signature:
             self._last_takes_signature = sig
@@ -547,11 +616,21 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
                 self.AddChild(self.ID_COMBO_TAKES, idx, label)
             if self._take_ids:
                 self.SetInt32(self.ID_COMBO_TAKES, len(self._take_ids) - 1)
+                self.SetString(self.ID_EDIT_TAKE_NAME, str(takes[-1].get("name", "")))
+
+        sel_idx = int(self.GetInt32(self.ID_COMBO_TAKES))
+        selected_take = takes[sel_idx] if 0 <= sel_idx < len(takes) else None
+        can_modify_take = bool(selected_take is not None and not selected_take.get("is_original"))
+        self.Enable(self.ID_BTN_DELETE_TAKE, can_modify_take)
+        self.Enable(self.ID_BTN_RENAME_TAKE, can_modify_take)
+        self.Enable(self.ID_EDIT_TAKE_NAME, can_modify_take)
 
         if phase == "error":
             diag = runtime.get_reachability_diagnostics()
             guidance = diag.get("guidance") or []
             self.SetString(self.ID_HELP_TEXT, guidance[0] if guidance else "")
+        elif self._last_diag_export_msg:
+            self.SetString(self.ID_HELP_TEXT, self._last_diag_export_msg)
         else:
             self.SetString(self.ID_HELP_TEXT, "")
 

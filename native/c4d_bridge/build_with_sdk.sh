@@ -51,7 +51,8 @@ cmake -S "${SDK_ROOT}" \
 cmake --build "${BUILD_DIR}" --config Release --target "${TARGET_NAME}" -- \
   ARCHS="${BUILD_ARCH}" \
   ONLY_ACTIVE_ARCH=NO \
-  OTHER_CPLUSPLUSFLAGS="\$(inherited) ${EXTRA_CXX_FLAGS}"
+  OTHER_CPLUSPLUSFLAGS="\$(inherited) ${EXTRA_CXX_FLAGS}" \
+  OTHER_LDFLAGS="\$(inherited) -framework Accelerate"
 
 if [[ ! -f "${OUTPUT_XLIB}" ]]; then
   echo "Build succeeded but output not found: ${OUTPUT_XLIB}" >&2

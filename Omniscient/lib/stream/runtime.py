@@ -21,9 +21,11 @@ from typing import Any, Deque, Dict, Optional
 
 from .c4d_actions import C4DActions
 from .capture_activity import CaptureActivity
+from .connection_deadline import ConnectionAttemptWatchdog
 from .control_router import ControlMessageRouter
 from .connection_retry import ConnectionRetry
 from .diagnostics import StreamDiagnostics
+from .support_bundle import export_support_bundle as _export_support_bundle
 from .helper_control_client import (
     DEFAULT_CONTROL_HOST,
     DEFAULT_CONTROL_PORT,
@@ -203,6 +205,7 @@ class StreamRuntime:
         self._last_recovery_reason: str = ""
         self._last_recovery_success_ts = 0.0
         self._connection_retry = ConnectionRetry()
+        self._attempt_watchdog = ConnectionAttemptWatchdog()
         self._pending_recovery_reason = ""
         self._recovery_helper_status = None
         self._peer_activity_mono = 0.0
@@ -1602,6 +1605,19 @@ class StreamRuntime:
             helper_winerror=getattr(self.helper_process, "last_start_winerror", None),
         )
 
+    def export_support_bundle(
+        self,
+        output_path: Optional[str] = None,
+        *,
+        crash_search_roots: Optional[Any] = None,
+    ) -> str:
+        """Export a redacted support diagnostics ZIP with bounded C4D crash logs."""
+        return _export_support_bundle(
+            self,
+            output_path=output_path,
+            crash_search_roots=crash_search_roots,
+        )
+
     def stop_stream(self) -> bool:
         with self._lock:
             if self._deferred_read_ms is not None:
@@ -2078,13 +2094,21 @@ class StreamRuntime:
         self._reset_relisten_tracking(now)
         return True
 
-    def _reset_health_tracking(self) -> None:
+    def _reset_health_tracking(self, *, reconnected: bool = False) -> None:
         self._recovery_helper_status = None
         self._media_pipeline_id = None
         self._media_totals = None
         self._media_recovery_pipeline = None
         self._helper_stream_generation = self.helper_control.stream_generation
-        self._reset_relisten_tracking(time.monotonic())
+        now_mono = time.monotonic()
+        self._reset_relisten_tracking(now_mono)
+        watchdog = getattr(self, "_attempt_watchdog", None)
+        if watchdog is not None:
+            watchdog.reset(
+                now=now_mono,
+                pending=bool(getattr(self, "_desired_running", False)),
+                reconnected=bool(reconnected),
+            )
         self._status_unknown_since = 0.0
         self._control_disconnected_since = 0.0
         self._webrtc_disconnected_since = 0.0
@@ -2172,6 +2196,26 @@ class StreamRuntime:
                 self._watchdogs_suppressed(now) or self._recovery_in_progress or
                 (self._recovery_thread and self._recovery_thread.is_alive())):
             return
+        fresh_at = self.session.viewport_capture.last_fresh_publish_mono
+        producer_fresh = bool(fresh_at > 0 and (now - fresh_at) <= STARVATION_GRACE_MS / 1000.0)
+        watchdog = getattr(self, "_attempt_watchdog", None)
+        if watchdog is not None and watchdog.observe_post_reconnect_video(
+            status,
+            now=now,
+            viewport_enabled=bool(self.session.config.viewport_enabled),
+            paused=False,
+            producer_fresh=producer_fresh,
+        ):
+            if self._media_recovery_pipeline != pipeline_id:
+                self.diagnostics.record(
+                    "warning",
+                    "runtime",
+                    "Post-reconnect video failed to resume within 5s; recovering",
+                    {"pipelineId": pipeline_id, "sentFramesTotal": totals[2]},
+                )
+                if self._request_session_recovery("post_reconnect_no_video"):
+                    self._media_recovery_pipeline = pipeline_id
+            return
         ages = {key: progress.get(key) for key in ("lastIngestAgeMs", "lastEncodeAgeMs", "lastSendAgeMs")}
         stalled = any((type(age) in (int, float) and math.isfinite(age) and age > STARVATION_GRACE_MS) or
                       (age is None and (now - self._media_pipeline_since) * 1000 > STARVATION_GRACE_MS)
@@ -2189,8 +2233,7 @@ class StreamRuntime:
                 self._connection_retry.reset()
                 self._recovery_attempt = 0
             return
-        fresh_at = self.session.viewport_capture.last_fresh_publish_mono
-        if fresh_at <= 0 or now - fresh_at > STARVATION_GRACE_MS / 1000.0:
+        if not producer_fresh:
             if not self._producer_stall_logged:
                 self.diagnostics.record("warning", "runtime", "Producer stalled; keeping helper pipeline", dict(ages, pipelineId=pipeline_id))
                 self._producer_stall_logged = True
@@ -2287,6 +2330,24 @@ class StreamRuntime:
                 # A fresh status gives negotiation back to the helper; do not
                 # execute a restart scheduled from an earlier missing status.
                 self._cancel_pending_recovery(self._pending_recovery_reason)
+            watchdog = getattr(self, "_attempt_watchdog", None)
+            if watchdog is not None:
+                attempt_verdict = watchdog.observe_connect_progress(
+                    helper_status,
+                    peer_instance=self._last_peer_session_instance,
+                    now=now,
+                )
+                if attempt_verdict == "stale":
+                    return
+                if attempt_verdict == "expired" and not self._watchdogs_suppressed(now):
+                    self.diagnostics.record(
+                        "warning",
+                        "runtime",
+                        "WebRTC connection attempt exceeded progress deadline; recovering",
+                        {"phase": watchdog.phase},
+                    )
+                    self._request_session_recovery("webrtc_connect_deadline_expired")
+                    return
         if pipeline_state == "connect_failed" and not webrtc_connected:
             self._request_session_recovery("helper_connect_failed")
             return
@@ -2310,6 +2371,13 @@ class StreamRuntime:
             self._cancel_pending_recovery("control_recovery_exhausted")
 
         if webrtc_connected:
+            watchdog = getattr(self, "_attempt_watchdog", None)
+            if watchdog is not None:
+                watchdog.observe_connect_progress(
+                    helper_status,
+                    peer_instance=self._last_peer_session_instance,
+                    now=now,
+                )
             self._webrtc_connected_once = True
             self._webrtc_disconnected_since = 0.0
             if control_connected:
@@ -2589,7 +2657,7 @@ class StreamRuntime:
                 # Keep the retry budget until recent sent frames prove health.
                 self._next_recovery_allowed_ts = 0.0
                 self._last_recovery_success_ts = now
-                self._reset_health_tracking()
+                self._reset_health_tracking(reconnected=True)
                 self.diagnostics.increment("session_recovery_success")
                 self.diagnostics.record(
                     "info",

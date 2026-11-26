@@ -97,7 +97,7 @@ def audit_macho(path, *, native=False):
     return {'architectures': architectures, 'dependencies': [s.strip() for s in dependencies]}
 
 
-def thin_and_sign(source, destination):
+def thin_and_sign(source, destination, *, sign_identity='-'):
     destination.parent.mkdir(parents=True, exist_ok=True)
     archs = run(['/usr/bin/lipo', '-archs', source]).split()
     if 'arm64' not in archs:
@@ -109,7 +109,11 @@ def thin_and_sign(source, destination):
     destination.chmod(0o755)
     if destination.suffix == '.xlib':
         run(['/usr/bin/install_name_tool', '-id', '@rpath/' + destination.name, destination])
-    run(['/usr/bin/codesign', '--force', '--sign', '-', destination])
+    sign_cmd = ['/usr/bin/codesign', '--force', '--sign', sign_identity]
+    if sign_identity != '-':
+        sign_cmd.extend(['--options', 'runtime', '--timestamp'])
+    sign_cmd.append(destination)
+    run(sign_cmd)
 
 
 def shared_helper_artifact(blender_root, archive_path, helper_commit):
@@ -219,7 +223,8 @@ def helper_build(helper_root, work, developer_dir, *, offline=False,
 def package(*, helper_root, output_dir, helper_developer_dir, native_developer_dir,
             native_build_dir=None, offline=False, blender_root=None, shared_helper_package=None,
             rebuild_helper=False, verify_helper_head=False, candidate_build=None,
-            target_platform=PLATFORM, prebuilt_native=False, helper_bin=None):
+            target_platform=PLATFORM, prebuilt_native=False, helper_bin=None,
+            sign_identity='-', notary_profile=None):
     is_macos = target_platform == 'macos-arm64'
     if is_macos and (platform.system() != 'Darwin' or platform.machine() != 'arm64'):
         raise RuntimeError('macos-arm64 packages must be built on Apple Silicon')
@@ -248,8 +253,8 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
             blender_root=blender_root, shared_package=shared_helper_package, rebuild=rebuild_helper,
             verify_head=verify_helper_head, helper_bin=helper_bin)
         helper_dest = stage / helper_relpath_for_platform(target_platform)
-        if is_macos and rebuild_helper:
-            thin_and_sign(helper, helper_dest)
+        if is_macos and (rebuild_helper or sign_identity != '-'):
+            thin_and_sign(helper, helper_dest, sign_identity=sign_identity)
         else:
             # Re-signing an already signed arm64 artifact changes its identity.
             helper_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -273,7 +278,7 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
         native_root = ROOT / 'Omniscient/native_plugin/omniscient_c4d_bridge'
         native_dest = stage / native_relpath_for_platform(target_platform)
         if is_macos:
-            thin_and_sign(native_root / native_dest.name, native_dest)
+            thin_and_sign(native_root / native_dest.name, native_dest, sign_identity=sign_identity)
         else:
             native_dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(native_root / native_dest.name, native_dest)
@@ -319,6 +324,10 @@ def package(*, helper_root, output_dir, helper_developer_dir, native_developer_d
                     archive.writestr(info, path.read_bytes())
         if is_macos:
             audit_archive(archive_path)
+            if notary_profile:
+                run(['/usr/bin/xcrun', 'notarytool', 'submit', archive_path,
+                     '--keychain-profile', notary_profile, '--wait'],
+                    log=output_dir / 'notary-submit.log')
         metadata = {'archive': archive_path.name, 'sha256': sha256(archive_path), 'manifest': manifest}
         (archive_path.with_suffix('.json')).write_text(json.dumps(metadata, indent=2) + '\n')
         print(f'Package: {archive_path}\nSHA-256: {metadata["sha256"]}')
@@ -340,6 +349,8 @@ def main():
     parser.add_argument('--native-developer-dir', default='/Applications/Xcode.app/Contents/Developer')
     parser.add_argument('--native-build-dir', type=Path, default=ROOT / 'native/c4d_bridge/_sdk_build_dev2026')
     parser.add_argument('--candidate-build', type=int)
+    parser.add_argument('--sign-identity', default='-', help='macOS codesign identity (default ad-hoc "-")')
+    parser.add_argument('--notary-profile', help='Optional xcrun notarytool keychain profile for release notarization')
     parser.add_argument('--audit', type=Path)
     parser.add_argument('--offline', action='store_true', help='Require every locked Cargo dependency to be cached')
     args = parser.parse_args()
@@ -354,7 +365,8 @@ def main():
                     blender_root=args.blender_root.resolve(), shared_helper_package=args.shared_helper_package,
                     rebuild_helper=args.rebuild_helper, verify_helper_head=args.verify_helper_head or not args.offline,
                     candidate_build=args.candidate_build, target_platform=args.platform,
-                    prebuilt_native=args.prebuilt_native, helper_bin=args.helper_bin)
+                    prebuilt_native=args.prebuilt_native, helper_bin=args.helper_bin,
+                    sign_identity=args.sign_identity, notary_profile=args.notary_profile)
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
         parser.exit(1, f'Package failed: {error}\n')
 

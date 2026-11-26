@@ -250,6 +250,13 @@ class C4DActions:
         self._orbit_dolly_gain = 1.0
         self._orbit_min_distance = 0.05
         self._orbit_frame_count = 0
+        # Cached scene-surface Auto Depth raycast state (Blender 3.2.1 parity).
+        self._auto_depth_cache_depth: Optional[float] = None
+        self._auto_depth_cache_ts: float = 0.0
+        self._auto_depth_cache_pos: Optional[Tuple[float, float, float]] = None
+        self._auto_depth_cache_fwd: Optional[Tuple[float, float, float]] = None
+        self._auto_depth_ttl_s: float = 0.15
+        self._auto_depth_lateral_invalidate_m: float = 0.05
         # Sticky viewport input mode — coalescing can drop fields from
         # payloads that only include viewportInputMode on gesture begin.
         self._last_viewport_input_mode = ""
@@ -2139,13 +2146,17 @@ class C4DActions:
                         int(self._record_playback_frame_gap_total),
                     )
                     continue
-            keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(frame), sample=sample)
+            keyed = self._insert_camera_record_keyframes(
+                doc, cam, frame=int(frame), sample=sample, defer_handle_update=True,
+            )
             if keyed:
                 keyed_any = True
                 self._record_last_keyed_frame = int(frame)
                 self._record_next_frame = int(frame) + 1
                 self._record_last_keyframe_ts = time.monotonic()
                 self._record_last_keyed_pose_sig = sample.pose_sig
+        if keyed_any:
+            self._finalize_record_curves(doc, cam)
         return keyed_any
 
     def _ensure_vector_track(self, cam: Any, desc_id: Any, component_index: int) -> Optional[Any]:
@@ -2164,6 +2175,76 @@ class C4DActions:
             return track.GetCurve()
         except Exception:
             return None
+
+    def _ensure_real_track(self, cam: Any, desc_id: Any) -> Optional[Any]:
+        if c4d is None or cam is None or desc_id is None:
+            return None
+        try:
+            real_id = c4d.DescLevel(desc_id, c4d.DTYPE_REAL, 0)
+            track_id = c4d.DescID(real_id)
+            find_track = getattr(cam, "FindCTrack", None)
+            track = find_track(track_id) if callable(find_track) else None
+            if track is None:
+                track = c4d.CTrack(cam, track_id)
+                cam.InsertTrackSorted(track)
+            self._apply_camera_anim_override_to_track(cam, track)
+            return track.GetCurve()
+        except Exception:
+            return None
+
+    def _remove_real_track(self, cam: Any, desc_id: Any) -> bool:
+        if c4d is None or cam is None or desc_id is None:
+            return False
+        try:
+            real_id = c4d.DescLevel(desc_id, c4d.DTYPE_REAL, 0)
+            track_id = c4d.DescID(real_id)
+            find_track = getattr(cam, "FindCTrack", None)
+            track = find_track(track_id) if callable(find_track) else None
+            if track is None:
+                return False
+            remove_track = getattr(cam, "RemoveTrack", None)
+            if callable(remove_track):
+                try:
+                    remove_track(track)
+                    return True
+                except Exception:
+                    pass
+            remove = getattr(track, "Remove", None)
+            if callable(remove):
+                try:
+                    remove()
+                    return True
+                except Exception:
+                    pass
+            tracks = getattr(cam, "tracks", None)
+            if isinstance(tracks, dict):
+                tracks.pop(track_id, None)
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _finalize_record_curves(self, doc: Any, cam: Any) -> None:
+        """Apply curve defaults / tangent updates once after a keyframe batch."""
+        if c4d is None or doc is None or cam is None:
+            return
+        for track in self._iter_camera_tracks(cam):
+            try:
+                curve = track.GetCurve()
+                if curve is None:
+                    continue
+                set_default = getattr(curve, "SetKeyDefault", None)
+                get_count = getattr(curve, "GetKeyCount", None)
+                if callable(set_default) and callable(get_count):
+                    count = int(get_count() or 0)
+                    if count > 0:
+                        set_default(doc, count - 1)
+            except Exception:
+                continue
+
+    def is_ar_active(self) -> bool:
+        with self._ar_state_lock:
+            return bool(time.monotonic() < self._ar_active_until and self._ar_final_rotation is not None)
 
     @staticmethod
     def _camera_object_name(cam: Any) -> str:
@@ -2380,6 +2461,9 @@ class C4DActions:
         for desc_id in (c4d.ID_BASEOBJECT_POSITION, c4d.ID_BASEOBJECT_ROTATION):
             for idx in range(3):
                 removed_any = self._remove_vector_track(cam, desc_id, idx) or removed_any
+        fov_id = getattr(c4d, "CAMERAOBJECT_FOV", None)
+        if fov_id is not None:
+            removed_any = self._remove_real_track(cam, fov_id) or removed_any
         return removed_any
 
     def _delete_existing_keys_at_frame(self, curve: Any, frame: int, fps: int) -> None:
@@ -2422,7 +2506,16 @@ class C4DActions:
         except Exception:
             pass
 
-    def _create_or_update_key(self, doc: Any, curve: Any, frame: int, fps: int, value: float) -> bool:
+    def _create_or_update_key(
+        self,
+        doc: Any,
+        curve: Any,
+        frame: int,
+        fps: int,
+        value: float,
+        *,
+        defer_handle_update: bool = False,
+    ) -> bool:
         if c4d is None or curve is None:
             return False
         try:
@@ -2436,10 +2529,11 @@ class C4DActions:
             if key is None:
                 return False
             key.SetValue(curve, float(value))
-            try:
-                curve.SetKeyDefault(doc, key_index)
-            except Exception:
-                pass
+            if not defer_handle_update:
+                try:
+                    curve.SetKeyDefault(doc, key_index)
+                except Exception:
+                    pass
             try:
                 interpolation = getattr(c4d, "CINTERPOLATION_LINEAR", None)
                 if interpolation is not None:
@@ -2457,6 +2551,8 @@ class C4DActions:
         *,
         frame: int,
         sample: Optional[CameraPoseSample] = None,
+        fov_rad: Optional[float] = None,
+        defer_handle_update: bool = False,
     ) -> bool:
         if c4d is None or doc is None or cam is None:
             return False
@@ -2472,10 +2568,23 @@ class C4DActions:
         ok_rotation = True
         for idx, value in enumerate(position):
             curve = self._ensure_vector_track(cam, c4d.ID_BASEOBJECT_POSITION, idx)
-            ok_position = self._create_or_update_key(doc, curve, frame, fps, value) and ok_position
+            ok_position = self._create_or_update_key(
+                doc, curve, frame, fps, value, defer_handle_update=defer_handle_update,
+            ) and ok_position
         for idx, value in enumerate(rotation):
             curve = self._ensure_vector_track(cam, c4d.ID_BASEOBJECT_ROTATION, idx)
-            ok_rotation = self._create_or_update_key(doc, curve, frame, fps, value) and ok_rotation
+            ok_rotation = self._create_or_update_key(
+                doc, curve, frame, fps, value, defer_handle_update=defer_handle_update,
+            ) and ok_rotation
+        if fov_rad is not None:
+            fov_id = getattr(c4d, "CAMERAOBJECT_FOV", None)
+            if fov_id is not None:
+                fov_curve = self._ensure_real_track(cam, fov_id)
+                if fov_curve is not None:
+                    self._create_or_update_key(
+                        doc, fov_curve, frame, fps, float(fov_rad),
+                        defer_handle_update=defer_handle_update,
+                    )
         success = bool(ok_position and ok_rotation)
         if success:
             self._request_redraw()
@@ -3507,12 +3616,24 @@ class C4DActions:
                 ) * nav_scale
                 if str(current_payload.get("moveMode", "fixed")).lower() == "adaptive":
                     # Match Blender's screen-proportional movement baseline
-                    # and multiplier at the current orbit reference depth.
-                    # Scene-surface Auto Depth remains a separate host feature.
+                    # using cached scene-surface Auto Depth raycast when available,
+                    # falling back cleanly to the current orbit reference depth.
                     reference = pivot - position
-                    depth = max(self._orbit_min_distance,
-                                abs(reference.x * forward_w.x + reference.y * forward_w.y
-                                    + reference.z * forward_w.z))
+                    fallback_depth = max(
+                        self._orbit_min_distance,
+                        abs(reference.x * forward_w.x + reference.y * forward_w.y
+                            + reference.z * forward_w.z),
+                    )
+                    depth = self._probe_adaptive_depth(
+                        doc,
+                        cam,
+                        position,
+                        forward_w,
+                        fallback_depth,
+                        move_x=move_x,
+                        move_z=move_z,
+                        unit_scale=unit_scale,
+                    )
                     try:
                         fov = self._safe_float(cam[c4d.CAMERAOBJECT_FOV], 0.9)
                     except Exception:
@@ -3586,6 +3707,108 @@ class C4DActions:
         payload["__live_rx_mono"] = time.monotonic()
         self._submit_coalesced_action("cam_fps", payload, _apply_from_payload)
         return ActionResult(True, "Queued cam_fps")
+
+    def _invalidate_auto_depth_cache(self) -> None:
+        self._auto_depth_cache_depth = None
+        self._auto_depth_cache_ts = 0.0
+        self._auto_depth_cache_pos = None
+        self._auto_depth_cache_fwd = None
+
+    def _probe_adaptive_depth(
+        self,
+        doc: Any,
+        cam: Any,
+        position: Any,
+        forward_w: Any,
+        fallback_depth: float,
+        *,
+        move_x: float = 0.0,
+        move_z: float = 0.0,
+        unit_scale: float = 100.0,
+    ) -> float:
+        """Cached Auto Depth raycast against scene polygon objects (Blender 3.2.1 parity)."""
+        if c4d is None or doc is None:
+            return float(fallback_depth)
+        utils = getattr(c4d, "utils", None)
+        collider_cls = getattr(utils, "GeRayCollider", None) if utils is not None else None
+        if collider_cls is None:
+            return float(fallback_depth)
+
+        now = time.monotonic()
+        pos_t = (float(position.x), float(position.y), float(position.z))
+        fwd_t = (float(forward_w.x), float(forward_w.y), float(forward_w.z))
+
+        # Invalidate cache immediately on lateral strafing/panning or pose shift.
+        lateral_active = abs(float(move_x)) > 1e-4 or abs(float(move_z)) > 1e-4
+        if lateral_active:
+            self._invalidate_auto_depth_cache()
+        elif (
+            self._auto_depth_cache_depth is not None
+            and (now - self._auto_depth_cache_ts) < self._auto_depth_ttl_s
+            and self._auto_depth_cache_pos is not None
+            and self._auto_depth_cache_fwd is not None
+        ):
+            dx = pos_t[0] - self._auto_depth_cache_pos[0]
+            dy = pos_t[1] - self._auto_depth_cache_pos[1]
+            dz = pos_t[2] - self._auto_depth_cache_pos[2]
+            moved_sq = dx * dx + dy * dy + dz * dz
+            dot_fwd = (
+                fwd_t[0] * self._auto_depth_cache_fwd[0]
+                + fwd_t[1] * self._auto_depth_cache_fwd[1]
+                + fwd_t[2] * self._auto_depth_cache_fwd[2]
+            )
+            max_lateral = max(1e-3, self._auto_depth_lateral_invalidate_m * float(unit_scale or 100.0))
+            if moved_sq <= (max_lateral * max_lateral) and dot_fwd >= 0.999:
+                return float(self._auto_depth_cache_depth)
+
+        ray_length = max(1000.0, float(fallback_depth) * 100.0)
+        best_dist: Optional[float] = None
+        first = doc.GetFirstObject() if hasattr(doc, "GetFirstObject") else None
+        if first is not None:
+            poly_type = getattr(c4d, "Opolygon", None)
+            collider = collider_cls()
+            tested = 0
+            for obj in self._walk_scene_objects(first):
+                if tested >= 64:
+                    break
+                if obj is cam:
+                    continue
+                target_poly = None
+                try:
+                    if poly_type is not None and obj.CheckType(poly_type):
+                        target_poly = obj
+                    elif hasattr(obj, "GetCache"):
+                        cache = obj.GetCache()
+                        if cache is not None and (poly_type is None or cache.CheckType(poly_type)):
+                            target_poly = cache
+                except Exception:
+                    continue
+                if target_poly is None:
+                    continue
+                tested += 1
+                try:
+                    if not collider.Init(target_poly):
+                        continue
+                    inv_mg = ~target_poly.GetMg()
+                    local_pos = inv_mg * position
+                    local_dir = inv_mg.MulV(forward_w).GetNormalized()
+                    if not collider.Intersect(local_pos, local_dir, ray_length):
+                        continue
+                    hit = collider.GetNearestIntersection()
+                    if isinstance(hit, dict):
+                        dist = self._safe_float(hit.get("distance"), -1.0)
+                        if dist > self._orbit_min_distance and (best_dist is None or dist < best_dist):
+                            best_dist = dist
+                except Exception:
+                    continue
+
+        if best_dist is not None and math.isfinite(best_dist) and best_dist > self._orbit_min_distance:
+            self._auto_depth_cache_depth = float(best_dist)
+            self._auto_depth_cache_ts = now
+            self._auto_depth_cache_pos = pos_t
+            self._auto_depth_cache_fwd = fwd_t
+            return float(best_dist)
+        return float(fallback_depth)
 
     @staticmethod
     def _ar_rotation_with_joystick(rotation, yaw):
@@ -3888,6 +4111,17 @@ class C4DActions:
                 cam[c4d.CAMERAOBJECT_FOV] = fov
             except Exception:
                 pass
+            if self._timeline_recording and self.takes.active_recorder is not None:
+                fps_now = self._doc_fps(doc)
+                try:
+                    cur_frame_int = int(doc.GetTime().GetFrame(fps_now))
+                except Exception:
+                    cur_frame_int = max(0, int(self._record_last_keyed_frame or 0))
+                fov_id = getattr(c4d, "CAMERAOBJECT_FOV", None)
+                if fov_id is not None:
+                    fov_curve = self._ensure_real_track(cam, fov_id)
+                    if fov_curve is not None:
+                        self._create_or_update_key(doc, fov_curve, cur_frame_int, fps_now, fov)
             if self.takes.active_recorder is not None:
                 fps_now = self._doc_fps(doc)
                 try:
@@ -3946,6 +4180,8 @@ class C4DActions:
                             end_frame=stop_frame,
                             framing_provenance=framing_prov,
                         )
+                        self._finalize_record_curves(doc, cam_for_stop)
+                        self.takes.sync_take_overrides(doc, cam_for_stop, c4d)
                 finally:
                     self._timeline_recording = False
                     self._timeline_playing = False
@@ -4063,10 +4299,18 @@ class C4DActions:
             if hasattr(target_doc, "StartUndo"):
                 target_doc.StartUndo()
             try:
+                fov_id = getattr(c4d, "CAMERAOBJECT_FOV", None)
                 if not focal_only:
                     self._clear_camera_record_tracks(target_cam)
+                elif fov_id is not None:
+                    self._remove_real_track(target_cam, fov_id)
                 aperture = self._safe_float(target_cam[c4d.CAMERAOBJECT_APERTURE], 36.0)
+                fps_val = self._doc_fps(target_doc)
+                last_fov = None
                 for frame_val, pos, hpb, lens_mm in rows:
+                    frame_int = int(round(frame_val))
+                    fov_rad = 2.0 * atan((aperture * 0.5) / max(1.0, float(lens_mm)))
+                    last_fov = fov_rad
                     if not focal_only:
                         sample = CameraPoseSample(
                             frame_pos=float(frame_val),
@@ -4077,13 +4321,29 @@ class C4DActions:
                         self._insert_camera_record_keyframes(
                             target_doc,
                             target_cam,
-                            frame=int(round(frame_val)),
+                            frame=frame_int,
                             sample=sample,
+                            fov_rad=fov_rad,
+                            defer_handle_update=True,
                         )
+                    elif fov_id is not None:
+                        fov_curve = self._ensure_real_track(target_cam, fov_id)
+                        if fov_curve is not None:
+                            self._create_or_update_key(
+                                target_doc,
+                                fov_curve,
+                                frame_int,
+                                fps_val,
+                                fov_rad,
+                                defer_handle_update=True,
+                            )
+                if last_fov is not None:
                     try:
-                        target_cam[c4d.CAMERAOBJECT_FOV] = 2.0 * atan((aperture * 0.5) / max(1.0, float(lens_mm)))
+                        target_cam[c4d.CAMERAOBJECT_FOV] = last_fov
                     except Exception:
                         pass
+                self._finalize_record_curves(target_doc, target_cam)
+                self.takes.sync_take_overrides(target_doc, target_cam, c4d, take_id=take_id)
             finally:
                 if hasattr(target_doc, "EndUndo"):
                     target_doc.EndUndo()

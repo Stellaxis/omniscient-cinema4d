@@ -51,7 +51,7 @@ target_include_directories(omniscient_c4d_bridge PRIVATE
 target_compile_definitions(omniscient_c4d_bridge PRIVATE MAXON_TARGET_RELEASE)
 
 if(APPLE)
-  target_link_options(omniscient_c4d_bridge PRIVATE "-undefined" "dynamic_lookup")
+  target_link_options(omniscient_c4d_bridge PRIVATE "-undefined" "dynamic_lookup" "-framework" "Accelerate")
   set_target_properties(omniscient_c4d_bridge PROPERTIES SUFFIX ".xlib")
 elseif(WIN32)
   target_compile_definitions(omniscient_c4d_bridge PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
