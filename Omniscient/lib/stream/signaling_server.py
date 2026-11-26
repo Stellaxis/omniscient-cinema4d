@@ -37,6 +37,9 @@ class LocalSignalingServer:
         self.preferred_port = int(preferred_port)
         self.process: Optional[subprocess.Popen] = None
         self.url: Optional[str] = None
+        self.loopback_url: Optional[str] = None
+        self.bound_port: Optional[int] = None
+        self.advertised_ip: Optional[str] = None
         self.helper_dir: Optional[str] = None
         self.log_path: Optional[str] = None
         self._log_handle: Optional[IO[str]] = None
@@ -212,7 +215,10 @@ class LocalSignalingServer:
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1},
                                           name="Omniscient C4D signaling", daemon=True)
                 self._server, self._thread = server, thread
+                self.bound_port = int(server.server_port)
+                self.advertised_ip = str(ip)
                 self.url = "http://{0}:{1}".format(ip, server.server_port)
+                self.loopback_url = "http://127.0.0.1:{0}".format(server.server_port)
                 thread.start()
                 return self.url
         except Exception:
@@ -220,6 +226,16 @@ class LocalSignalingServer:
         sys.modules.pop(name, None)
         self._module_name = None
         return None
+
+    def refresh_lan_url(self) -> Optional[str]:
+        """Re-evaluate the best LAN IP for the running embedded listener."""
+        if self._server is None or self.bound_port is None:
+            return self.url
+        ip = os.environ.get("OMNISCIENT_C4D_ADVERTISED_IP") or best_lan_ip()
+        if ip and ip != self.advertised_ip:
+            self.advertised_ip = str(ip)
+            self.url = "http://{0}:{1}".format(ip, self.bound_port)
+        return self.url
 
     def ready_state(self, base_url: str, session_id: str, *, timeout_s: float = 0.4) -> Optional[SignalingReadyState]:
         if not base_url or not session_id:
@@ -253,6 +269,9 @@ class LocalSignalingServer:
         process = self.process
         self.process = None
         self.url = None
+        self.loopback_url = None
+        self.bound_port = None
+        self.advertised_ip = None
         self._terminate_process(process)
         self._close_log_handle()
 

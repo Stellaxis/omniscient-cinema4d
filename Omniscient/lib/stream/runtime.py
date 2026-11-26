@@ -24,11 +24,33 @@ from .capture_activity import CaptureActivity
 from .control_router import ControlMessageRouter
 from .connection_retry import ConnectionRetry
 from .diagnostics import StreamDiagnostics
-from .helper_control_client import DEFAULT_SOCKET_PATH, HelperControlClient
-from .helper_process import DEFAULT_SHM_PATH, HelperProcess, HelperProcessConfig
+from .helper_control_client import (
+    DEFAULT_CONTROL_HOST,
+    DEFAULT_CONTROL_PORT,
+    DEFAULT_CONTROL_TRANSPORT,
+    DEFAULT_SOCKET_PATH,
+    HelperControlClient,
+)
+from .helper_process import (
+    DEFAULT_SHM_PATH,
+    HelperProcess,
+    HelperProcessConfig,
+    find_free_loopback_port,
+)
 from .native_boundary import capture_experiment_config
 from .models import SessionPhase, StreamConfig
-from .pairing import PairingInfo, create_pairing_info, make_session_id
+from .c4d_framing import FRAMING_MESSAGE_TYPES
+from .network_diagnostics import collect_pairing_reachability_diagnostics
+from .pairing import (
+    PairingInfo,
+    all_lan_ipv4_addresses,
+    create_pairing_info,
+    has_usable_lan_ip,
+    loopback_signaling_url,
+    make_session_id,
+)
+from .pairing_bonjour import BonjourAdvertiser
+from .phase_lock import CapturePhaseLock
 from .session_manager import StreamSessionManager
 from .shared_memory import SLOT_PAYLOAD_CAPACITY
 from .signaling_server import LocalSignalingServer, SignalingReadyState, discover_helper_dir
@@ -158,6 +180,8 @@ class StreamRuntime:
         self._deferred_read_generation = 0
         self._early_joystick_redraw = os.environ.get("OMNISCIENT_C4D_EARLY_JOYSTICK_REDRAW") == "1"
         self._capture_activity = CaptureActivity()
+        self._phase_lock = CapturePhaseLock()
+        self._last_pose_recv_mono: Optional[float] = None
         self._poll_stop = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
@@ -438,11 +462,25 @@ class StreamRuntime:
         self.signaling = LocalSignalingServer(
             preferred_port=int(os.environ.get("OMNISCIENT_C4D_SIGNALING_PORT", "8787"))
         )
+        self.bonjour = BonjourAdvertiser()
+        self._last_lan_refresh_ts = 0.0
+
+        control_transport = (
+            os.environ.get("OMNISCIENT_C4D_CONTROL_TRANSPORT", DEFAULT_CONTROL_TRANSPORT).strip().lower()
+            or DEFAULT_CONTROL_TRANSPORT
+        )
+        control_host = os.environ.get("OMNISCIENT_C4D_CONTROL_HOST", DEFAULT_CONTROL_HOST).strip() or DEFAULT_CONTROL_HOST
+        control_port = self._safe_int(os.environ.get("OMNISCIENT_C4D_CONTROL_PORT", str(DEFAULT_CONTROL_PORT)), DEFAULT_CONTROL_PORT)
+        if control_transport == "tcp":
+            control_port = find_free_loopback_port(control_port, host=control_host)
 
         process_config = HelperProcessConfig(
             executable_path=helper_path,
             shared_memory_path=os.environ.get("OMNISCIENT_C4D_SHM_PATH", DEFAULT_SHM_PATH),
             socket_path=os.environ.get("OMNISCIENT_C4D_HELPER_SOCKET", DEFAULT_SOCKET_PATH),
+            control_transport=control_transport,
+            control_host=control_host,
+            control_port=control_port,
             tcp_port=int(os.environ.get("OMNISCIENT_C4D_HELPER_TCP_PORT", "8765")),
             log_level=os.environ.get("OMNISCIENT_C4D_HELPER_LOG_LEVEL", "info"),
             use_webrtc=True,
@@ -462,7 +500,12 @@ class StreamRuntime:
         self.actions.record_start_finished_callback = self._finish_camera_record_transition
         self.router = ControlMessageRouter()
         self.helper_process = HelperProcess(process_config)
-        self.helper_control = HelperControlClient(socket_path=process_config.socket_path)
+        self.helper_control = HelperControlClient(
+            socket_path=process_config.socket_path,
+            control_transport=process_config.effective_control_transport(),
+            control_host=process_config.control_host,
+            control_port=process_config.control_port,
+        )
         self.session = StreamSessionManager(
             helper_process=self.helper_process,
             helper_control=self.helper_control,
@@ -645,7 +688,7 @@ class StreamRuntime:
             "latency_report",
             "controls_only",
             "timeline_state_request",
-        )
+        ) + FRAMING_MESSAGE_TYPES
         for msg_type in handled_types:
             self.router.register_handler(msg_type, self._dispatch_action)
         self.router.register_handler("goodbye", self._handle_goodbye)
@@ -683,6 +726,8 @@ class StreamRuntime:
             self._record_receiver_latency_report(payload)
             self.diagnostics.increment("receiver_latency_reports_received")
             return
+        if msg_type in ("cam_motion", "cam_pose", "cam_fps"):
+            self._last_pose_recv_mono = time.monotonic()
         if msg_type in ("clock_sync_ping", "cam_motion", "cam_pose", "cam_fps", "timeline", "viewport_mode", "focal_length", "camera_record"):
             payload["__omniscient_recv_epoch_ns"] = int(recv_epoch_ns)
         if self._should_drop_live_control_while_paused(msg_type):
@@ -1372,11 +1417,17 @@ class StreamRuntime:
             resolved_signaling = self._resolve_signaling_url(signaling_url).strip()
             if not resolved_signaling:
                 resolved_signaling = DEFAULT_SIGNALING_URL
+            owns_local_signaling = bool(self.signaling.url and resolved_signaling == self.signaling.url)
+            helper_signaling = (
+                self.signaling.loopback_url
+                if (owns_local_signaling and self.signaling.loopback_url)
+                else resolved_signaling
+            )
 
-            self.session.config.signaling_url = resolved_signaling
+            self.session.config.signaling_url = helper_signaling
             self.session.config.session_id = resolved_session
 
-            self.helper_process.config.signaling_url = resolved_signaling
+            self.helper_process.config.signaling_url = helper_signaling
             self.helper_process.config.session_id = resolved_session
             self._apply_ice_allow_ip_hint(resolved_signaling)
 
@@ -1390,7 +1441,7 @@ class StreamRuntime:
                 logger.exception("Failed to ensure scene camera before stream start")
 
             ok = self.session.start_session(
-                signaling_url=resolved_signaling,
+                signaling_url=helper_signaling,
                 session_id=resolved_session,
                 config=self.session.config,
             )
@@ -1428,9 +1479,13 @@ class StreamRuntime:
             self._start_poller_locked()
             self._start_capture_pump_locked()
 
+            bonjour_active = False
+            if owns_local_signaling:
+                bonjour_active = bool(self.bonjour.start(resolved_session, resolved_signaling))
             self.pairing_info = create_pairing_info(
                 session_id=resolved_session,
                 signaling_url=resolved_signaling,
+                bonjour=bonjour_active,
             )
             self.diagnostics.record(
                 "info",
@@ -1498,7 +1553,16 @@ class StreamRuntime:
 
                 ip = ipaddress.ip_address(host)
                 if ip.is_private or ip.is_loopback or ip.is_link_local:
-                    self.helper_process.config.env_overrides["OMNISCIENT_HELPER_ICE_ALLOW_IPS"] = host
+                    allowed = [host]
+                    if (
+                        not os.environ.get("OMNISCIENT_C4D_ADVERTISED_IP")
+                        and str(os.environ.get("OMNISCIENT_C4D_MULTI_NIC_ICE", "0")).strip().lower()
+                        in ("1", "true", "yes", "on")
+                    ):
+                        for extra in all_lan_ipv4_addresses():
+                            if extra not in allowed:
+                                allowed.append(extra)
+                    self.helper_process.config.env_overrides["OMNISCIENT_HELPER_ICE_ALLOW_IPS"] = ",".join(allowed)
                     return
             except ValueError:
                 pass
@@ -1506,12 +1570,46 @@ class StreamRuntime:
         except Exception:
             self.helper_process.config.env_overrides.pop("OMNISCIENT_HELPER_ICE_ALLOW_IPS", None)
 
+    def _maybe_refresh_pairing_lan_ip(self) -> None:
+        """Refresh pairing QR & Bonjour if the local LAN IP changes before connect."""
+        if self._webrtc_connected_once or not self.signaling.url or self.pairing_info is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_lan_refresh_ts) < 2.0:
+            return
+        self._last_lan_refresh_ts = now
+        refreshed_url = self.signaling.refresh_lan_url()
+        if refreshed_url and refreshed_url != self.pairing_info.signaling_url:
+            session_id = self.pairing_info.session_id
+            bonjour_active = bool(self.bonjour.start(session_id, refreshed_url))
+            self.pairing_info = create_pairing_info(
+                session_id=session_id,
+                signaling_url=refreshed_url,
+                bonjour=bonjour_active,
+            )
+            self._apply_ice_allow_ip_hint(refreshed_url)
+            self.diagnostics.record(
+                "info",
+                "pairing",
+                "Refreshed pairing QR after LAN IP change",
+                {"signaling_url": refreshed_url},
+            )
+
+    def get_reachability_diagnostics(self) -> Dict[str, Any]:
+        return collect_pairing_reachability_diagnostics(
+            app_path=sys.executable or "",
+            helper_error=str(getattr(self.helper_process, "last_start_error", "") or ""),
+            helper_winerror=getattr(self.helper_process, "last_start_winerror", None),
+        )
+
     def stop_stream(self) -> bool:
         with self._lock:
             if self._deferred_read_ms is not None:
                 self._cancel_deferred_read()
             self._desired_running = False
             self._stop_threads_locked()
+            self.bonjour.stop()
+            self.actions.framing.reset_session()
             self._invalidate_live_controls()
             ok = self.session.stop_session()
             self._ready_state = None
@@ -1691,6 +1789,7 @@ class StreamRuntime:
             deadline = time.monotonic() + (0.25 if self._webrtc_connected_once else self._poll_interval_s)
             try:
                 generation = self._control_generation
+                self._maybe_refresh_pairing_lan_ip()
                 self._poll_ready_state()
                 helper_status = self.session.poll_helper_status(
                     timeout_s=max(0.001, min(0.2, deadline - time.monotonic())))
@@ -1736,6 +1835,7 @@ class StreamRuntime:
                 if not self._should_pump_capture():
                     self._capture_activity.set_active(False)
                     next_deadline = 0.0
+                    self._phase_lock.reset()
                     self._poll_stop.wait(0.05)
                     continue
 
@@ -1749,6 +1849,7 @@ class StreamRuntime:
                     self._poll_stop.wait(max(0.001, next_deadline - now))
                     continue
 
+                current_deadline = next_deadline
                 self._monitor_capture_tick_stall()
                 self._recover_stale_main_thread_event()
                 self._queue_periodic_timeline_snapshot()
@@ -1789,10 +1890,17 @@ class StreamRuntime:
                     with self._event_state_lock:
                         self._capture_request_pending = True
                     self._post_main_thread_event()
-                next_deadline += interval
+                next_deadline = current_deadline + interval
                 if next_deadline <= now:
                     missed = int((now - next_deadline) / interval) + 1
                     next_deadline += float(missed) * interval
+                next_deadline = self._phase_lock.adjust_next_deadline(
+                    now=now,
+                    current_deadline=current_deadline,
+                    next_deadline=next_deadline,
+                    interval=interval,
+                    latest_pose_recv_mono=self._last_pose_recv_mono,
+                )
                 # The next iteration waits directly for the next frame deadline.
                 # An extra 1 ms sleep here doubles wakeups and can itself be
                 # deferred past the frame budget when C4D runs in the background.

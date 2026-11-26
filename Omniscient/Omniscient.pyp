@@ -204,6 +204,24 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
     ID_INLINE_BUTTONS = 3016
     ID_BUTTON_STOP = 3017
     ID_BUTTON_PAUSE = 3018
+    ID_FRAMING_GROUP = 3020
+    ID_CHK_HORIZON_LOCK = 3021
+    ID_CHK_HEIGHT_LOCK = 3022
+    ID_CHK_TRIPOD = 3023
+    ID_BTN_RECENTER = 3024
+    ID_BTN_SET_ORIGIN = 3025
+    ID_BTN_GO_ORIGIN = 3026
+    ID_TAKES_GROUP = 3030
+    ID_CHK_MANAGED_TAKES = 3031
+    ID_CHK_CONTINUE_RECORDING = 3032
+    ID_COMBO_TAKES = 3033
+    ID_BTN_ACTIVATE_TAKE = 3034
+    ID_BTN_DELETE_TAKE = 3035
+    ID_SLIDER_SMOOTHING = 3036
+    ID_BTN_APPLY_SMOOTH = 3037
+    ID_EDIT_FOCAL_MM = 3038
+    ID_BTN_APPLY_FOCAL = 3039
+    ID_HELP_TEXT = 3040
 
     def __init__(self):
         super().__init__()
@@ -213,6 +231,8 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         self._qr_svg_path = ""
         self._qr_hidden = False
         self._connected = False
+        self._take_ids = []
+        self._last_takes_signature = None
         self._debug = os.environ.get("OMNISCIENT_C4D_STREAM_DEBUG", "0").strip().lower() in (
             "1", "true", "yes", "on",
         )
@@ -246,6 +266,44 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
         if self.GroupBegin(self.ID_QR_GROUP, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 1, 0, ""):
             self.AddUserArea(self.ID_QR_AREA, c4d.BFH_SCALEFIT | c4d.BFV_SCALEFIT, 320, 320)
             self.AttachUserArea(self._qr_area, self.ID_QR_AREA)
+            self.AddStaticText(self.ID_HELP_TEXT, c4d.BFH_SCALEFIT, name="")
+        self.GroupEnd()
+
+        if self.GroupBegin(self.ID_FRAMING_GROUP, c4d.BFH_SCALEFIT, 1, 0, "AR Framing"):
+            self.GroupBorder(c4d.BORDER_GROUP_IN)
+            self.GroupBorderSpace(6, 4, 6, 4)
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 3, 1, ""):
+                self.AddCheckbox(self.ID_CHK_HORIZON_LOCK, c4d.BFH_LEFT, 0, 0, "Horizon Lock")
+                self.AddCheckbox(self.ID_CHK_HEIGHT_LOCK, c4d.BFH_LEFT, 0, 0, "Height Lock")
+                self.AddCheckbox(self.ID_CHK_TRIPOD, c4d.BFH_LEFT, 0, 0, "Tripod")
+            self.GroupEnd()
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 3, 1, ""):
+                self.AddButton(self.ID_BTN_RECENTER, c4d.BFH_SCALEFIT, name="Recenter")
+                self.AddButton(self.ID_BTN_SET_ORIGIN, c4d.BFH_SCALEFIT, name="Set Origin")
+                self.AddButton(self.ID_BTN_GO_ORIGIN, c4d.BFH_SCALEFIT, name="Go to Origin")
+            self.GroupEnd()
+        self.GroupEnd()
+
+        if self.GroupBegin(self.ID_TAKES_GROUP, c4d.BFH_SCALEFIT, 1, 0, "Camera Takes"):
+            self.GroupBorder(c4d.BORDER_GROUP_IN)
+            self.GroupBorderSpace(6, 4, 6, 4)
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 1, ""):
+                self.AddCheckbox(self.ID_CHK_MANAGED_TAKES, c4d.BFH_LEFT, 0, 0, "Managed Takes")
+                self.AddCheckbox(self.ID_CHK_CONTINUE_RECORDING, c4d.BFH_LEFT, 0, 0, "Continue Take")
+            self.GroupEnd()
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 3, 1, ""):
+                self.AddComboBox(self.ID_COMBO_TAKES, c4d.BFH_SCALEFIT)
+                self.AddButton(self.ID_BTN_ACTIVATE_TAKE, c4d.BFH_FIT, name="Activate")
+                self.AddButton(self.ID_BTN_DELETE_TAKE, c4d.BFH_FIT, name="Delete")
+            self.GroupEnd()
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 1, ""):
+                self.AddEditSlider(self.ID_SLIDER_SMOOTHING, c4d.BFH_SCALEFIT)
+                self.AddButton(self.ID_BTN_APPLY_SMOOTH, c4d.BFH_FIT, name="Re-smooth")
+            self.GroupEnd()
+            if self.GroupBegin(0, c4d.BFH_SCALEFIT, 2, 1, ""):
+                self.AddEditNumberArrows(self.ID_EDIT_FOCAL_MM, c4d.BFH_SCALEFIT)
+                self.AddButton(self.ID_BTN_APPLY_FOCAL, c4d.BFH_FIT, name="Set Focal (mm)")
+            self.GroupEnd()
         self.GroupEnd()
 
         if self._debug:
@@ -261,6 +319,8 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
     def InitValues(self):
         self.SetTimer(500)
         self.HideElement(self.ID_INLINE_BUTTONS, True)
+        self.SetFloat(self.ID_SLIDER_SMOOTHING, 0.35, min=0.0, max=1.0, step=0.05)
+        self.SetFloat(self.ID_EDIT_FOCAL_MM, 35.0, min=1.0, max=1000.0, step=1.0)
         self._qr_hidden = False
         self._connected = False
         self.refresh_from_runtime()
@@ -315,7 +375,71 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
                     runtime.pause_stream()
             self.refresh_from_runtime()
             return True
+        if id in (self.ID_CHK_HORIZON_LOCK, self.ID_CHK_HEIGHT_LOCK, self.ID_CHK_TRIPOD):
+            runtime.actions.dispatch(
+                "framing.set",
+                {
+                    "horizon_lock": bool(self.GetBool(self.ID_CHK_HORIZON_LOCK)),
+                    "height_lock": bool(self.GetBool(self.ID_CHK_HEIGHT_LOCK)),
+                    "tripod": bool(self.GetBool(self.ID_CHK_TRIPOD)),
+                },
+            )
+            return True
+        if id == self.ID_BTN_RECENTER:
+            runtime.actions.dispatch("framing.recenter", {})
+            return True
+        if id == self.ID_BTN_SET_ORIGIN:
+            runtime.actions.set_framing_home_from_pivot()
+            self.refresh_from_runtime()
+            return True
+        if id == self.ID_BTN_GO_ORIGIN:
+            runtime.actions.dispatch("framing.go_home", {})
+            return True
+        if id == self.ID_CHK_MANAGED_TAKES:
+            runtime.actions.takes.managed_takes_enabled = bool(self.GetBool(self.ID_CHK_MANAGED_TAKES))
+            return True
+        if id == self.ID_CHK_CONTINUE_RECORDING:
+            runtime.actions.takes.continue_recording_enabled = bool(self.GetBool(self.ID_CHK_CONTINUE_RECORDING))
+            return True
+        if id == self.ID_BTN_ACTIVATE_TAKE:
+            take_id = self._selected_take_id()
+            doc = c4d.documents.GetActiveDocument()
+            cam = runtime.actions._live_control_scene_camera(doc)
+            if take_id and doc is not None and cam is not None:
+                runtime.actions.takes.activate_take(doc, cam, c4d, take_id)
+                c4d.EventAdd()
+            self.refresh_from_runtime()
+            return True
+        if id == self.ID_BTN_DELETE_TAKE:
+            take_id = self._selected_take_id()
+            doc = c4d.documents.GetActiveDocument()
+            cam = runtime.actions._live_control_scene_camera(doc)
+            if take_id and doc is not None and cam is not None:
+                runtime.actions.takes.delete_take(doc, cam, c4d, take_id)
+                c4d.EventAdd()
+            self.refresh_from_runtime()
+            return True
+        if id == self.ID_BTN_APPLY_SMOOTH:
+            take_id = self._selected_take_id()
+            if take_id:
+                amount = float(self.GetFloat(self.ID_SLIDER_SMOOTHING))
+                runtime.actions.reprocess_camera_take(take_id, smoothing=amount)
+                c4d.EventAdd()
+            return True
+        if id == self.ID_BTN_APPLY_FOCAL:
+            take_id = self._selected_take_id()
+            if take_id:
+                mm = float(self.GetFloat(self.ID_EDIT_FOCAL_MM))
+                runtime.actions.reprocess_camera_take(take_id, focal_mode="CONSTANT", focal_constant=mm)
+                c4d.EventAdd()
+            return True
         return False
+
+    def _selected_take_id(self):
+        idx = int(self.GetInt32(self.ID_COMBO_TAKES))
+        if 0 <= idx < len(self._take_ids):
+            return self._take_ids[idx]
+        return ""
 
     def _start_stream(self, runtime):
         session_id = os.environ.get("OMNISCIENT_SESSION_ID")
@@ -399,6 +523,37 @@ class OmniscientStreamPanelDialog(c4d.gui.GeDialog):
             self.LayoutChanged(self.ID_GROUP_MAIN)
 
         self.SetString(self.ID_BUTTON_PAUSE, "Resume" if paused else "Pause")
+
+        framing_ui = runtime.actions.framing.ui_snapshot()
+        self.SetBool(self.ID_CHK_HORIZON_LOCK, bool(framing_ui.get("horizon_lock", False)))
+        self.SetBool(self.ID_CHK_HEIGHT_LOCK, bool(framing_ui.get("height_lock", False)))
+        self.SetBool(self.ID_CHK_TRIPOD, bool(framing_ui.get("tripod", False)))
+        self.Enable(self.ID_BTN_GO_ORIGIN, bool(framing_ui.get("has_home", False)))
+        self.SetBool(self.ID_CHK_MANAGED_TAKES, bool(runtime.actions.takes.managed_takes_enabled))
+        self.SetBool(self.ID_CHK_CONTINUE_RECORDING, bool(runtime.actions.takes.continue_recording_enabled))
+
+        doc = c4d.documents.GetActiveDocument()
+        cam = runtime.actions._live_control_scene_camera(doc) if doc is not None else None
+        takes = runtime.actions.takes.list_takes(cam, c4d) if cam is not None else []
+        sig = tuple((t.get("id"), t.get("name")) for t in takes)
+        if sig != self._last_takes_signature:
+            self._last_takes_signature = sig
+            self._take_ids = [str(t.get("id", "")) for t in takes]
+            self.FreeChildren(self.ID_COMBO_TAKES)
+            for idx, item in enumerate(takes):
+                label = str(item.get("name", "Take"))
+                if item.get("raw_available"):
+                    label += " [Raw]"
+                self.AddChild(self.ID_COMBO_TAKES, idx, label)
+            if self._take_ids:
+                self.SetInt32(self.ID_COMBO_TAKES, len(self._take_ids) - 1)
+
+        if phase == "error":
+            diag = runtime.get_reachability_diagnostics()
+            guidance = diag.get("guidance") or []
+            self.SetString(self.ID_HELP_TEXT, guidance[0] if guidance else "")
+        else:
+            self.SetString(self.ID_HELP_TEXT, "")
 
 
 def open_stream_panel():

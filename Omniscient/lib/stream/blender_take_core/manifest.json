@@ -1,0 +1,31 @@
+{
+  "source_repo": "omniscient-blender-private",
+  "source_commit": "4e14396d20681e3d9cd306effb083e364e74393b",
+  "files": {
+    "framing.py": {
+      "source_path": "OmniscientImporter/stream/framing.py",
+      "source_sha256": "f2acc36acd0cd8e348a58d8de8ea10f06d39745ca1e083d23dbc055681e4ad30",
+      "size_bytes": 3883
+    },
+    "take_core.py": {
+      "source_path": "OmniscientImporter/stream/take_core.py",
+      "source_sha256": "f59de2b3f5578dc4c8737293d413918dd917989eb4ceaf2c7092b0b5a792f25d",
+      "size_bytes": 13956
+    },
+    "take_resmooth_core.py": {
+      "source_path": "OmniscientImporter/stream/take_resmooth_core.py",
+      "source_sha256": "19c87a763187b552d857991496360f16c0d4b761922344edebc6f564500bae68",
+      "size_bytes": 18009
+    },
+    "take_framing.py": {
+      "source_path": "OmniscientImporter/stream/take_framing.py",
+      "source_sha256": "873fee493ffd0460df2156e874bf1ce978c33e7897f35b0fb74d861ddfe80a5b",
+      "size_bytes": 3260
+    },
+    "take_continue.py": {
+      "source_path": "OmniscientImporter/stream/take_continue.py",
+      "source_sha256": "4aa24e2c24fe76b1a7c96f985d0071292b630ca30a7b151d9729c761b50385ad",
+      "size_bytes": 1594
+    }
+  }
+}

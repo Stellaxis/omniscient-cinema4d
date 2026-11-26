@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .timeline_protocol import timeline_payload
 from .control_trace import ControlEventIds, positive_uint64
+from .c4d_framing import FRAMING_MESSAGE_TYPES, FramingController
+from .c4d_takes import C4DCameraTakesManager
 
 try:
     import c4d  # type: ignore
@@ -280,6 +282,8 @@ class C4DActions:
         self._ar_applied_samples = 0
         self._ar_applied_motion_seq = 0
         self._fps_applied_samples = 0
+        self.framing = FramingController()
+        self.takes = C4DCameraTakesManager()
         self._cam_motion_last_rx_seq = 0
         self._cam_motion_rx_origin_id = None
         self._stabilization_config_version = 0
@@ -415,6 +419,8 @@ class C4DActions:
     # -----------------------------------------------------------------------
 
     def dispatch(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
+        if msg_type in FRAMING_MESSAGE_TYPES:
+            return self._handle_framing_message(msg_type, dict(payload or {}))
         handler_name = "_handle_{0}".format(msg_type)
         handler = getattr(self, handler_name, None)
         if handler is None:
@@ -2849,7 +2855,28 @@ class C4DActions:
                     new_mg.v2 = composed_rot.v2
                     new_mg.v3 = composed_rot.v3
                     new_mg.off = new_off
-                    cam.SetMg(new_mg)
+                    units_per_meter = self._doc_units_per_meter(doc)
+                    sample_ts = self._safe_float(current_payload.get("timestamp"), time.time())
+                    if self.takes.active_recorder is not None:
+                        fps_now = self._doc_fps(doc)
+                        try:
+                            cur_frame = float(doc.GetTime().GetFrame(fps_now))
+                        except Exception:
+                            cur_frame = 0.0
+                        self.takes.active_recorder.record_motion_sample(
+                            current_payload,
+                            new_mg,
+                            timestamp_s=sample_ts,
+                            frame=cur_frame,
+                            lens_mm=self._current_focal_mm,
+                        )
+                    display_mg = self.framing.apply_to_c4d_matrix(
+                        new_mg,
+                        c4d,
+                        units_per_meter=units_per_meter,
+                        sample_timestamp=sample_ts,
+                    )
+                    cam.SetMg(display_mg)
                     if self._latency_telemetry_enabled:
                         self._emit_control_trace_applied(current_payload, camera=cam)
                     self._ar_applied_samples += 1
@@ -2874,7 +2901,28 @@ class C4DActions:
             c4d_world = self._ios_rot_to_c4d(~vm)
             world = ~vm
             c4d_world.off = c4d.Vector(world.off.x, world.off.y, -world.off.z)
-            cam.SetMg(c4d_world)
+            units_per_meter = self._doc_units_per_meter(doc)
+            sample_ts = self._safe_float(current_payload.get("timestamp"), time.time())
+            if self.takes.active_recorder is not None:
+                fps_now = self._doc_fps(doc)
+                try:
+                    cur_frame = float(doc.GetTime().GetFrame(fps_now))
+                except Exception:
+                    cur_frame = 0.0
+                self.takes.active_recorder.record_motion_sample(
+                    current_payload,
+                    c4d_world,
+                    timestamp_s=sample_ts,
+                    frame=cur_frame,
+                    lens_mm=self._current_focal_mm,
+                )
+            display_world = self.framing.apply_to_c4d_matrix(
+                c4d_world,
+                c4d,
+                units_per_meter=units_per_meter,
+                sample_timestamp=sample_ts,
+            )
+            cam.SetMg(display_world)
             if self._latency_telemetry_enabled:
                 self._emit_control_trace_applied(current_payload, camera=cam)
             self._ar_applied_samples += 1
@@ -3512,6 +3560,8 @@ class C4DActions:
             if self._timeline_recording and not self._timeline_playing:
                 self._tick_camera_recording(doc, include_playback=False)
             self._fps_applied_samples += 1
+            if self.takes.active_recorder is not None:
+                self.takes.active_recorder.mark_replay_issue("Joystick navigation used")
             if not self._latency_telemetry_enabled:
                 self._emit_control_trace_applied(current_payload)
             return ActionResult(True, "Applied cam_fps")
@@ -3838,6 +3888,17 @@ class C4DActions:
                 cam[c4d.CAMERAOBJECT_FOV] = fov
             except Exception:
                 pass
+            if self.takes.active_recorder is not None:
+                fps_now = self._doc_fps(doc)
+                try:
+                    cur_frame = float(doc.GetTime().GetFrame(fps_now))
+                except Exception:
+                    cur_frame = 0.0
+                self.takes.active_recorder.record_focal_event(
+                    mm,
+                    timestamp_s=self._safe_float(current_payload.get("timestamp"), time.time()),
+                    frame=cur_frame,
+                )
             self._request_redraw()
 
             self._emit_state(
@@ -3868,22 +3929,52 @@ class C4DActions:
                 payload["__c4d_partial_application"] = True
                 # Stop is a queue barrier. Flush through the current frame
                 # while recording ownership and pending pose samples exist.
-                self._tick_camera_recording(doc, include_playback=True)
-                self._log_camera_record_summary(action)
-                self._timeline_recording = False
-                self._timeline_playing = False
-                self._reset_camera_record_state()
+                try:
+                    self._tick_camera_recording(doc, include_playback=True)
+                    self._log_camera_record_summary(action)
+                    if doc is not None and self.takes.active_recorder is not None:
+                        cam_for_stop = self._prepare_record_camera(doc)
+                        stop_fps = self._doc_fps(doc)
+                        try:
+                            stop_frame = float(doc.GetTime().GetFrame(stop_fps))
+                        except Exception:
+                            stop_frame = float(self._record_last_keyed_frame or 0)
+                        framing_prov = self.framing.stop_recording_provenance()
+                        self.takes.finish_recording(
+                            cam_for_stop,
+                            c4d,
+                            end_frame=stop_frame,
+                            framing_provenance=framing_prov,
+                        )
+                finally:
+                    self._timeline_recording = False
+                    self._timeline_playing = False
+                    self._reset_camera_record_state()
             if doc is not None:
                 if action == "start":
                     cam = self._prepare_record_camera(doc)
                     if cam is not None:
-                        self._clear_camera_record_tracks(cam)
                         start_frame = 0
                         start_fps = self._doc_fps(doc)
                         try:
                             start_frame = int(doc.GetTime().GetFrame(start_fps))
                         except Exception:
                             start_frame = 0
+                        is_continue = False
+                        if self.takes.should_manage_recording(cam, c4d):
+                            framing_initial = self.framing.start_recording_provenance()
+                            _entry, is_continue = self.takes.begin_recording(
+                                doc,
+                                cam,
+                                c4d,
+                                fps=float(start_fps),
+                                start_frame=float(start_frame),
+                                units_per_meter=self._doc_units_per_meter(doc),
+                                lens_mm=self._current_focal_mm,
+                                framing_initial=framing_initial,
+                            )
+                        if not is_continue:
+                            self._clear_camera_record_tracks(cam)
                         start_sample = self._camera_pose_sample(cam, frame_pos=float(start_frame))
                         keyed = self._insert_camera_record_keyframes(doc, cam, frame=int(start_frame), sample=start_sample)
                         if keyed:
@@ -3925,6 +4016,95 @@ class C4DActions:
 
         self._submit_control_action(_apply, payload, persistent=True, supersession="camera_record" if action in ("start", "stop", "pause") else "")
         return ActionResult(True, "Queued camera_record")
+
+    def _handle_framing_message(self, msg_type: str, payload: Dict[str, Any]) -> ActionResult:
+        """Handle explicit framing.* messages from phone or local UI."""
+        msg = dict(payload or {})
+        msg["type"] = msg_type
+        if self.framing.enqueue_message(msg):
+            return ActionResult(True, "Queued {0}".format(msg_type))
+        return ActionResult(False, "Rejected {0}".format(msg_type))
+
+    def set_framing_home_from_pivot(self) -> ActionResult:
+        """Resolve the current C4D active object / modeling pivot as AR framing Home."""
+        if c4d is None:
+            return ActionResult(False, "c4d module unavailable")
+        doc = self._active_doc()
+        if doc is None:
+            return ActionResult(False, "No active document")
+        pivot_obj = doc.GetActiveObject() if hasattr(doc, "GetActiveObject") else None
+        if pivot_obj is None:
+            return ActionResult(False, "Select an object to define the framing origin")
+        mg = pivot_obj.GetMg() if hasattr(pivot_obj, "GetMg") else None
+        if mg is None:
+            return ActionResult(False, "Active object has no world matrix")
+        ok = self.framing.set_home_from_c4d_matrix(mg, units_per_meter=self._doc_units_per_meter(doc))
+        return ActionResult(ok, "Framing Home queued from pivot" if ok else "Could not queue framing Home")
+
+    def reprocess_camera_take(
+        self,
+        take_id: str,
+        *,
+        smoothing: Optional[float] = None,
+        focal_mode: Optional[str] = None,
+        focal_constant: Optional[float] = None,
+        focal_scale: Optional[float] = None,
+        focal_offset: Optional[float] = None,
+    ) -> ActionResult:
+        """Offline re-smoothing and/or focal-length reprocessing for a managed take."""
+        if c4d is None:
+            return ActionResult(False, "c4d module unavailable")
+        doc = self._active_doc()
+        cam = self._live_control_scene_camera(doc)
+        if doc is None or cam is None:
+            return ActionResult(False, "No active document or scene camera")
+
+        def _write_keys(target_doc, target_cam, rows, *, focal_only: bool = False):
+            if hasattr(target_doc, "StartUndo"):
+                target_doc.StartUndo()
+            try:
+                if not focal_only:
+                    self._clear_camera_record_tracks(target_cam)
+                aperture = self._safe_float(target_cam[c4d.CAMERAOBJECT_APERTURE], 36.0)
+                for frame_val, pos, hpb, lens_mm in rows:
+                    if not focal_only:
+                        sample = CameraPoseSample(
+                            frame_pos=float(frame_val),
+                            position=pos,
+                            rotation=hpb,
+                            pose_sig=pos + hpb,
+                        )
+                        self._insert_camera_record_keyframes(
+                            target_doc,
+                            target_cam,
+                            frame=int(round(frame_val)),
+                            sample=sample,
+                        )
+                    try:
+                        target_cam[c4d.CAMERAOBJECT_FOV] = 2.0 * atan((aperture * 0.5) / max(1.0, float(lens_mm)))
+                    except Exception:
+                        pass
+            finally:
+                if hasattr(target_doc, "EndUndo"):
+                    target_doc.EndUndo()
+            self._sync_draw_views(c4d, animate=True)
+
+        try:
+            rows = self.takes.reprocess_take(
+                doc,
+                cam,
+                c4d,
+                take_id,
+                smoothing=smoothing,
+                focal_mode=focal_mode,
+                focal_constant=focal_constant,
+                focal_scale=focal_scale,
+                focal_offset=focal_offset,
+                write_keys_callback=_write_keys,
+            )
+            return ActionResult(True, "Reprocessed take ({0} keys)".format(len(rows)))
+        except Exception as exc:
+            return ActionResult(False, str(exc))
 
     def _handle_playerReady(self, payload: Dict[str, Any]) -> ActionResult:
         def _apply() -> ActionResult:

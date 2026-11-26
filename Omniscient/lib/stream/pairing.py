@@ -192,6 +192,65 @@ def best_lan_ip(command_output=None, route_source=None) -> str:
     return fallback_global[0] if fallback_global else "127.0.0.1"
 
 
+def all_lan_ipv4_addresses(command_output=None) -> list:
+    """Return all non-VPN private IPv4 addresses sorted by LAN priority (for multi-NIC ICE)."""
+    command_output = command_output or _command_output
+    seen = set()
+    candidates = []
+    for interfaces in (_ifconfig_ipv4, _ip_addr_ipv4, _ipconfig_ipv4):
+        try:
+            for name, address in interfaces(command_output):
+                key = (str(name or ""), str(address or ""))
+                if key in seen:
+                    continue
+                seen.add(key)
+                priority = _interface_priority(name)
+                if priority is None:
+                    continue
+                try:
+                    ip = ipaddress.ip_address(str(address or "").strip())
+                except _NON_FATAL:
+                    continue
+                if ip.version == 4 and ip.is_private and not ip.is_loopback and not ip.is_link_local:
+                    candidates.append((priority, name, str(ip)))
+        except _NON_FATAL:
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    ordered = []
+    for _prio, _name, addr in candidates:
+        if addr not in ordered:
+            ordered.append(addr)
+    return ordered
+
+
+def has_usable_lan_ip(ip_text: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(str(ip_text or "").strip())
+        return ip.version == 4 and not ip.is_loopback and not ip.is_unspecified and not ip.is_link_local
+    except _NON_FATAL:
+        return False
+
+
+def loopback_signaling_url(signaling_url: str) -> str:
+    """Rewrite a local/private signaling URL to 127.0.0.1 for host-to-helper HTTP traffic."""
+    base = str(signaling_url or "").strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(base)
+        host = (parsed.hostname or "").strip()
+        if not parsed.scheme or not host:
+            return base
+        is_local = host.lower() == "localhost"
+        if not is_local:
+            ip = ipaddress.ip_address(host.split("%", 1)[0])
+            is_local = bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+        if not is_local:
+            return base
+        port_suffix = ":{0}".format(parsed.port) if parsed.port else ""
+        return urllib.parse.urlunparse((parsed.scheme, "127.0.0.1" + port_suffix, parsed.path, "", "", "")).rstrip("/")
+    except _NON_FATAL:
+        return base
+
+
 def _parse_signaling_host_port(signaling_url: str) -> Optional[Tuple[str, int]]:
     try:
         parsed = urllib.parse.urlparse(str(signaling_url or "").strip())
@@ -212,27 +271,30 @@ def _parse_signaling_host_port(signaling_url: str) -> Optional[Tuple[str, int]]:
         return None
 
 
-def make_pairing_url(session_id: str, signaling_url: str) -> str:
+def make_pairing_url(session_id: str, signaling_url: str, *, bonjour: bool = False) -> str:
     normalized_signaling = str(signaling_url or "").strip() or "https://omniscient-app.com"
     mode = urllib.parse.quote("viewport", safe="")
+    bj_suffix = "&bj=1" if bonjour else ""
     compact = _parse_signaling_host_port(normalized_signaling)
     if compact:
         host, port = compact
-        return "omniscient://c4d?mode={0}&session={1}&signalingHost={2}&signalingPort={3}".format(
+        return "omniscient://c4d?mode={0}&session={1}&signalingHost={2}&signalingPort={3}{4}".format(
             mode,
             urllib.parse.quote(session_id, safe=""),
             urllib.parse.quote(host, safe=""),
             port,
+            bj_suffix,
         )
-    return "omniscient://c4d?mode={0}&session={1}&signaling={2}".format(
+    return "omniscient://c4d?mode={0}&session={1}&signaling={2}{3}".format(
         mode,
         urllib.parse.quote(session_id, safe=""),
         urllib.parse.quote(normalized_signaling, safe=""),
+        bj_suffix,
     )
 
 
-def create_pairing_info(session_id: str, signaling_url: str) -> PairingInfo:
-    pairing_url = make_pairing_url(session_id, signaling_url)
+def create_pairing_info(session_id: str, signaling_url: str, *, bonjour: bool = False) -> PairingInfo:
+    pairing_url = make_pairing_url(session_id, signaling_url, bonjour=bonjour)
     qr_path = write_pairing_qr_svg(pairing_url, "omniscient_c4d_pairing_{0}.svg".format(session_id))
     return PairingInfo(
         session_id=session_id,
