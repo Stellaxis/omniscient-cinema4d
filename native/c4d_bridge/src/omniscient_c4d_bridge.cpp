@@ -428,11 +428,12 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 	const Int32 paddingBytes = dstStrideBytes - copyStride;
 
 	const maxon::PixelFormat rgba8Format = outputBgra ? maxon::PixelFormats::BGRA::U8() : maxon::PixelFormats::RGBA::U8();
+	const maxon::GETPIXELHANDLERFLAGS handlerFlags = maxon::GETPIXELHANDLERFLAGS::DONTAPPLYMASK;
 	const auto getPixelResult = viewportImage.GetPixelHandler(
 		rgba8Format,
 		rgba8Format.GetChannelOffsets(),
 		maxon::ColorProfile(),
-		maxon::GETPIXELHANDLERFLAGS::NONE,
+		handlerFlags,
 		nullptr);
 	if (getPixelResult == maxon::FAILED)
 		return false;
@@ -441,6 +442,66 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 	// Fast path: no scaling requested. Fetch directly into destination rows.
 	if (targetWidth == srcWidth32 && targetHeight == srcHeight32)
 	{
+#ifdef __APPLE__
+		if (targetHeight >= 64)
+		{
+			struct DirectCopyCtx {
+				maxon::ImageRef* image;
+				const maxon::PixelFormat* format;
+				maxon::GETPIXELHANDLERFLAGS flags;
+				uint8_t* dst;
+				Int32 width;
+				Int32 height;
+				Int32 stride;
+				Int32 copyStride;
+				Int32 paddingBytes;
+				size_t bands;
+				std::atomic<bool> ok;
+			};
+			constexpr size_t kBands = 8;
+			DirectCopyCtx ctx{&viewportImage, &rgba8Format, handlerFlags, dstRgba, targetWidth,
+			                  targetHeight, dstStrideBytes, copyStride, paddingBytes, kBands, true};
+			dispatch_apply_f(kBands, DISPATCH_APPLY_AUTO, &ctx, [](void* raw, size_t band) {
+				auto* c = static_cast<DirectCopyCtx*>(raw);
+				const Int32 y0 = static_cast<Int32>((static_cast<size_t>(c->height) * band) / c->bands);
+				const Int32 y1 = static_cast<Int32>((static_cast<size_t>(c->height) * (band + 1)) / c->bands);
+				if (y0 >= y1) return;
+				const auto handlerRes = c->image->GetPixelHandler(
+					*c->format, c->format->GetChannelOffsets(), maxon::ColorProfile(), c->flags, nullptr);
+				if (handlerRes == maxon::FAILED) { c->ok.store(false, std::memory_order_relaxed); return; }
+				auto& h = handlerRes.GetValue();
+				for (Int32 y = y0; y < y1; ++y)
+				{
+					uint8_t* dstRow = c->dst + (static_cast<size_t>(y) * static_cast<size_t>(c->stride));
+					maxon::PixelMutableBuffer rowBuf(dstRow, c->format->GetBitsPerPixel());
+					if (h.GetPixel(maxon::ImagePos(0, static_cast<Int>(y), static_cast<Int>(c->width)),
+					               rowBuf, maxon::GETPIXELFLAGS::NONE) == maxon::FAILED)
+					{
+						c->ok.store(false, std::memory_order_relaxed);
+						return;
+					}
+					if (c->paddingBytes > 0)
+						std::memset(dstRow + c->copyStride, 0, static_cast<size_t>(c->paddingBytes));
+				}
+			});
+			if (ctx.ok.load(std::memory_order_relaxed))
+			{
+				Bool hasColor = false;
+				for (Int32 y = 0; y < targetHeight && !hasColor; ++y)
+				{
+					const uint8_t* dstRow = dstRgba + (static_cast<size_t>(y) * static_cast<size_t>(dstStrideBytes));
+					for (Int32 x = 0; x < targetWidth; ++x)
+					{
+						uint32_t px = 0;
+						std::memcpy(&px, dstRow + (static_cast<size_t>(x) * 4u), sizeof(px));
+						if ((px & 0x00FFFFFFu) != 0u) { hasColor = true; break; }
+					}
+				}
+				if (outHasColor != nullptr) *outHasColor = hasColor;
+				return true;
+			}
+		}
+#endif
 		Bool hasColor = false;
 		for (Int32 y = 0; y < targetHeight; ++y)
 		{
@@ -510,17 +571,61 @@ Bool ConvertViewportImageRGBA(maxon::ImageRef& viewportImage, Int32 targetWidth,
 			cropScratch.resize(cropTotalBytes);
 
 		Bool fetchedAll = true;
-		for (Int32 y = 0; y < cropH; ++y)
+		if (cropH >= 64)
 		{
-			uint8_t* rowDst = cropScratch.data() + (static_cast<size_t>(y) * cropRowBytes);
-			maxon::PixelMutableBuffer rowBuffer(rowDst, rgba8Format.GetBitsPerPixel());
-			if (getPixel.GetPixel(
-					maxon::ImagePos(static_cast<Int>(cropX), static_cast<Int>(cropY + y), static_cast<Int>(cropW)),
-					rowBuffer,
-					maxon::GETPIXELFLAGS::NONE) == maxon::FAILED)
+			struct CropFetchCtx {
+				maxon::ImageRef* image;
+				const maxon::PixelFormat* format;
+				maxon::GETPIXELHANDLERFLAGS flags;
+				uint8_t* dst;
+				Int32 cropX;
+				Int32 cropY;
+				Int32 cropW;
+				Int32 cropH;
+				size_t rowBytes;
+				size_t bands;
+				std::atomic<bool> ok;
+			};
+			constexpr size_t kBands = 8;
+			CropFetchCtx ctx{&viewportImage, &rgba8Format, handlerFlags, cropScratch.data(),
+			                 cropX, cropY, cropW, cropH, cropRowBytes, kBands, true};
+			dispatch_apply_f(kBands, DISPATCH_APPLY_AUTO, &ctx, [](void* raw, size_t band) {
+				auto* c = static_cast<CropFetchCtx*>(raw);
+				const Int32 y0 = static_cast<Int32>((static_cast<size_t>(c->cropH) * band) / c->bands);
+				const Int32 y1 = static_cast<Int32>((static_cast<size_t>(c->cropH) * (band + 1)) / c->bands);
+				if (y0 >= y1) return;
+				const auto handlerRes = c->image->GetPixelHandler(
+					*c->format, c->format->GetChannelOffsets(), maxon::ColorProfile(), c->flags, nullptr);
+				if (handlerRes == maxon::FAILED) { c->ok.store(false, std::memory_order_relaxed); return; }
+				auto& h = handlerRes.GetValue();
+				for (Int32 y = y0; y < y1; ++y)
+				{
+					uint8_t* rowDst = c->dst + (static_cast<size_t>(y) * c->rowBytes);
+					maxon::PixelMutableBuffer rowBuf(rowDst, c->format->GetBitsPerPixel());
+					if (h.GetPixel(maxon::ImagePos(static_cast<Int>(c->cropX), static_cast<Int>(c->cropY + y), static_cast<Int>(c->cropW)),
+					               rowBuf, maxon::GETPIXELFLAGS::NONE) == maxon::FAILED)
+					{
+						c->ok.store(false, std::memory_order_relaxed);
+						return;
+					}
+				}
+			});
+			fetchedAll = ctx.ok.load(std::memory_order_relaxed);
+		}
+		else
+		{
+			for (Int32 y = 0; y < cropH; ++y)
 			{
-				fetchedAll = false;
-				break;
+				uint8_t* rowDst = cropScratch.data() + (static_cast<size_t>(y) * cropRowBytes);
+				maxon::PixelMutableBuffer rowBuffer(rowDst, rgba8Format.GetBitsPerPixel());
+				if (getPixel.GetPixel(
+						maxon::ImagePos(static_cast<Int>(cropX), static_cast<Int>(cropY + y), static_cast<Int>(cropW)),
+						rowBuffer,
+						maxon::GETPIXELFLAGS::NONE) == maxon::FAILED)
+				{
+					fetchedAll = false;
+					break;
+				}
 			}
 		}
 		if (fetchedAll)
