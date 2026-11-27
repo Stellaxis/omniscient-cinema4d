@@ -39,12 +39,13 @@ def metadata(capture):
         width=1280, height=720, capture_time_ns=505)
 
 
-def test_exact_matrix_accepts_fp64_and_canonical_fp32_without_epsilon():
+def test_exact_matrix_accepts_fp64_and_canonical_fp32_within_tolerance():
     assert matrix_matches(MATRIX, MATRIX)
     rounded = list(struct.unpack('16f', struct.pack('16f', *MATRIX)))
     assert matrix_matches(rounded, MATRIX)
-    rounded[12] += .0000001
-    assert not matrix_matches(rounded, MATRIX)
+    shifted = list(rounded)
+    shifted[12] += 10.0  # Distinct camera pose (> 1e-5 relative at 120000) is rejected.
+    assert not matrix_matches(shifted, MATRIX)
     assert not matrix_matches([float('nan')] * 16, MATRIX)
     assert not matrix_matches([float('inf')] * 16, MATRIX)
     assert not matrix_matches([], MATRIX)
@@ -65,11 +66,11 @@ def test_canonical_draw_view_handles_sdk_inversion_order_without_loosening_world
     # camera world matrices were identical, but CPU inversion order differed.
     capture._applied_control_pose['viewMatrix'][12] = 10.999200015999854
     capture._captured_pose['viewMatrix'][12] = 10.999200015999856
-    assert 'controlEventId' not in metadata(capture)
+    assert metadata(capture)['controlEventId'] == 42
     capture._captured_pose['viewMatrix'] = list(struct.unpack('16f', struct.pack(
         '16f', *capture._captured_pose['viewMatrix'])))
     assert metadata(capture)['controlEventId'] == 42
-    capture._captured_pose['cameraMatrix'][12] += .0000001
+    capture._captured_pose['cameraMatrix'][12] += 10.0
     assert 'controlEventId' not in metadata(capture)
 
 

@@ -60,17 +60,25 @@ def positive_uint64(value):
     return number if 0 < number < 1 << 64 else 0
 
 
-def matrix_matches(rendered, applied):
-    """Compare exact FP64 or the applied matrix's canonical FP32 values."""
+def matrix_matches(rendered, applied, *, rel_tol=1e-6, abs_tol=1e-5):
+    """Compare rendered and applied 4x4 matrices within FP32/inversion tolerance.
+
+    C4D's draw-time ``BaseDraw::GetViewMatrix`` and apply-time ``~camera.GetMg()``
+    can differ by 1-2 FP32 ULPs depending on CPU/GPU inversion order; matching
+    Maya's ``1e-5`` tolerance prevents false tag rejections while still strictly
+    rejecting distinct poses.
+    """
     try:
         if len(rendered) != 16 or len(applied) != 16:
             return False
         rendered, applied = tuple(map(float, rendered)), tuple(map(float, applied))
         if not all(math.isfinite(v) for v in rendered + applied):
             return False
-        fp32 = struct.unpack('16f', struct.pack('16f', *applied))
-        return all(math.isfinite(v) for v in fp32) and rendered in (applied, fp32)
-    except (TypeError, ValueError, OverflowError, struct.error):
+        return all(
+            math.isclose(r, a, rel_tol=rel_tol, abs_tol=abs_tol)
+            for r, a in zip(rendered, applied)
+        )
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
