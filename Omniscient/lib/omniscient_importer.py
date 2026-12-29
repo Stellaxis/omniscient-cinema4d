@@ -190,14 +190,16 @@ def import_omni_file(doc, file_path):
 
         video_path = os.path.join(os.path.dirname(file_path), video_data.get("relative_path", ""))
         has_video = os.path.isfile(video_path)
-        movie_info = get_movie_info(video_path) if has_video else None
+        movie_info = get_movie_info(video_path, include_offset=True) if has_video else None
         video_fps = video_rate(movie_info[1] if movie_info else None, video_data.get("fps"))
         if movie_info and movie_info[0] > 0 and video_fps:
-            movie_info = (movie_info[0], video_fps)
+            count, _, frame_offset = movie_info
+            movie_info = (count, video_fps)
             # Establish the integer project grid before constructing the shader
             # range or applying render settings that may sync to the project.
             set_project_settings_from_video(doc, video_path, movie_info=movie_info)
-            create_background_with_video_material(doc, video_path, movie_info=movie_info)
+            create_background_with_video_material(doc, video_path, movie_info=movie_info,
+                                                  frame_offset=frame_offset)
         else:
             if has_video:
                 error_message = "Cannot read the frame count or frame rate of '{}'.".format(os.path.basename(video_path))
