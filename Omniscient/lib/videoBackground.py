@@ -46,19 +46,18 @@ def calculate_and_set_frame_range(shader: c4d.BaseShader, video_path: str, doc: 
     shader[c4d.BITMAPSHADER_TIMING_MODE] = c4d.BITMAPSHADER_TIMING_MODE_SIMPLE
     shader[c4d.BITMAPSHADER_TIMING_TIMING] = c4d.BITMAPSHADER_TIMING_TIMING_AREA
 
-    # Set the start and end frame.
-    start_frame = 1
-    end_frame = frame_count
-
-    shader[c4d.BITMAPSHADER_TIMING_RANGEFROM] = c4d.BaseTime(start_frame, fps)
-    shader[c4d.BITMAPSHADER_TIMING_RANGETO] = c4d.BaseTime(end_frame, fps)
+    # Range maps movie frames 0..N-1 onto document frames 1..N. Movie FPS
+    # describes the source only and is not a BaseTime denominator.
+    project_fps = doc.GetFps()
+    shader[c4d.BITMAPSHADER_TIMING_RANGEFROM] = c4d.BaseTime(1, project_fps)
+    shader[c4d.BITMAPSHADER_TIMING_RANGETO] = c4d.BaseTime(frame_count, project_fps)
 
     # Set the movie start frame and end frame
     shader[c4d.BITMAPSHADER_TIMING_FROM] = 0
     shader[c4d.BITMAPSHADER_TIMING_TO] = frame_count - 1
 
     # Set the shader fps to match the video fps
-    shader[c4d.BITMAPSHADER_TIMING_FPS] = fps
+    shader[c4d.BITMAPSHADER_TIMING_FPS] = float(fps)
 
 def create_background_with_video_material(doc, video_path: str, movie_info=None):
     # First, create the video material

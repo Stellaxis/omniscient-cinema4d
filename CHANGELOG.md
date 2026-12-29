@@ -1,3 +1,8 @@
+# 1.1.1
+
+### Fix
+- Keep baked cameras and video backgrounds aligned at 23.976, 29.97 and 59.94 fps, including shots without separate camera FPS metadata.
+
 # 1.1.0 - (2025.11.07)
 
 ### Performance

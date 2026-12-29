@@ -19,10 +19,11 @@ def set_project_settings_from_video(doc, video_path, movie_info=None):
         return False
 
     frame_count, fps = movie_info
-    fps_int = int(round(fps))
+    # C4D requires whole project frames. The plate and baked keys share this grid.
+    fps_int = round(fps)
 
     start_frame = c4d.BaseTime(1, fps_int)
-    end_frame = c4d.BaseTime(frame_count, fps_int) 
+    end_frame = c4d.BaseTime(frame_count, fps_int)
 
     doc.SetFps(fps_int)
     doc.SetLoopMinTime(start_frame)
