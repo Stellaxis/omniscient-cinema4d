@@ -55,11 +55,14 @@ def bake_alembic_camera_animation(doc, alembic_camera):
     doc.InsertObject(new_camera)
     doc.StartUndo()
     doc.AddUndo(c4d.UNDOTYPE_NEW, new_camera)
-    startFrame = doc.GetMinTime().GetFrame(doc.GetFps())
-    endFrame = doc.GetMaxTime().GetFrame(doc.GetFps())
+    # Alembic playback already maps document frames to source samples.
+    # Evaluate and key on the plate's grid without applying that ratio twice.
+    project_fps = doc.GetFps()
+    startFrame = doc.GetMinTime().GetFrame(project_fps)
+    endFrame = doc.GetMaxTime().GetFrame(project_fps)
     tracks = {}
     for frame in range(startFrame, endFrame + 1):
-        time = c4d.BaseTime(frame, doc.GetFps())
+        time = c4d.BaseTime(frame, project_fps)
         doc.SetTime(time)
         doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
         new_camera.SetMg(alembic_camera.GetMg())

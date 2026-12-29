@@ -11,6 +11,9 @@ sys.path.insert(0, lib_path)
 import OmniscientImporter as omniscient_importer
 from OmniscientSceneControl import OmniscientSceneControl
 from OmniscientMessage import OmniscientMessage
+from plugin_version import PLUGIN_INFO
+
+__version__ = PLUGIN_INFO["version"]
 
 # Unique plugin IDs
 PLUGIN_ID = 1063004

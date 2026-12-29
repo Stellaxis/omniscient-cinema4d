@@ -7,6 +7,7 @@ from cameraBaker import bake_alembic_camera_animation
 from videoBackground import create_background_with_video_material, get_movie_info
 from projectSettings import set_project_settings_from_video
 from importerSettings import adjust_scale
+from omniTiming import frame_rate, video_rate
 import plugin_version
 from OmniscientMessage import OMNISCIENT_DIALOG_EVENT_ID, DialogDataStorage
 
@@ -66,8 +67,8 @@ def process_import(doc, file_path, default_name, import_options=None):
         
         for obj in new_objects:
             obj.SetName(default_name)
-            if is_camera:
-                handle_camera_operations(doc, new_objects, camera_fps=camera_fps, video_fps=video_fps, bake_camera=bake_camera)
+        if is_camera:
+            handle_camera_operations(doc, new_objects, camera_fps=camera_fps, video_fps=video_fps, bake_camera=bake_camera)
     else:
         logger.error("Failed to import: {}".format(file_path))
 
@@ -126,16 +127,22 @@ def adjust_alembic_camera_settings(doc, obj, animation_offset_frames=1, camera_f
         animation_offset = c4d.BaseTime(animation_offset_frames, doc.GetFps())
         obj[c4d.ALEMBIC_ANIMATION_OFFSET] = animation_offset
 
-        # Calculate the speed adjustment factor based on FPS values, if FPS values are provided
-        if camera_fps is not None and video_fps is not None:
-            speed_adjustment_factor = video_fps / camera_fps
-            obj[c4d.ALEMBIC_ANIMATION_SPEED] = speed_adjustment_factor
+        # At document frame 1 + i the camera must read sample i. With the
+        # one-frame offset, (i / project_fps) * speed = i / camera_fps.
+        # Older exports omit camera FPS and use the plate's sampling rate.
+        source_fps = frame_rate(camera_fps) or frame_rate(video_fps)
+        if source_fps:
+            obj[c4d.ALEMBIC_ANIMATION_SPEED] = float(doc.GetFps() / source_fps)
 
 def update_project_settings(doc, width, height, fps):
     rd = doc.GetActiveRenderData()
     rd[c4d.RDATA_XRES] = width
     rd[c4d.RDATA_YRES] = height
-    rd[c4d.RDATA_FRAMERATE] = fps
+    # Since 2025.2 project sync can silently override a fractional render rate.
+    sync = getattr(c4d, "RDATA_FRAMERATE_SYNC_WITH_PROJECT", None)
+    if sync is not None and fps != doc.GetFps():
+        rd[sync] = False
+    rd[c4d.RDATA_FRAMERATE] = float(fps)
     film_aspect_ratio = width / float(height)
     rd[c4d.RDATA_FILMASPECT] = film_aspect_ratio
     documents.SetActiveDocument(doc)
@@ -175,30 +182,33 @@ def import_omni_file(doc, file_path):
             c4d.SpecialEventAdd(OMNISCIENT_DIALOG_EVENT_ID)
             return
         
-        # Extract FPS values
-        video_fps = float(omni_data.get("data", {}).get("video", {}).get("fps")) if "fps" in omni_data.get("data", {}).get("video", {}) else None
-        camera_fps = float(omni_data.get("data", {}).get("camera", {}).get("fps")) if "fps" in omni_data.get("data", {}).get("camera", {}) else None
-
-        # Extract project settings from .omni data
-        video_data = omni_data.get("data", {}).get("video", {})
+        data = omni_data.get("data", {})
+        video_data = data.get("video", {})
+        camera_fps = data.get("camera", {}).get("fps")
         width = int(float(video_data.get("resolution", {}).get("width", "1920")))
         height = int(float(video_data.get("resolution", {}).get("height", "1080")))
-        fps = float(video_data.get("fps", "30"))
 
-        # Update Cinema 4D project settings
-        update_project_settings(doc, width, height, fps)
-
-        # Create material from video and set project settings
         video_path = os.path.join(os.path.dirname(file_path), video_data.get("relative_path", ""))
-        if os.path.exists(video_path):
-            # Fetch (framecount, fps) once and reuse to avoid reopening the file.
-            movie_info = get_movie_info(video_path)
-            create_background_with_video_material(doc, video_path, movie_info=movie_info)
+        has_video = os.path.isfile(video_path)
+        movie_info = get_movie_info(video_path, include_offset=True) if has_video else None
+        video_fps = video_rate(movie_info[1] if movie_info else None, video_data.get("fps"))
+        if movie_info and movie_info[0] > 0 and video_fps:
+            count, _, frame_offset = movie_info
+            movie_info = (count, video_fps)
+            # Establish the integer project grid before constructing the shader
+            # range or applying render settings that may sync to the project.
             set_project_settings_from_video(doc, video_path, movie_info=movie_info)
+            create_background_with_video_material(doc, video_path, movie_info=movie_info,
+                                                  frame_offset=frame_offset)
         else:
-            error_message = "Video import failed. The video file '{}' needs to be in the same folder as the .omni file.".format(os.path.basename(video_path))
+            if has_video:
+                error_message = "Cannot read the frame count or frame rate of '{}'.".format(os.path.basename(video_path))
+            else:
+                error_message = "Video import failed. The video file '{}' needs to be in the same folder as the .omni file.".format(os.path.basename(video_path))
             logger.error(error_message)
             c4d.gui.MessageDialog(error_message)
+
+        update_project_settings(doc, width, height, video_fps or 30)
 
         # Handle geometry import
         geometry_paths = omni_data.get("data", {}).get("geometry", {}).get("relative_path", [])

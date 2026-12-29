@@ -1,3 +1,9 @@
+# 1.1.1
+
+### Fix
+- Automatically correct the repeated first frame and missing last frame on affected 23.976 fps movies in Cinema 4D for macOS. Reimport the original movie with your .omni file.
+- Keep baked cameras and video backgrounds aligned at 23.976, 29.97 and 59.94 fps, including shots without separate camera FPS metadata.
+
 # 1.1.0 - (2025.11.07)
 
 ### Performance
